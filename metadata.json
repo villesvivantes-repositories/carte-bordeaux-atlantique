@@ -1,0 +1,6 @@
+{
+  "name": "Carte Isométrique — Prototype Pilote",
+  "description": "Plateforme évolutive de cartographie isométrique stylisée (Visionneuse publique 4 orientations + vue en plan, et Studio interne de production sur données ouvertes IGN/OSM).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

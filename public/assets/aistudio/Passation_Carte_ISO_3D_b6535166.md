@@ -1,0 +1,115 @@
+# Carte ISO 3D · Bordeaux, forêt landaise et littoral atlantique
+
+**Passation à Gemini 4 Neon · Villes Vivantes · 27 novembre 2026**
+
+## Où reprendre
+
+Thomas souhaite une grande carte illustrée sur laquelle on peut passer du centre de Bordeaux aux quartiers périphériques, traverser le massif forestier et atteindre le littoral, en retrouvant partout le même grain graphique et le même niveau de zoom. Le visiteur doit reconnaître un bâtiment, une lisière, une piste ou une craste et pouvoir y placer un projet par ses coordonnées. La représentation des surfaces brûlées à l’été 2026 fait aussi partie de la demande.
+
+**Commencer avec deux témoins déjà documentés.** La Jallère donne l’échelle et les quatre vues urbaines. Lescarran, au Porge, donne un terrain forestier mesuré, ses peuplements, ses voies et ses crastes, ainsi qu’un premier essai LoRA. Le palais de la Bourse fixe le niveau d’exigence pour le bâti remarquable. La carte continue, la génération automatique de la scène sur tout le corridor et la publication des quatre orientations restent à réaliser. Le tracé précis du corridor et ses limites nord, sud et littorales restent à fixer avec Thomas.
+
+**Utilisation du dossier.** Décompresser le ZIP dans un dossier de travail, par exemple `Mon Drive/Carte_ISO_3D_Neon/`. Donner ce document à Néon et copier `00_Demarrage_Neon.txt` dans la conversation. Ouvrir les HTML dans un navigateur pour examiner les prototypes. Importer les IPYNB dans Colab pour les exécuter. Dans AI Studio, le document et les pièces jointes suffisent pour étudier le projet. Pour inspecter les calculs déjà faits, ouvrir une session Colab et y monter le Drive concerné. Le chemin du dossier de passation et celui où le notebook enregistre ses résultats sont distincts.
+
+## 1 · Ce que la carte doit offrir
+
+| Fonction ou contrainte | Concrètement |
+|---|---|
+| Carte navigable | Zoom et déplacement fluides, vue d’ensemble jusqu’au pixel natif, interface plein écran et crédits discrets. À l’échelle du corridor, charger les tuiles visibles à la résolution utile. |
+| Quatre orientations fixes | Vues depuis le NE, SE, SO et NO. Lors d’un changement de vue, garder le point géographique regardé, le niveau de zoom et le projet sélectionné. |
+| Style Villes Vivantes | Pixel art isométrique fin, contours retenus, toitures lisibles, végétation en volume. Même échelle et même finesse pour le centre, les échoppes, les zones d’activités, le massif et la côte. La direction graphique se règle sur plusieurs témoins, puis s’applique par lot. **Zéro retouche manuelle par dalle.** |
+| Fidélité | Conserver les emprises, silhouettes et pans de toit, les alignements de rue, les revêtements, les parkings, les voies forestières et les limites de l’eau. Une information de façade absente reçoit un traitement sobre. |
+| Rues, adresses et projets | Noms de rue activables, recherche d’adresse, centrage sur le résultat, repères de projets ancrés au sol par latitude/longitude. Conserver les objets en coordonnées géographiques et les reprojeter pour chaque caméra. Prévoir la géolocalisation du visiteur si activée. |
+| Forêt, eau et incendies | Rendre distincts feuillus, mixtes, conifères indéterminés et pin maritime probable. Conserver les crastes, fossés, buses et voies attestés. Permettre d’afficher séparément le périmètre documenté des surfaces brûlées de l’été 2026. |
+| Effet de profondeur | Tilt-shift léger, réglable ou désactivable à l’écran, diminuant au fort zoom. Les libellés, projets et contrôles restent nets. Fonction à développer. |
+| Sorties | Carte web tuilée, export HD et version légère. Une visionneuse locale et une planche de comparaison à taille native servent à la revue avant publication. |
+
+## 2 · Trois pilotes à ouvrir avant de modifier le code
+
+| Pilote | Acquis, fichiers et limites |
+|---|---|
+| **Palais de la Bourse** | Ouvrir `03_Bourse/Bordeaux_LiDAR_comparatif.html`. Le notebook CPU et son ZIP source recalculent le palais avec extrait LAZ, MNT, cadastre, orthophoto et trois panoramas. L’aile nord, les travées, le lanternon et les deux pans de la verrière disposent de contrôles visuels. Le tracé des ruptures, le calage des photos et certains détails ont été préparés pour ce monument. La grande image pixel art de la place sert de référence d’ambiance. |
+| **La Jallère, Bordeaux-Nord** | Ouvrir `02_La_Jallere/Bordeaux_La_Jallere_4_vues.html`. Douze rendus de 1 024 px = trois traitements × quatre orientations. Centre à 44,89506° N et 0,55764° O. Le carré de calcul cadastral mesure 300 m de côté. La caméra orthographique est inclinée de 35,264° et couvre **256 m de largeur projetée pour 1 024 px**. La visionneuse commute entre les vues, affiche le nom de rue, accepte un projet par coordonnées et exporte les points en GeoJSON. Les baies visibles et une partie des sols et des marquages résultent de relevés locaux. |
+| **Lescarran, Le Porge** | Ouvrir `04_Lescarran/Lescarran_Le_Porge_3D.html`, puis la comparaison LoRA. La scène couvre **1,4 × 1,4 km, soit 196 ha** (Lambert-93, E 377 000–378 400 m, N 6 428 400–6 429 800 m), avec relief et hauteurs à l’échelle réelle. On peut comparer forêt et bâti, peuplements, sol nu, hauteur du sursol et sources hydrographiques. Les deux JPEG documentent le terrain et le test de style. La version livrée comporte aussi le calque activable « Incendie été 2026 », son contour GeoJSON et une planche dédiée. Le générateur paramétrique complet de nouvelles dalles forestières reste à établir. |
+
+**Direction artistique.** Dans le dossier Bourse, la référence de la place montre la finesse recherchée pour les toitures, les alignements de rue et la lecture des façades au zoom natif. Les comparatifs LiDAR servent à juger la géométrie mesurée. En forêt, le traitement doit conserver les masses de houppiers, les ouvertures dans le couvert et la largeur lisible des chemins.
+
+**Panoramas et qualité des façades.** La planche de couverture de Bordeaux commune recense 240 752 panoramas du producteur Bordeaux Métropole. Pour 75,6 % des emprises cadastrales, un panorama se trouve à 30 m ou moins du point intérieur choisi. Cette distance ne dit rien de la face visible, des occultations ou de la netteté. La Bourse et La Jallère montrent comment retenir une façade documentée. Prévoir aussi un témoin d’échoppes dans une rue peu couverte.
+
+**Masques de La Jallère.** Le ZIP `Bordeaux_La_Jallere_Parkings_LoRA.zip` fournit les quatre entrées, les masques et le script de restitution des parkings. Le blanc rétablit le pixel de la base après le LoRA. Les masques tiennent compte des arbres et des bâtiments devant le parking. Les rangées, les passages piétons et les îlots privés ont été étudiés ici localement. Leur détection sur d’autres dalles reste à tester.
+
+**Couvert forestier et hydrographie.** Le pilote croise l’OCS GE 2024 et la BD Forêt v2 fondée en Gironde sur des photographies de 2009. Attribuer « pin maritime probable » seulement quand des conifères du couvert récent recoupent un peuplement de pin maritime de l’inventaire ancien. Conserver les catégories « mixte » et « conifères d’essence indéterminée ». La couleur s’applique au couvert de plus de 2,5 m, hors bâti. Le GeoJSON livré contient 14 tronçons IGN et trois points de buses OSM. La Craste Neuve figure dans les deux sources, la Craste Commune et des écoulements sans nom figurent côté IGN. Conserver le régime intermittent et une ligne unique pour les tronçons communs.
+
+**Essai de style forestier.** La planche compare l’entrée, le LoRA brut et le résultat avec le couvert 2024. Essai sur un champ de 285 m, vue du SE, en **256 px, 8 étapes, guidance 1,0, graine 42, force 0,60**, modèle de base quantifié Q4. Le brut reprend surtout les couleurs fournies et laisse une grande partie du premier plan vert-jaune. Les catégories de la carte proviennent des couches géographiques. Un essai 512 px avait été signalé en calcul. Chercher sa sortie et sa provenance avant d’en tirer une conclusion. La planche 256 px reste la référence vérifiée dans cette remise.
+
+## 3 · Chaîne de production et données
+
+1. **Fixer le référentiel.** Utiliser le Lambert-93 (EPSG:2154) pour le travail au sol et consigner le référentiel vertical des sources, notamment NGF-IGN69 pour les données du palais. Enregistrer la grille, l’origine, l’emprise avec marge, la taille, l’orientation, la matrice de projection et les recadrages. Pour un point WGS84, convertir ses coordonnées, échantillonner le Z du terrain puis le projeter dans la caméra. En GeoJSON, l’ordre est longitude puis latitude.
+2. **Assembler une scène commune.** MNT pour le terrain, MNS ou nuage LiDAR pour hauteurs et canopée, cadastre pour les emprises, orthophoto pour les matériaux, limites et contrôles, BD TOPO pour voies, bâti complémentaire et hydrographie. Exploiter les bordures et le PCRS de Bordeaux Métropole, complétés par OSM pour les surfaces et objets renseignés. Vérifier millésime, cohérence spatiale et couverture à chaque changement de territoire.
+3. **Traiter façades et végétation en amont du rendu.** La maquette métropolitaine texturée LoD2 de l’été 2012 est une source candidate pour les bâtiments encore concordants. Contrôler chaque correspondance avec le cadastre et le LiDAR plus récents. Documenter les panoramas Panoramax utilisés et les faces réellement exploitables. En forêt, porter les classes des peuplements dans la scène et produire un masque visible par caméra.
+4. **Rendre les vues et les masques.** Les prototypes CPU disposent déjà de leur moteur. Blender scripté reste une option pour industrialiser cette étape. Employer une caméra orthographique par orientation, avec échelle constante, même éclairage et conventions graphiques communes. Produire la base couleur, les masques utiles et les paramètres de projection avant le LoRA. Garder un débord pour les arbres et bâtiments en bord de dalle.
+5. **Styliser, contrôler et assembler.** Appliquer le même modèle et le réglage retenu, restaurer les zones protégées, comparer les recouvrements à la résolution native, harmoniser les éventuelles différences de couleur, découper la pyramide de zoom. Tester le littoral sur une transition forêt–dune–plage–océan, avec limites terre/eau et millésime du trait de côte documentés.
+6. **Publier fond et calques.** Conserver une pyramide de tuiles pour chaque orientation, les données de projet en WGS84 et les matrices de projection. Géocoder les adresses avec une source BAN/IGN. Projeter rues, repères et contours thématiques dans la vue active. Le tilt-shift se règle dans l’interface. L’historique Annecy fournit une piste de diffusion par GitHub Pages et CDN Bunny.
+
+**Surfaces brûlées de l’été 2026.** Le calque local existe dans la dernière visionneuse. Le GeoJSON livré contient le contour EFFIS/Copernicus de l’incendie de Saumos–Le Porge découpé sur la dalle de Lescarran. Le recalcul du polygone livré en Lambert-93 donne 182,52725 ha. L’intersection documentée est de **182,5272 ha sur 196 ha, soit 93,1 %**. L’identifiant EFFIS est 562583, avec un début au 22 juillet et une fin au 1ᵉʳ août 2026. L’état de la source est daté du 27 août 2026. Il s’agit de la partie de la dalle située dans le périmètre cartographié. L’intensité des dommages et l’état de chaque arbre ne sont pas renseignés. La visionneuse superpose les hachures au paysage de référence issu du LiDAR et du couvert 2024. Pour étendre le calque au corridor, reprendre le périmètre intégral à la source, conserver les dates et les éventuels îlots, puis le recouper avec la nouvelle emprise. [Carte IGN « Incendies 2026 »](https://macarte.ign.fr/carte/VnRxCO/Incendies-2026).
+
+## 4 · Notebook LoRA à reprendre
+
+**Point d’entrée** — `01_Calibrage/Bordeaux_Calibrage_LoRA.ipynb`. Il reçoit des images déjà rendues au même zoom. Les quatre bases de La Jallère et leurs masques sont embarqués. Il ne fabrique pas de scène forestière à partir d’un nom de commune.
+
+| Paramètre du notebook Bordeaux | Valeur |
+|---|---|
+| Modèle | `black-forest-labs/FLUX.2-klein-base-4B`, révision `a3b4f4849157f664bdbc776fd7453c2783562f4d` |
+| Adaptateur | `handful/mndf-pixel-flux2-klein-4b`, révision `4d7e3b8f52f2d3ec59b36d0d8d8ba402354a2702`, poids `pytorch_lora_weights.safetensors` |
+| Inférence | 1 024 × 1 024 px, 28 étapes, guidance 1,5, graine 42. GPU compatible BF16, A100 déjà utilisée. Le notebook s’arrête si la session ne prend pas le BF16 en charge. |
+| Calibrage | Forces 0,45 / 0,60 / 0,75, une vue par secteur, NE de préférence, quatre secteurs au maximum. 0,60 est la référence historique d’Annecy. Le réglage final du corridor reste à choisir. |
+| Consigne de style | Prompt anglais complet embarqué dans `settings['prompt']`. Il impose cadrage, échelle, toitures, emprises, largeurs de rue, rivages et matériaux visibles. Sa palette est urbaine. Tester son comportement en forêt et sur le sable avant d’enregistrer une nouvelle version globale. |
+| Passage au lot | `TRAITER_TOUT_LE_LOT = False` par défaut. Choisir `FORCE_COMMUNE` après comparaison. La génération du lot écrit `reglage_commun.json`. Aucun entraînement du LoRA. |
+
+**Stockage et reprise.** La racine réelle du notebook est `/content/drive/MyDrive/Bordeaux_Calibrage_LoRA/`. Les entrées vont sous `bases/<secteur>/`, leurs masques binaires sous `masques/<secteur>/` et les PNG + JSON sous `resultats/lora_0.60/<secteur>/` pour la force 0,60. Pour ajouter une forêt, fournir par exemple `bases/Lescarran/NE.webp` en 1 024 px et, si disponible, `masques/Lescarran/NE.png` au même cadrage. À chaque reprise, le notebook compare les empreintes de la base, du masque, des réglages et du PNG. Un résultat valide peut être conservé. Le moteur et les dépendances dans `/content` restent temporaires. Le notebook CPU de La Jallère utilise le dossier de session et son ZIP final. Celui du palais attend le ZIP source voisin ou importé. Conserver explicitement les exports CPU nécessaires sur Drive.
+
+**Capacité.** Un repère historique d’Annecy est d’environ 43,7 s par image de 1 024 px sur la configuration A100 testée. Mesurer le débit réel, la taille moyenne des fichiers et le taux de reprise sur le pilote. Évaluer ensuite le projet avec le nombre de vues réellement couvertes × le temps moyen par vue. Comptabiliser aussi la scène, les masques, les niveaux de zoom et la marge aux bords. L’emprise définitive et un budget GPU global restent ouverts.
+
+## 5 · Premier lot et critères de décision
+
+| Étape proposée | Livrable attendu pour décider |
+|---|---|
+| Inventaire en lecture | Tableau des bases, masques, sorties, résolutions, empreintes et emprises réellement trouvés. Relever en particulier l’éventuel calcul 512 px et tout calibrage bordelais déjà terminé. |
+| Témoin urbain | Réutiliser la base NE et le masque de La Jallère. Sur une même planche à taille native, comparer la base et les trois forces, avec détails des places de parking, toits, couronnes et baies. |
+| Témoin forestier | Préparer une grille 2 × 2 contiguë sur la lisière de Lescarran, même échelle que La Jallère. Retenir un cadrage qui recoupe une piste, une transition de peuplement et une craste documentée. Comparer les trois forces sur une vue, puis appliquer la force retenue aux quatre dalles. Joindre base, rendu brut, rendu protégé, classes et agrandissements aux jonctions. |
+| Géométrie et navigation | Rendre ensuite la même zone sous quatre angles. Mesurer les décalages en pixels sur des points de contrôle indépendants et les raccords aux bords. Tester le centrage d’une adresse, un projet placé par coordonnées et les noms de rues après rotation. Une rue tracée, un projet ou un fossé doit se retrouver au même endroit au sol. |
+| Validation hors échantillon | Réserver un secteur d’échoppes, une rue peu couverte en panoramas, une autre lisière et un secteur de côte. Vérifier que chacun garde sa morphologie, ses matériaux et son eau avec le même réglage. Saint-Médard-en-Jalles est un candidat pour une lisière supplémentaire. L’emprise des plages et dunes reste à sélectionner. |
+| Décision globale | Fournir planches au pixel natif, tuiles en erreur, temps GPU, taille de stockage et causes des défauts. Si une correction revient sur plusieurs dalles, modifier la règle de préparation, le masque ou le réglage commun. Geler ensuite le profil et inscrire sa version dans les sorties. |
+
+Pour la montée en charge, utiliser un tableau de suivi par **secteur, dalle, orientation et version**. Y consigner l’emprise, l’échelle, les sources et millésimes, la caméra, les empreintes, le statut, le chemin de sortie, le temps GPU et la raison des reprises. Distinguer le rendu calculé du rendu contrôlé, ainsi que les défauts de données des défauts introduits par la stylisation. La perte d’un fossé, l’invention d’un plan d’eau, une rupture de piste ou le déplacement d’un projet justifient une correction avant diffusion.
+
+## 6 · Sommaire de l’archive et références
+
+| Dossier | Ce qu’il contient |
+|---|---|
+| `01_Calibrage/` | Notebook GPU principal et données embarquées de La Jallère. |
+| `02_La_Jallere/` | Notebook CPU, visionneuse quatre vues, kit des masques de parking et trois planches de comparaison. |
+| `03_Bourse/` | Notebook CPU avec archive de sources, comparatif interactif, contrôles d’aile nord, verrière et panoramas, avant/après et référence graphique de la place. |
+| `04_Lescarran/` | Visionneuse forestière à jour, deux GeoJSON (crastes/buses et incendie), planches forêt, incendie et essai LoRA 256 px. |
+| `05_Precedents/` | Notebook de reprise d’Annecy, mise à jour de l’interface web d’Annecy et générateur de visionneuse locale de Nancy. Ces références de code demandent leurs propres données pour rejouer leurs cartes. |
+| `Inventaire_SHA256.csv` | Nom, taille et empreinte de chaque pièce fournie, y compris ce document et la consigne de démarrage. |
+
+**Enseignements des précédents.** À Annecy, un lot de 8 × 8 dalles et trois extensions de 64 ont servi à éprouver inférence, sauvegarde et reprise. La campagne historique utilisait des captures de 2 048 px et des sorties de 1 024 px. Toujours exprimer le recouvrement dans la résolution de référence et le recalculer avant assemblage. Clermont et Nancy ont prolongé les essais de rendu et de navigation. À Albi, l’audit et les corrections ont mis en évidence le coût de la reprise objet par objet. Pour Bordeaux, l’objectif est de corriger la chaîne commune. Les expériences de capture Google/Cesium sont des précédents techniques. Pour publier une carte autonome dérivée du territoire, privilégier les données à droits de réutilisation documentés. L’accès à des tuiles Google via Cesium s’accompagne de restrictions sur l’extraction, le stockage et les contenus dérivés. [Conditions Cesium relatives au contenu Google](https://cesium.com/legal/terms-for-google/).
+
+**Sources et ressources à conserver avec la publication**
+
+- Données de terrain, de couverture et de référence. [MNT LiDAR HD](https://cartes.gouv.fr/telechargement/IGNF_MNT-LIDAR-HD) · [MNS LiDAR HD](https://cartes.gouv.fr/telechargement/IGNF_MNS-LIDAR-HD) · [BD ORTHO](https://geoservices.ign.fr/bdortho) · [Cadastre Etalab](https://cadastre.data.gouv.fr/datasets/cadastre-etalab) · [OCS GE](https://cartes.gouv.fr/rechercher-une-donnee/dataset/IGNF_OCS-GE) · [BD Forêt](https://cartes.gouv.fr/rechercher-une-donnee/dataset/IGNF_BDFORET).
+- Ressources urbaines. [Maquette 3D métropolitaine de 2012](https://opendata.bordeaux-metropole.fr/explore/dataset/bati3d/information/) · [Bordures](https://opendata.bordeaux-metropole.fr/explore/dataset/to_bord_l/) · [PCRS](https://opendata.bordeaux-metropole.fr/explore/dataset/met_pcrs/) · [Panoramax, exemple de La Jallère](https://panoramax.ign.fr/#pic=2358a2ab-f7ef-4eeb-90dd-1d2bf310cc09) · [Crédits OSM](https://www.openstreetmap.org/copyright).
+- Incendies. La carte IGN citée par Thomas est la source du périmètre EFFIS local. Pour une comparaison avec un produit de délimitation d’une autre date, identifier la zone et le millésime dans le catalogue. [Accès aux données d’intervention Copernicus EMS](https://mapping.emergency.copernicus.eu/about/how-to-harvest-cems-mapping-data/emergency-response-data/).
+- Modèles et continuité de style. [FLUX.2 klein base 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B) · [Adaptateur MiniDF](https://huggingface.co/handful/mndf-pixel-flux2-klein-4b) · [Tutoriel de Marcelo Eduardo](https://marceloeduardo.com/pixel-lora-training.html) · [Référence Seattle](https://isometricseattle.fun/) · [Référence Rio](https://tinyrj.com/).
+- Précédent de diffusion. [Carte d’Annecy](https://villesvivantes-repositories.github.io/Annecy-carte/). Le code de l’interface fourni dans ce dossier est une mise à jour pour le site existant.
+- Environnement. [Gemini 4 Neon dans AI Studio](https://aistudio.google.com/models/neon) · [Fonctionnement de l’agent Colab et accès à Drive](https://research.google.com/colaboratory/faq.html). Le modèle `gemini-4-neon` peut être sélectionné via son API. L’identité exacte du modèle derrière le panneau Gemini intégré à Colab n’a pas été établie pour cette passation.
+
+## Message prêt à coller dans Néon
+
+Je reprends avec toi Carte ISO 3D de Villes Vivantes. Lis le document de passation daté du 27 novembre 2026 et travaille à partir des fichiers joints. L’objectif est une carte isométrique navigable de Bordeaux à l’Atlantique, à échelle et niveau de détail constants, en quatre orientations, avec rues, recherche d’adresse et projets géolocalisés. La production doit être automatique, sans retouche manuelle par dalle.
+
+Première mission : fais l’inventaire des notebooks, des rendus et des réglages réellement disponibles dans le dossier de reprise et, si je l’ai monté dans Colab, dans Mon Drive/Bordeaux_Calibrage_LoRA. Indique ce que tu as effectivement ouvert, les sorties valides que tu peux réutiliser et les entrées manquantes. Vérifie en particulier si l’essai forestier 512 px annoncé a abouti. Reprends le calque incendie déjà fourni pour Lescarran (182,5 ha dans le périmètre EFFIS sur 196 ha) comme couche datée, commutable et indépendante du fond forestier. Si tu travailles dans AI Studio avec les seules pièces jointes, distingue ce que tu peux établir ici de ce que le notebook devra examiner sur Drive.
+
+Reprends La Jallère comme témoin urbain et Lescarran au Porge comme témoin forestier. Prépare un premier lot de quatre dalles contiguës à Lescarran, en 1024 px et d’abord dans une orientation. Garde les positions, les hauteurs, les voies, les crastes et les catégories de couvert vérifiables. Compare sur un extrait les forces LoRA 0,45, 0,60 et 0,75 à paramètres constants. Réemploie les résultats identiques. Prépare ensuite les quatre orientations du même secteur avec le réglage retenu.
+
+Livre dès cette première reprise un inventaire chiffré, un notebook Colab relançable, une planche base/rendu/couches/raccords et un bilan de ce qui est vérifié ou reste à mesurer. Toute exécution ou tout contrôle annoncé doit correspondre à un fichier ou à un journal réel. Garde les originaux et les crédits. Le lancement sur tout le territoire viendra après ce pilote.

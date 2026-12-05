@@ -1,0 +1,921 @@
+import * as THREE from 'three';
+
+export type PainterlyDaMode = 'gouache' | 'ligne-claire' | 'aquarelle' | 'pixel';
+export type LabScenarioMode = 'actuel' | 'post-incendie' | 'projet-parc';
+
+export const PAINTERLY_DA_INDEX: Record<PainterlyDaMode, number> = {
+  gouache: 0,
+  'ligne-claire': 1,
+  aquarelle: 2,
+  pixel: 3,
+};
+
+export const LAB_SCENARIO_INDEX: Record<LabScenarioMode, number> = {
+  actuel: 0,
+  'post-incendie': 1,
+  'projet-parc': 2,
+};
+
+export interface MultipassShaderUniforms {
+  uAlbedoMap: { value: THREE.Texture };
+  uNormalMap: { value: THREE.Texture };
+  uHeightAoMap: { value: THREE.Texture };
+  uTexelSize: { value: THREE.Vector2 };
+  uViewportAspect: { value: number };
+  uPan: { value: THREE.Vector2 };
+  uZoom: { value: number };
+  uTileOffset: { value: THREE.Vector2 };
+  /** Spatial scale multiplier relative to canonical 512 m tile (1.0 = 512 m HD, 8.0 = 4096 m regional macro-tile) */
+  uTileScale: { value: number };
+  uTransparentBg: { value: number };
+  uIsPlan: { value: number };
+  uTime: { value: number };
+  /** 0.0 = basse mer .. 1.0 = pleine mer */
+  uTideLevel: { value: number };
+  /** Official SHOM water surface height in meters above Zero Hydrographique (e.g. 0.65 .. 4.45 m) */
+  uTideHeightM: { value: number };
+  uSunDir: { value: THREE.Vector3 };
+  uSunDir2D: { value: THREE.Vector2 };
+  uSunColor: { value: THREE.Color };
+  uSkyColor: { value: THREE.Color };
+  uShadowTint: { value: THREE.Color };
+  uMistColor: { value: THREE.Color };
+  uSunPower: { value: number };
+  uAmbientPower: { value: number };
+  uDaMode: { value: number };
+  uScenarioMode: { value: number };
+  uPainterlyStrength: { value: number };
+  uOutlineStrength: { value: number };
+  uMistDensity: { value: number };
+  uShadowStrength: { value: number };
+  /** 0.0 = IGN linear synth, 1.0 = Blender v1 sRGB-encoded data, 2.0 = Blender v2 RAW Linear + Cycles ray-traced sun shadow in height_ao.b */
+  uPackVersion: { value: number };
+  /** Physically exact normalized height gain per 1.0 UV unit along uSunDir2D: (sunDir.y / projLen) * (uvSpanM / maxSceneZ) */
+  uHeightRaySlope: { value: number };
+  /** Baked Cycles GPU sun direction in WebGL coords (+X=East, +Y=Up, +Z=South) */
+  uBakedSunDir: { value: THREE.Vector3 };
+}
+
+/**
+ * 60 FPS Deferred Multi-Pass Painterly Shader (2 triangles on GPU).
+ *
+ * Features:
+ * - Physical Linear-space lighting with exact 44.8 deg N solar astronomy & 5-ray solar-disc soft cast shadows
+ * - Real-time SHOM/IGN Litto3D bathymetric tidal water level (uTideHeightM vs encoded seabed z_ZH):
+ *   genuinely floods & uncovers mudflats (vasieres), eelgrass (zosteres), golden sandbanks, and DDTM 33 oyster parks!
+ * - Physically to-scale aerial Bassin d'Arcachon water: Lambert-Beer bathymetric absorption, multi-directional
+ *   micro-capillary wave normal perturbation, Schlick Fresnel sky reflection, pinpoint sun glint & shoreline foam meniscus.
+ * - Zero-seam PLAN & ISO multi-tile compositing.
+ */
+export function createMultipassPainterlyMaterial(
+  albedoTex: THREE.Texture,
+  normalTex: THREE.Texture,
+  heightAoTex: THREE.Texture,
+  texSizePx: number,
+): { material: THREE.ShaderMaterial; uniforms: MultipassShaderUniforms } {
+  const uniforms: MultipassShaderUniforms = {
+    uAlbedoMap: { value: albedoTex },
+    uNormalMap: { value: normalTex },
+    uHeightAoMap: { value: heightAoTex },
+    uTexelSize: { value: new THREE.Vector2(1 / Math.max(1, texSizePx), 1 / Math.max(1, texSizePx)) },
+    uViewportAspect: { value: 1.6 },
+    uPan: { value: new THREE.Vector2(0, 0) },
+    uZoom: { value: 1.0 },
+    uTileOffset: { value: new THREE.Vector2(0, 0) },
+    uTileScale: { value: 1.0 },
+    uTransparentBg: { value: 0.0 },
+    uIsPlan: { value: 0.0 },
+    uTime: { value: 0.0 },
+    uTideLevel: { value: 0.55 },
+    uTideHeightM: { value: 2.35 },
+    uSunDir: { value: new THREE.Vector3(0.6, 0.55, 0.55).normalize() },
+    uSunDir2D: { value: new THREE.Vector2(0.7, 0.45).normalize() },
+    uSunColor: { value: new THREE.Color('#fff5dc') },
+    uSkyColor: { value: new THREE.Color('#b6dcf8') },
+    uShadowTint: { value: new THREE.Color('#5a7ba8') },
+    uMistColor: { value: new THREE.Color('#dbeaf2') },
+    uSunPower: { value: 1.05 },
+    uAmbientPower: { value: 0.48 },
+    uDaMode: { value: 0 },
+    uScenarioMode: { value: 0 },
+    uPainterlyStrength: { value: 1.0 },
+    uOutlineStrength: { value: 0.85 },
+    uMistDensity: { value: 0.25 },
+    uShadowStrength: { value: 0.76 },
+    uPackVersion: { value: 0.0 },
+    uHeightRaySlope: { value: 8.5 },
+    uBakedSunDir: { value: new THREE.Vector3(-0.683, 0.705, 0.184).normalize() },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: /* glsl */ `
+      varying vec2 vScreenUv;
+      void main() {
+        vScreenUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+
+      uniform sampler2D uAlbedoMap;
+      uniform sampler2D uNormalMap;
+      uniform sampler2D uHeightAoMap;
+      uniform vec2 uTexelSize;
+      uniform float uViewportAspect;
+      uniform vec2 uPan;
+      uniform float uZoom;
+      uniform vec2 uTileOffset;
+      uniform float uTileScale;
+      uniform float uTransparentBg;
+      uniform float uIsPlan;
+      uniform float uTime;
+      uniform float uTideLevel;
+      uniform float uTideHeightM;
+      uniform vec3 uSunDir;
+      uniform vec2 uSunDir2D;
+      uniform vec3 uSunColor;
+      uniform vec3 uSkyColor;
+      uniform vec3 uShadowTint;
+      uniform vec3 uMistColor;
+      uniform float uSunPower;
+      uniform float uAmbientPower;
+      uniform float uDaMode;
+      uniform float uScenarioMode;
+      uniform float uPainterlyStrength;
+      uniform float uOutlineStrength;
+      uniform float uMistDensity;
+      uniform float uShadowStrength;
+      uniform float uPackVersion;
+      uniform float uHeightRaySlope;
+      uniform vec3 uBakedSunDir;
+
+      varying vec2 vScreenUv;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise2(p);
+          p = p * 2.03 + vec2(17.3, 31.7);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      float bayer4(vec2 pos) {
+        vec2 p = mod(floor(pos), 4.0);
+        int idx = int(p.x) + int(p.y) * 4;
+        float m = 0.0;
+        if (idx == 0) m = 0.0;  else if (idx == 1) m = 8.0;  else if (idx == 2) m = 2.0;  else if (idx == 3) m = 10.0;
+        else if (idx == 4) m = 12.0; else if (idx == 5) m = 4.0;  else if (idx == 6) m = 14.0; else if (idx == 7) m = 6.0;
+        else if (idx == 8) m = 3.0;  else if (idx == 9) m = 11.0; else if (idx == 10) m = 1.0; else if (idx == 11) m = 9.0;
+        else if (idx == 12) m = 15.0; else if (idx == 13) m = 7.0; else if (idx == 14) m = 13.0; else m = 5.0;
+        return (m + 0.5) / 16.0;
+      }
+
+      vec3 srgbToLinear(vec3 c) {
+        return pow(max(c, vec3(0.0)), vec3(2.2));
+      }
+
+      vec3 linearToSrgb(vec3 c) {
+        return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+      }
+
+      // Soft editorial filmic tone curve (preserves warm cream highlights & rich pastel midtones)
+      vec3 toneMapEditorial(vec3 x) {
+        vec3 num = x * (2.35 * x + 0.04);
+        vec3 den = x * (2.20 * x + 0.52) + 0.12;
+        return clamp(num / max(den, vec3(0.0001)), 0.0, 1.0);
+      }
+
+      bool needsSrgbDataUndo() {
+        return (uPackVersion > 0.5 && uPackVersion < 1.5);
+      }
+
+      float decodeHeight(vec2 uv) {
+        float h = texture2D(uHeightAoMap, uv).r;
+        return needsSrgbDataUndo() ? pow(max(h, 0.0), 2.2) : h;
+      }
+
+      vec3 decodeNormal(vec2 uv) {
+        vec3 raw = texture2D(uNormalMap, uv).rgb;
+        vec3 lin = needsSrgbDataUndo() ? pow(max(raw, vec3(0.0)), vec3(2.2)) : raw;
+        vec3 n = lin * 2.0 - 1.0;
+        float len = length(n);
+        return len > 0.05 ? (n / len) : vec3(0.0, 1.0, 0.0);
+      }
+
+      // Clean 4-texel-center bathymetry decoder for heightAo.b (eliminates land/wall/tree bilinear bleed!):
+      // Encoding in ignMultipassSynthesizer.ts:
+      //   20..78  (0.078..0.306): open Bassin/ocean/intertidal (20 = +4.6m ZH high shore .. 78 = -0.4m ZH deep channel)
+      //   84..114 (0.329..0.447): official DDTM 33 oyster parks (84 = +4.0m ZH .. 114 = -0.2m ZH)
+      //   128 = building walls, 255 = trees, 0 = dry land/roofs
+      // Returns vec3(tidalCoverage [0..1], zZhMeters, oysterCoverage [0..1])
+      vec3 decodeBathyTexel(float bVal) {
+        float byteV = bVal * 255.0;
+        if (byteV >= 17.5 && byteV <= 80.5) {
+          float tNorm = clamp((byteV - 20.0) / 58.0, 0.0, 1.0);
+          float zZh = 4.6 - tNorm * 5.0;
+          return vec3(1.0, zZh, 0.0);
+        }
+        if (byteV >= 81.5 && byteV <= 116.5) {
+          float tNorm = clamp((byteV - 84.0) / 30.0, 0.0, 1.0);
+          float zZh = 4.0 - tNorm * 4.2;
+          return vec3(1.0, zZh, 1.0);
+        }
+        return vec3(0.0, 6.0, 0.0);
+      }
+
+      vec3 sampleCleanBathy(vec2 uv) {
+        if (uPackVersion >= 0.5) return vec3(0.0, 6.0, 0.0);
+        vec2 texCoord = uv / max(uTexelSize, vec2(1e-5)) - 0.5;
+        vec2 i0 = floor(texCoord);
+        vec2 f = clamp(texCoord - i0, vec2(0.0), vec2(1.0));
+
+        vec2 uv00 = clamp((i0 + vec2(0.5, 0.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+        vec2 uv10 = clamp((i0 + vec2(1.5, 0.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+        vec2 uv01 = clamp((i0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+        vec2 uv11 = clamp((i0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+
+        vec3 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b);
+        vec3 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b);
+        vec3 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b);
+        vec3 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b);
+
+        float w00 = (1.0 - f.x) * (1.0 - f.y);
+        float w10 = f.x * (1.0 - f.y);
+        float w01 = (1.0 - f.x) * f.y;
+        float w11 = f.x * f.y;
+
+        float tidalCov = d00.x * w00 + d10.x * w10 + d01.x * w01 + d11.x * w11;
+        if (tidalCov < 0.02) return vec3(0.0, 6.0, 0.0);
+
+        float zZhSum =
+          d00.y * d00.x * w00 +
+          d10.y * d10.x * w10 +
+          d01.y * d01.x * w01 +
+          d11.y * d11.x * w11;
+        float zZh = zZhSum / max(tidalCov, 0.0001);
+        float oysterCov = (d00.z * w00 + d10.z * w10 + d01.z * w01 + d11.z * w11) / max(tidalCov, 0.0001);
+        return vec3(tidalCov, zZh, clamp(oysterCov, 0.0, 1.0));
+      }
+
+      // Rotated-octave multi-directional wind capillary height for physically to-scale aerial water normals
+      float evalCapillaryWaveHeight(vec2 pWorld, float t) {
+        // Fine wind-driven wavelets (~2..6 m wavelength in world space, zero regular plaid grid!)
+        vec2 p1 = vec2(pWorld.x * 0.86 + pWorld.y * 0.51, -pWorld.x * 0.51 + pWorld.y * 0.86);
+        vec2 p2 = vec2(pWorld.x * 0.34 - pWorld.y * 0.94,  pWorld.x * 0.94 + pWorld.y * 0.34);
+        vec2 p3 = vec2(pWorld.x * 0.72 + pWorld.y * 0.69, -pWorld.x * 0.69 + pWorld.y * 0.72);
+
+        float n1 = noise2(p1 * vec2(150.0, 310.0) + vec2(t * 0.55, -t * 0.32));
+        float n2 = noise2(p2 * vec2(260.0, 490.0) + vec2(-t * 0.42, t * 0.64));
+        float n3 = noise2(p3 * vec2(480.0, 760.0) + vec2(t * 0.78, t * 0.48));
+        return n1 * 0.46 + n2 * 0.34 + n3 * 0.20;
+      }
+
+      // Single solar-disc cone ray across the heightfield (uniform stride per ray -> ZERO striping/noise!)
+      // Returns vec2(occlusion [0..1], hitDistUv)
+      vec2 traceConeRay(
+        vec2 uv,
+        vec2 rayDir,
+        float baseH,
+        float slope,
+        float nearEnd,
+        float maxUvDist,
+        float extraBias,
+        float penVertRatio,
+        float staggerFrac,
+        float minStepUv
+      ) {
+        float maxOcc = 0.0;
+        float hitDist = maxUvDist;
+        float prevDist = nearEnd;
+
+        for (int k = 1; k <= 32; k++) {
+          float t1 = float(k) / 32.0;
+          float d1 = nearEnd + (maxUvDist - nearEnd) * (t1 * t1 * 0.44 + t1 * 0.56);
+          float stepLen = max(minStepUv, d1 - prevDist);
+          float distUv = max(nearEnd, prevDist + stepLen * (0.5 + staggerFrac));
+          prevDist = d1;
+
+          vec2 sUv = uv + rayDir * distUv;
+          if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
+
+          vec3 sHao = texture2D(uHeightAoMap, sUv).rgb;
+          if (uPackVersion < 0.5 && sHao.g < 0.50) break;
+
+          float rayH = baseH + distUv * slope;
+          if (rayH > 1.02) break;
+
+          float sampleH = needsSrgbDataUndo() ? pow(max(sHao.r, 0.0), 2.2) : sHao.r;
+          float bias = max(extraBias, stepLen * slope * 0.42);
+          float diff = sampleH - rayH;
+          if (diff > bias) {
+            float penH = max(0.010, distUv * slope * penVertRatio);
+            float occ = smoothstep(bias, bias + penH, diff);
+            if (occ > maxOcc) {
+              maxOcc = occ;
+              hitDist = distUv;
+            }
+            if (maxOcc > 0.99) break;
+          }
+        }
+        return vec2(maxOcc, hitDist);
+      }
+
+      // Matt DesLauriers Physical Solar-Disc Cone Soft Shadows:
+      // Returns vec2(shadowVisibility [0..1], normalizedHitDistance [0..1])
+      vec2 computeSoftCastShadow(vec2 uv, float baseH, float surfMask, float isSubmergedWater, bool isLigneClaire) {
+        if (uShadowStrength < 0.01) return vec2(1.0, 0.0);
+
+        float slope = max(0.18, uHeightRaySlope);
+        bool isWall = (uPackVersion < 0.5 && surfMask > 0.47 && surfMask < 0.72);
+        bool isTree = (uPackVersion < 0.5 && surfMask >= 0.72);
+        bool isWaterSurf = (uPackVersion < 0.5 && isSubmergedWater > 0.5);
+
+        float grazingT = smoothstep(0.58, 0.08, uSunDir.y);
+        float reachCap = uTransparentBg > 0.5 ? 0.088 : 0.45;
+        float maxUvDist = clamp(1.0 / slope, 0.020, reachCap);
+
+        float refTexel = uTransparentBg > 0.5 ? max(uTexelSize.x, 1.0 / 1536.0) : uTexelSize.x;
+
+        float startTexels = isWall ? 3.8 : (isTree ? 2.6 : 1.15);
+        float extraBias = isTree ? 0.056 : (isWall ? 0.032 : (isWaterSurf ? 0.012 : 0.007));
+        float strengthMul = isTree ? 0.38 : (isWaterSurf ? 0.62 : 0.88);
+        float effStrength = clamp(uShadowStrength * strengthMul, 0.0, 0.88);
+
+        float contactStep = refTexel * 1.15;
+        float nearStart = refTexel * startTexels;
+        float nearEnd = min(maxUvDist, nearStart + contactStep * 10.0);
+        float contactOcc = 0.0;
+        float contactDist = nearEnd;
+
+        for (int i = 0; i < 10; i++) {
+          float distUv = nearStart + float(i) * contactStep;
+          if (distUv > maxUvDist) break;
+          vec2 sUv = uv + uSunDir2D * distUv;
+          if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
+          vec3 sHao = texture2D(uHeightAoMap, sUv).rgb;
+          if (uPackVersion < 0.5 && sHao.g < 0.50) break;
+          float rayH = baseH + distUv * slope;
+          if (rayH > 1.02) break;
+
+          float sampleH = needsSrgbDataUndo() ? pow(max(sHao.r, 0.0), 2.2) : sHao.r;
+          float bias = max(extraBias, contactStep * slope * 0.45);
+          float diff = sampleH - rayH;
+          if (diff > bias) {
+            float penH = max(0.006, distUv * slope * 0.07);
+            float occ = smoothstep(bias, bias + penH, diff);
+            if (occ > contactOcc) {
+              contactOcc = occ;
+              contactDist = distUv;
+            }
+            if (contactOcc > 0.985) {
+              return vec2(1.0 - contactOcc * effStrength, clamp(contactDist / max(0.02, maxUvDist), 0.0, 1.0));
+            }
+          }
+        }
+
+        vec2 perp2D = vec2(-uSunDir2D.y, uSunDir2D.x);
+        float sunAng = isLigneClaire ? mix(0.012, 0.036, grazingT) : mix(0.018, 0.050, grazingT);
+        float penVertRatio = isLigneClaire ? mix(0.08, 0.20, grazingT) : mix(0.11, 0.26, grazingT);
+        float farFadeFloor = mix(0.84, 0.56, grazingT);
+        float fadeEnd = max(0.06, maxUvDist * 0.95);
+
+        vec2 r0 = traceConeRay(uv, normalize(uSunDir2D - perp2D * sunAng), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, -0.28, contactStep);
+        vec2 r1 = traceConeRay(uv, normalize(uSunDir2D - perp2D * (sunAng * 0.48)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, -0.14, contactStep);
+        vec2 r2 = traceConeRay(uv, uSunDir2D, baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.0, contactStep);
+        vec2 r3 = traceConeRay(uv, normalize(uSunDir2D + perp2D * (sunAng * 0.48)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.14, contactStep);
+        vec2 r4 = traceConeRay(uv, normalize(uSunDir2D + perp2D * sunAng), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.28, contactStep);
+
+        float mFade0 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r0.y) : 1.0;
+        float mFade1 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r1.y) : 1.0;
+        float mFade2 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r2.y) : 1.0;
+        float mFade3 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r3.y) : 1.0;
+        float mFade4 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r4.y) : 1.0;
+
+        float a0 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r0.y)) * mFade0;
+        float a1 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r1.y)) * mFade1;
+        float a2 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r2.y)) * mFade2;
+        float a3 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r3.y)) * mFade3;
+        float a4 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r4.y)) * mFade4;
+
+        float farOcc =
+          r0.x * a0 * 0.13 +
+          r1.x * a1 * 0.22 +
+          r2.x * a2 * 0.30 +
+          r3.x * a3 * 0.22 +
+          r4.x * a4 * 0.13;
+
+        float wSum = r0.x * 0.13 + r1.x * 0.22 + r2.x * 0.30 + r3.x * 0.22 + r4.x * 0.13 + 0.0001;
+        float avgDist = (r0.x * r0.y * 0.13 + r1.x * r1.y * 0.22 + r2.x * r2.y * 0.30 + r3.x * r3.y * 0.22 + r4.x * r4.y * 0.13) / wSum;
+
+        float occ = max(contactOcc, farOcc);
+        float finalDist = contactOcc >= farOcc ? contactDist : avgDist;
+        return vec2(1.0 - occ * effStrength, clamp(finalDist / max(0.02, maxUvDist), 0.0, 1.0));
+      }
+
+      // Curated Matt DesLauriers coastal gouache pigment harmonization (used for Gouache/Aquarelle; bypassed in Ligne Claire!)
+      vec3 harmonizeEditorialPigment(vec3 albSrgb, vec2 worldCoord, float isWater) {
+        float luma = dot(albSrgb, vec3(0.299, 0.587, 0.114));
+        float sat = max(max(albSrgb.r, albSrgb.g), albSrgb.b) - min(min(albSrgb.r, albSrgb.g), albSrgb.b);
+
+        float macroWash = fbm(worldCoord * 18.0) - 0.5;
+        float medBrush  = fbm(worldCoord * 68.0) - 0.5;
+
+        float isGreen = smoothstep(0.02, 0.11, albSrgb.g - max(albSrgb.r * 0.92, albSrgb.b));
+        float isMeadow = isGreen * smoothstep(0.54, 0.72, luma);
+        float isForest = isGreen * (1.0 - isMeadow);
+        float isRoofRed = smoothstep(0.12, 0.28, albSrgb.r - albSrgb.b) * smoothstep(0.06, 0.20, albSrgb.r - albSrgb.g);
+        float isSandRoad = (1.0 - isGreen) * (1.0 - isRoofRed) * (1.0 - isWater) * smoothstep(0.68, 0.84, luma) * (1.0 - smoothstep(0.12, 0.28, sat));
+
+        vec3 outCol = albSrgb;
+
+        vec3 sageMeadow = mix(vec3(0.60, 0.68, 0.45), vec3(0.68, 0.73, 0.51), clamp(0.5 + macroWash * 1.1, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, sageMeadow, 0.52), isMeadow);
+
+        vec3 deepPine = vec3(0.20, 0.36, 0.26);
+        vec3 warmSage = vec3(0.38, 0.52, 0.30);
+        vec3 forestPigment = mix(deepPine, warmSage, clamp(smoothstep(0.28, 0.54, luma) + macroWash * 0.45 + medBrush * 0.25, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, forestPigment, 0.45), isForest);
+
+        vec3 warmTerra = mix(vec3(0.75, 0.36, 0.22), vec3(0.83, 0.44, 0.27), clamp(0.5 + medBrush * 1.3, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, warmTerra, 0.42), isRoofRed);
+
+        vec3 warmLimestone = mix(vec3(0.90, 0.84, 0.72), vec3(0.94, 0.88, 0.77), clamp(0.5 + macroWash * 0.8, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, warmLimestone, 0.40), isSandRoad);
+
+        return clamp(outCol, 0.0, 1.0);
+      }
+
+      void main() {
+        // Aspect-preserving pan & zoom mapping into [0..1] G-Buffer UV
+        vec2 centered = (vScreenUv - 0.5);
+        if (uViewportAspect >= 1.0) {
+          centered.x *= uViewportAspect;
+        } else {
+          centered.y /= max(0.2, uViewportAspect);
+        }
+        vec2 worldUv = centered / max(0.008, uZoom) + uPan;
+        float tScale = max(0.01, uTileScale);
+        vec2 mapUv = (worldUv - uTileOffset) / tScale + 0.5;
+
+        // Clean warm archival paper margin outside the map bounds (or discard when compositing multi-tile quads)
+        vec3 paperBg = mix(uMistColor * 0.96, vec3(0.93, 0.91, 0.87), 0.45);
+        float quadMargin = uTransparentBg > 0.5 ? uTexelSize.x * 2.5 : 0.0;
+        if (mapUv.x < quadMargin || mapUv.x > 1.0 - quadMargin || mapUv.y < quadMargin || mapUv.y > 1.0 - quadMargin) {
+          if (uTransparentBg > 0.5) discard;
+          float paperGrain = (noise2(gl_FragCoord.xy * 0.35) - 0.5) * 0.020;
+          gl_FragColor = vec4(clamp(paperBg + paperGrain, 0.0, 1.0), 1.0);
+          return;
+        }
+
+        // Exact axis-aligned tile seam clip in PLAN multi-tile mode:
+        // Each tile spans [0.03..0.97] while synthesized passes pad to ~[0.023..0.977],
+        // so clipping at [0.0296..0.9704] keeps 100% pure interior AO/height/albedo with ZERO dark seam lines!
+        if (uIsPlan > 0.5 && uTransparentBg > 0.5 && uPackVersion < 0.5) {
+          float planMin = 0.0296;
+          float planMax = 0.9704;
+          if (mapUv.x < planMin || mapUv.x > planMax || mapUv.y < planMin || mapUv.y > planMax) {
+            discard;
+          }
+        }
+
+        // World-continuous mosaic UV in canonical 512 m units (100% identical across 4096 m regional & 512 m HD layers!)
+        vec2 mosaicUv = (mapUv - 0.5) * tScale + uTileOffset + 0.5;
+
+        // Pixel Art Iso UV quantization
+        vec2 sampleUv = mapUv;
+        if (uDaMode > 2.5) {
+          float pGrid = 440.0;
+          sampleUv = (floor(mapUv * pGrid) + 0.5) / pGrid;
+        }
+
+        bool isLigneClaire = (uDaMode > 0.5 && uDaMode < 1.5);
+        float zoomT = smoothstep(1.15, 4.8, uZoom);
+        float regionalT = 1.0 - smoothstep(0.18, 0.82, uZoom);
+
+        // 1. Decode G-Buffer cleanly
+        vec3 haoRaw = texture2D(uHeightAoMap, sampleUv).rgb;
+        bool undoGamma = needsSrgbDataUndo();
+        float heightVal = undoGamma ? pow(max(haoRaw.r, 0.0), 2.2) : haoRaw.r;
+        float rawAo     = undoGamma ? pow(max(haoRaw.g, 0.0), 2.2) : haoRaw.g;
+
+        vec3 albSrgb = texture2D(uAlbedoMap, sampleUv).rgb;
+        vec3 N = decodeNormal(sampleUv);
+
+        // Detect transparent/empty background pixels outside tile diamond (exact AO=0 mask on IGN synth)
+        float emptyAoThresh = uTransparentBg > 0.5 ? 0.66 : 0.14;
+        float isEmptyBg = (uPackVersion < 0.5)
+          ? step(rawAo, emptyAoThresh)
+          : step(length(albSrgb), 0.024) * step(heightVal, 0.005);
+        if (isEmptyBg > 0.5) {
+          if (uTransparentBg > 0.5) discard;
+          float paperGrain = (noise2(gl_FragCoord.xy * 0.35) - 0.5) * 0.020;
+          gl_FragColor = vec4(clamp(paperBg + paperGrain, 0.0, 1.0), 1.0);
+          return;
+        }
+
+        // Seamless multi-tile compositing: suppress edge-ink & bilinear #000 AO dip near outer tile diamond border
+        vec2 refTexelVec = uTransparentBg > 0.5 ? max(uTexelSize, vec2(1.0 / 1536.0)) : uTexelSize;
+        float onTileOuterEdge = 0.0;
+        if (uTransparentBg > 0.5 && uPackVersion < 0.5) {
+          vec2 bOff = refTexelVec * 2.4;
+          float eR = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eL = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eU = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eD = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          onTileOuterEdge = clamp(eR + eL + eU + eD, 0.0, 1.0);
+          if (onTileOuterEdge > 0.5 && rawAo < 0.90) {
+            rawAo = max(rawAo, 0.94);
+          }
+        }
+        float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
+        float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
+
+        // Wide/Regional Zoom-Out 4-tap Safe Anti-Aliasing
+        if (regionalT > 0.04 && uDaMode < 2.5) {
+          vec2 aaOff = refTexelVec * mix(0.65, 1.85, regionalT);
+          vec3 s1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(aaOff.x, aaOff.y), vec2(0.002), vec2(0.998))).rgb;
+          vec3 s2 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(-aaOff.x, aaOff.y), vec2(0.002), vec2(0.998))).rgb;
+          vec3 s3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(aaOff.x, -aaOff.y), vec2(0.002), vec2(0.998))).rgb;
+          vec3 s4 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(-aaOff.x, -aaOff.y), vec2(0.002), vec2(0.998))).rgb;
+          float w1 = step(0.03, length(s1));
+          float w2 = step(0.03, length(s2));
+          float w3 = step(0.03, length(s3));
+          float w4 = step(0.03, length(s4));
+          float wSum = 1.0 + w1 + w2 + w3 + w4;
+          vec3 aaCol = (albSrgb + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / wSum;
+          albSrgb = mix(albSrgb, aaCol, regionalT * 0.72);
+        }
+
+        // Zoom-Adaptive Sub-Texel Edge-Aware Sharpening
+        if (zoomT > 0.02 && uDaMode < 2.5) {
+          vec2 sOff = uTexelSize * mix(0.55, 0.36, zoomT);
+          vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aN3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aN4 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+          vec3 avgA = (aN1 + aN2 + aN3 + aN4) * 0.25;
+          vec3 detail = clamp(albSrgb - avgA, vec3(-0.15), vec3(0.15));
+          albSrgb = clamp(albSrgb + detail * (zoomT * 0.45), 0.0, 1.0);
+        }
+
+        // 2. REAL SHOM / IGN LITTO3D BATHYMETRIC TIDAL WATER & FORESHORE UNCOVERING
+        vec3 bathyInfo = sampleCleanBathy(sampleUv);
+        float tidalCov = bathyInfo.x;
+        float zZh = bathyInfo.y;
+        float oysterCov = bathyInfo.z;
+        float waterDepth = uTideHeightM - zZh; // > 0 = submerged, <= 0 = uncovered at this exact date & hour!
+
+        float isSubmergedTidal = 0.0;
+        float isUncoveredWet = 0.0;
+        float wetFactor = 0.0;
+        float shoreFoam = 0.0;
+
+        if (tidalCov > 0.08) {
+          // Smooth organic micro-shoreline modulation (+/- 0.05 m) so waterline follows natural sand ripples
+          float shoreMicro = (noise2(mosaicUv * 95.0) - 0.5) * 0.07 + (noise2(mosaicUv * 260.0) - 0.5) * 0.03;
+          float effDepth = waterDepth + shoreMicro;
+
+          // Build authentic uncovered seabed/foreshore pigment (sandbanks, estuarine vasieres, eelgrass & DDTM 33 oyster parks)
+          float bedMacro = fbm(mosaicUv * 14.0);
+          float bedFine  = fbm(mosaicUv * 72.0);
+          float sandMask = smoothstep(1.95, 2.75, zZh + (bedMacro - 0.5) * 0.55);
+
+          // Golden Aquitaine foreshore sand (dry upper sandbank -> damp warm ochre sand near tide edge)
+          vec3 drySand = mix(vec3(0.84, 0.77, 0.62), vec3(0.79, 0.71, 0.56), bedFine);
+          vec3 wetSand = mix(vec3(0.61, 0.54, 0.42), vec3(0.55, 0.49, 0.38), bedFine);
+
+          // Bassin d'Arcachon estuarine mudflats (vasieres) + natural olive-sage eelgrass beds (herbiers de zosteres)
+          vec3 mudBase = mix(vec3(0.47, 0.46, 0.40), vec3(0.39, 0.41, 0.36), bedFine);
+          float zostereNoise = fbm(mosaicUv * 26.0 + vec2(4.2, -3.1));
+          float zostereMask = smoothstep(0.52, 0.72, zostereNoise) * (1.0 - sandMask) * smoothstep(2.35, 1.15, zZh);
+          vec3 mudCol = mix(mudBase, vec3(0.29, 0.37, 0.26), zostereMask * 0.62);
+
+          // Subtle wet tidal drainage rivulets across exposed mudflats
+          float rivulet = smoothstep(0.68, 0.84, abs(noise2(mosaicUv * 58.0) - 0.5) * 2.0);
+          mudCol = mix(mudCol, vec3(0.34, 0.41, 0.40), rivulet * (1.0 - sandMask) * 0.25);
+
+          float dryHeight = max(0.0, -effDepth);
+          wetFactor = (1.0 - smoothstep(0.0, 0.42, dryHeight)) * tidalCov;
+          vec3 sandCol = mix(drySand, wetSand, smoothstep(0.42, 0.0, dryHeight));
+          vec3 foreshoreCol = mix(mudCol, sandCol, sandMask);
+
+          // Official DDTM 33 Oyster Parks (parcs a huitres): to-scale parallel rows of oyster tables & pignots!
+          if (oysterCov > 0.10) {
+            float rowVis = smoothstep(0.22, 1.35, uZoom);
+            // Rotated slightly to match Bassin oyster concessions (~2.4 m parallel table rows)
+            vec2 oUv = vec2(mosaicUv.x * 0.94 + mosaicUv.y * 0.34, -mosaicUv.x * 0.34 + mosaicUv.y * 0.94);
+            float rowWave = sin(oUv.y * 1250.0);
+            float bayBreak = smoothstep(0.06, 0.14, abs(fract(oUv.x * 18.0) - 0.5));
+            float tableRow = smoothstep(-0.15, 0.35, rowWave) * bayBreak;
+            float bagDetail = noise2(oUv * vec2(1800.0, 620.0));
+
+            vec3 oysterRack = mix(vec3(0.24, 0.25, 0.22), vec3(0.33, 0.31, 0.26), bagDetail);
+            vec3 oysterAisle = mix(vec3(0.42, 0.45, 0.42), vec3(0.36, 0.42, 0.43), bedFine);
+            vec3 parkMacro = mix(vec3(0.32, 0.34, 0.30), vec3(0.40, 0.42, 0.37), bedFine);
+            vec3 parkDetail = mix(oysterAisle, oysterRack, tableRow);
+            vec3 parkCol = mix(parkMacro, parkDetail, rowVis * 0.85);
+
+            // Subtle wooden boundary stakes (pignots) along parcel fringes
+            float pignot = smoothstep(0.22, 0.55, oysterCov) * (1.0 - smoothstep(0.55, 0.85, oysterCov));
+            parkCol = mix(parkCol, vec3(0.36, 0.28, 0.20), pignot * 0.35);
+
+            foreshoreCol = mix(foreshoreCol, parkCol, clamp(oysterCov * 0.94, 0.0, 1.0));
+          }
+
+          // Physically grounded Bassin d'Arcachon bathymetric water color (Lambert-Beer absorption over seabed!)
+          float dPos = max(0.0, effDepth);
+          // Shallow translucent aqua-jade (0..0.8 m) -> mid coastal cerulean-teal (0.8..2.6 m) -> deep channel marine blue (>2.6 m)
+          vec3 shallowWaterCol = vec3(0.37, 0.62, 0.65);
+          vec3 midWaterCol     = vec3(0.22, 0.48, 0.59);
+          vec3 deepWaterCol    = vec3(0.13, 0.33, 0.47);
+          vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.15, 1.65, dPos));
+          waterBody = mix(waterBody, deepWaterCol, smoothstep(1.55, 4.40, dPos));
+
+          // Subtle natural turbidity/current tonal variation across wide Bassin expanses
+          waterBody *= 0.96 + 0.08 * bedMacro;
+
+          // Optical water clarity: seabed (sandbanks & oyster tables!) shines softly through the first 0.55 m of shallow water!
+          float waterOpacity = 1.0 - exp(-dPos * 3.8);
+          vec3 submergedCol = mix(foreshoreCol * vec3(0.84, 0.95, 1.00), waterBody, clamp(waterOpacity * 0.92 + 0.08, 0.0, 1.0));
+
+          // Smooth 6 cm waterline transition between uncovered foreshore and shallow water
+          float subMask = smoothstep(-0.04, 0.08, effDepth);
+          vec3 tidalSurfaceCol = mix(foreshoreCol, submergedCol, subMask);
+
+          // Delicate natural shoreline foam meniscus right at the moving waterline (0..15 cm depth)
+          float foamNoise = noise2(mosaicUv * 240.0 + vec2(uTime * 0.14, -uTime * 0.09));
+          shoreFoam = smoothstep(0.0, 0.035, effDepth) * (1.0 - smoothstep(0.04, 0.17, effDepth)) * smoothstep(0.32, 0.72, foamNoise) * tidalCov;
+          tidalSurfaceCol = mix(tidalSurfaceCol, vec3(0.91, 0.94, 0.94), shoreFoam * 0.46);
+
+          // Blend cleanly into dry land albedo along the 1-texel shoreline mask
+          albSrgb = mix(albSrgb, tidalSurfaceCol, tidalCov);
+          isSubmergedTidal = subMask * tidalCov;
+          isUncoveredWet = (1.0 - subMask) * tidalCov;
+        }
+
+        float isFallbackWater = (1.0 - tidalCov) * smoothstep(0.06, 0.16, albSrgb.b - albSrgb.r) * smoothstep(0.32, 0.55, albSrgb.b);
+        float isWater = clamp(max(isSubmergedTidal, isFallbackWater), 0.0, 1.0);
+        float isAnyTidal = max(tidalCov, isFallbackWater);
+        float isGreen = (1.0 - isAnyTidal) * smoothstep(0.02, 0.10, albSrgb.g - max(albSrgb.r * 0.94, albSrgb.b));
+        float isRoofRed = (1.0 - isAnyTidal) * smoothstep(0.12, 0.26, albSrgb.r - albSrgb.b) * smoothstep(0.06, 0.18, albSrgb.r - albSrgb.g);
+        float albLuma = dot(albSrgb, vec3(0.299, 0.587, 0.114));
+        float albSat = max(max(albSrgb.r, albSrgb.g), albSrgb.b) - min(min(albSrgb.r, albSrgb.g), albSrgb.b);
+        float isAsphalt = (1.0 - isAnyTidal) * (1.0 - isGreen) * (1.0 - isRoofRed) * (1.0 - smoothstep(0.04, 0.10, albSat)) * smoothstep(0.32, 0.46, albLuma) * (1.0 - smoothstep(0.62, 0.74, albLuma));
+
+        // Crisp Villes Vivantes Architectural & Canopy Silhouette Ink
+        float tapScale = mix(uPackVersion >= 1.5 ? 0.65 : 0.72, 0.42, zoomT);
+        vec2 dx = vec2(uTexelSize.x * tapScale, 0.0);
+        vec2 dy = vec2(0.0, uTexelSize.y * tapScale);
+        vec3 nR = decodeNormal(clamp(sampleUv + dx, vec2(0.001), vec2(0.999)));
+        vec3 nL = decodeNormal(clamp(sampleUv - dx, vec2(0.001), vec2(0.999)));
+        vec3 nU = decodeNormal(clamp(sampleUv + dy, vec2(0.001), vec2(0.999)));
+        vec3 nD = decodeNormal(clamp(sampleUv - dy, vec2(0.001), vec2(0.999)));
+        float nEdge = smoothstep(mix(0.42, 0.34, zoomT), mix(0.96, 0.78, zoomT), length(nR - nL) + length(nU - nD));
+
+        float hR = decodeHeight(clamp(sampleUv + dx, vec2(0.001), vec2(0.999)));
+        float hL = decodeHeight(clamp(sampleUv - dx, vec2(0.001), vec2(0.999)));
+        float hU = decodeHeight(clamp(sampleUv + dy, vec2(0.001), vec2(0.999)));
+        float hD = decodeHeight(clamp(sampleUv - dy, vec2(0.001), vec2(0.999)));
+        float surfR = texture2D(uHeightAoMap, clamp(sampleUv + dx, vec2(0.001), vec2(0.999))).b;
+        float surfL = texture2D(uHeightAoMap, clamp(sampleUv - dx, vec2(0.001), vec2(0.999))).b;
+        float surfU = texture2D(uHeightAoMap, clamp(sampleUv + dy, vec2(0.001), vec2(0.999))).b;
+        float surfD = texture2D(uHeightAoMap, clamp(sampleUv - dy, vec2(0.001), vec2(0.999))).b;
+
+        float treeSilhouette = (uPackVersion < 0.5)
+          ? smoothstep(0.42, 0.90, abs(surfR - surfL) + abs(surfU - surfD)) * step(0.65, max(max(surfR, surfL), max(surfU, surfD))) * (1.0 - onTileOuterEdge)
+          : 0.0;
+        float hEdge = smoothstep(mix(0.048, 0.036, zoomT), mix(0.140, 0.105, zoomT), abs(hR - hL) + abs(hU - hD));
+        float isRoofPlane = smoothstep(0.55, 0.78, N.y) * smoothstep(0.025, 0.075, heightVal) * (1.0 - isGreen);
+        float roofInternalMask = isRoofPlane * (1.0 - smoothstep(0.03, 0.12, hEdge));
+        float archNEdge = nEdge * (1.0 - roofInternalMask * 0.95);
+        float crispEdge = clamp(max(archNEdge * 0.72, hEdge * (1.0 - isGreen * 0.72) * 0.76), 0.0, 1.0) * (1.0 - onTileOuterEdge);
+
+        // Preserve pure curated pigments on water/foreshore & in Ligne Claire; apply DesLauriers wash on land in Gouache/Aquarelle
+        vec3 harmonized = harmonizeEditorialPigment(albSrgb, mosaicUv, isAnyTidal);
+        float harmWeight = isLigneClaire
+          ? (uPackVersion >= 1.5 ? 0.10 : 0.0)
+          : ((uPackVersion >= 1.5 ? 0.22 : 0.65) * mix(1.0, 0.45, zoomT) * (1.0 - isAnyTidal));
+        vec3 baseSrgb = mix(albSrgb, harmonized, harmWeight);
+
+        // Zoom-Adaptive Crisp Miniature-Scale Micro-Detail Synthesis (world-continuous mosaicUv -> zero tile seams!)
+        float groundDetailT = smoothstep(0.75, 3.4, uZoom);
+        if (groundDetailT > 0.02 && uDaMode < 2.5) {
+          float isGround = (1.0 - smoothstep(0.045, 0.11, heightVal)) * (1.0 - step(0.46, haoRaw.b)) * (1.0 - isWater);
+          vec2 isoUv = vec2(mosaicUv.x * 0.7071 + mosaicUv.y * 0.7071, -mosaicUv.x * 0.7071 + mosaicUv.y * 0.7071);
+
+          float grassFlow = noise2(vec2(isoUv.x * 420.0, isoUv.y * 1950.0)) - 0.5;
+          float grassTuft = (noise2(mosaicUv * 2400.0) * 0.60 + noise2(mosaicUv * 4600.0) * 0.40) - 0.5;
+          vec3 grassMicro = (vec3(0.75, 1.15, 0.52) * grassFlow * 0.075 + vec3(0.80, 1.10, 0.60) * grassTuft * 0.065) * isGround * isGreen * groundDetailT;
+
+          float earthStroke = noise2(vec2(isoUv.x * 340.0, isoUv.y * 1550.0)) - 0.5;
+          float gravelGrain = (noise2(mosaicUv * 2300.0) * 0.58 + noise2(mosaicUv * 4500.0) * 0.42) - 0.5;
+          float isGroundMineral = isGround * (1.0 - isGreen) * (1.0 - isAsphalt);
+          vec3 mineralMicro = (vec3(1.04, 0.96, 0.84) * earthStroke * 0.055 + vec3(1.00, 0.98, 0.94) * gravelGrain * 0.075) * isGroundMineral * groundDetailT;
+
+          float roadGrain = (noise2(mosaicUv * 2800.0) * 0.65 + noise2(mosaicUv * 5200.0) * 0.35 - 0.5) * 0.055 * isAsphalt * groundDetailT;
+
+          float tileWave = sin((mosaicUv.x * 1650.0 + mosaicUv.y * 920.0)) * 0.5 + 0.5;
+          float roofMicro = (tileWave - 0.5) * 0.040 * isRoofRed * zoomT;
+          float treeStipple = (noise2(mosaicUv * 1650.0) * 0.60 + noise2(mosaicUv * 3200.0) * 0.40 - 0.5) * 0.075 * isGreen * (1.0 - isGround) * zoomT;
+
+          baseSrgb = clamp(baseSrgb + grassMicro + mineralMicro + vec3(roadGrain + roofMicro + treeStipple), 0.0, 1.0);
+        }
+
+        // Live Scenarios (0 EUR): Post-Incendie & Projet Parc
+        if (uScenarioMode > 0.5 && uScenarioMode < 1.5) {
+          vec2 d = mapUv - vec2(0.38, 0.56);
+          float bNoise = fbm(mapUv * 9.0) * 0.14;
+          float bMask = (1.0 - smoothstep(0.11, 0.21, length(d) - bNoise)) * (1.0 - isAnyTidal);
+          float isVeg = smoothstep(0.02, 0.10, baseSrgb.g - baseSrgb.r);
+          vec3 charred = mix(vec3(0.28, 0.24, 0.22), vec3(0.50, 0.42, 0.34), fbm(mapUv * 45.0));
+          baseSrgb = mix(baseSrgb, charred, bMask * isVeg * 0.88);
+        } else if (uScenarioMode > 1.5) {
+          vec2 d = abs(mapUv - vec2(0.52, 0.54));
+          float pMask = (1.0 - smoothstep(0.065, 0.082, max(d.x, d.y))) * (1.0 - isAnyTidal);
+          if (pMask > 0.01) {
+            vec2 loc = fract(mapUv * 36.0);
+            float path = clamp(step(abs(loc.x - 0.5), 0.08) + step(abs(loc.y - 0.5), 0.08), 0.0, 1.0);
+            float pav = step(0.20, loc.x) * step(loc.x, 0.42) * step(0.22, loc.y) * step(loc.y, 0.42);
+            vec3 park = mix(vec3(0.52, 0.66, 0.38), vec3(0.86, 0.80, 0.69), path);
+            park = mix(park, vec3(0.79, 0.38, 0.23), pav);
+            baseSrgb = mix(baseSrgb, park, pMask * 0.90);
+          }
+        }
+
+        // 3. Physical Linear-Space Lighting (Exact 44.8 deg N Solar Astronomy + Crisp Cast Shadows)
+        vec3 albLin = srgbToLinear(baseSrgb);
+        vec3 sunDirN = normalize(uSunDir);
+        float ndlRaw = dot(N, sunDirN);
+        float ndlCrisp = clamp(ndlRaw, 0.0, 1.0);
+        float ndlWrap  = clamp((ndlRaw + 0.24) / 1.24, 0.0, 1.0);
+
+        float castShadow = 1.0;
+        float shadowDistNorm = 0.0;
+        if (uPackVersion >= 1.5) {
+          vec3 cyclesSunDir = normalize(uBakedSunDir);
+          float cyclesNdl = max(0.0, dot(N, cyclesSunDir));
+          float cyclesVis = cyclesNdl > 0.08 ? clamp(haoRaw.b / cyclesNdl, 0.0, 1.0) : 1.0;
+          float cyclesCastShadow = mix(1.0, cyclesVis, clamp(uShadowStrength * 0.94, 0.0, 0.94));
+          float sunAlign = smoothstep(0.82, 0.985, dot(sunDirN, cyclesSunDir));
+          vec2 liveRes = sunAlign < 0.99 ? computeSoftCastShadow(sampleUv, heightVal, 0.0, isWater, isLigneClaire) : vec2(cyclesCastShadow, 0.15);
+          castShadow = mix(liveRes.x, cyclesCastShadow, sunAlign);
+          shadowDistNorm = mix(liveRes.y, 0.15, sunAlign);
+        } else {
+          vec2 shadowRes = computeSoftCastShadow(sampleUv, heightVal, haoRaw.b, isWater, isLigneClaire);
+          castShadow = shadowRes.x;
+          shadowDistNorm = shadowRes.y;
+        }
+
+        float grazingSun = smoothstep(0.55, 0.10, sunDirN.y);
+        float directLit = mix(ndlWrap, ndlCrisp, isLigneClaire ? 0.74 : 0.60) * castShadow;
+
+        vec3 sunLin    = srgbToLinear(uSunColor);
+        vec3 skyLin    = srgbToLinear(uSkyColor);
+        vec3 shadowLin = srgbToLinear(uShadowTint);
+
+        float hemiUp = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 hemiAmb = mix(shadowLin * 0.92, skyLin * 0.94, hemiUp) * (uAmbientPower * 0.76 * aoVal);
+        vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.46 : 1.52));
+
+        vec3 litLin = albLin * (hemiAmb + sunContrib);
+
+        // Matt DesLauriers Atmospheric Grazing-Sun Shadow Chromatics
+        float shadowFactor = 1.0 - smoothstep(isLigneClaire ? 0.14 : 0.12, isLigneClaire ? 0.56 : 0.68, directLit);
+        vec3 nearShadowHue = isLigneClaire ? vec3(0.26, 0.31, 0.42) : vec3(0.20, 0.30, 0.44);
+        vec3 farSkyBounce  = mix(vec3(0.32, 0.42, 0.54), shadowLin * 1.15, 0.55);
+        vec3 shadowHue = mix(nearShadowHue, farSkyBounce, smoothstep(0.05, 0.75, shadowDistNorm));
+        vec3 coolBounce = albLin * shadowHue * (mix(0.30, 0.46, shadowDistNorm) * aoVal);
+        vec3 nearMult = isLigneClaire ? vec3(0.68, 0.73, 0.84) : vec3(0.76, 0.84, 0.98);
+        vec3 farMult  = isLigneClaire ? vec3(0.78, 0.84, 0.95) : vec3(0.86, 0.93, 1.08);
+        vec3 shadowMult = mix(nearMult, farMult, smoothstep(0.08, 0.80, shadowDistNorm));
+        litLin = mix(litLin, litLin * shadowMult + coolBounce * 0.26, shadowFactor * mix(0.68, 0.52, grazingSun * shadowDistNorm));
+
+        // Subtle sunlit warm cream catchlight on sun-facing roof ridges
+        float sunRidge = nEdge * smoothstep(0.42, 0.88, directLit) * (1.0 - isAnyTidal) * (1.0 - isGreen);
+        litLin += sunLin * (sunRidge * mix(0.09, 0.05, zoomT));
+
+        // 4. PHYSICALLY TO-SCALE AERIAL WATER OPTICS (Micro-Capillary Wave Normals + Schlick Fresnel + Pinpoint Glint)
+        vec3 viewDir = normalize(mix(vec3(0.0, 0.72, 0.69), vec3(0.0, 0.99, 0.14), uIsPlan));
+        if (isWater > 0.04) {
+          // Zoom-filtered micro-capillary normal perturbation (silky calm at regional zoom, delicate natural wind-ripples up close!)
+          float rippleAmp = mix(0.018, 0.085, smoothstep(0.35, 2.2, uZoom));
+          float epsW = mix(0.0014, 0.00055, zoomT);
+          float hC = evalCapillaryWaveHeight(mosaicUv, uTime);
+          float hX = evalCapillaryWaveHeight(mosaicUv + vec2(epsW, 0.0), uTime);
+          float hY = evalCapillaryWaveHeight(mosaicUv + vec2(0.0, epsW), uTime);
+          vec2 gradW = vec2(hX - hC, hY - hC) / max(epsW, 1e-4);
+          vec3 Nw = normalize(vec3(-gradW.x * rippleAmp * 0.014, 1.0, -gradW.y * rippleAmp * 0.014));
+
+          // Schlick Fresnel sky reflection (gentle aerial water mirror)
+          float ndv = clamp(dot(Nw, viewDir), 0.0, 1.0);
+          float fresnel = clamp(0.03 + 0.32 * pow(1.0 - ndv, 4.2), 0.0, 0.38);
+
+          // Crisp sunlit wavelet shading + tight pinpoint Blinn-Phong sun glint
+          vec3 H = normalize(sunDirN + viewDir);
+          float ndh = clamp(dot(Nw, H), 0.0, 1.0);
+          float specPow = mix(95.0, 180.0, zoomT);
+          float glint = pow(ndh, specPow) * smoothstep(0.10, 0.52, sunDirN.y) * mix(0.18, 0.52, smoothstep(0.35, 2.0, uZoom));
+          float waveLight = (dot(Nw, sunDirN) - dot(vec3(0.0, 1.0, 0.0), sunDirN)) * 0.45;
+
+          vec3 skyRefl = mix(skyLin * 0.78, mix(skyLin, sunLin, 0.25), smoothstep(0.15, 0.75, sunDirN.y));
+          vec3 waterOptics = mix(litLin * (1.0 + waveLight * 0.28), skyRefl * (0.68 + 0.32 * castShadow), fresnel * (1.0 - shoreFoam * 0.8));
+          waterOptics += sunLin * (glint * castShadow * (1.0 - shoreFoam));
+          litLin = mix(litLin, waterOptics, isWater);
+        }
+
+        // Glistening wet-foreshore sheen on freshly uncovered wet sand & mudflats (dryHeight < 0.42 m)
+        if (isUncoveredWet > 0.04 && wetFactor > 0.04) {
+          vec3 Hwet = normalize(sunDirN + viewDir);
+          float wetSpec = pow(clamp(dot(N, Hwet), 0.0, 1.0), 42.0) * smoothstep(0.12, 0.55, sunDirN.y) * 0.16;
+          float wetFresnel = 0.08 * pow(1.0 - clamp(dot(N, viewDir), 0.0, 1.0), 3.0);
+          litLin += (skyLin * wetFresnel + sunLin * wetSpec * castShadow) * wetFactor * isUncoveredWet;
+        }
+
+        // Balanced editorial tone-mapping back to sRGB
+        vec3 finalCol = linearToSrgb(toneMapEditorial(litLin * (isLigneClaire ? 1.10 : 1.20)));
+
+        // 5. Zoom-Adaptive Cartographic & Painterly Styling
+        float screenPaper = fbm(gl_FragCoord.xy * 0.16) * 0.55 + noise2(gl_FragCoord.xy * 0.52) * 0.45;
+        float brushStroke = fbm(vec2(gl_FragCoord.xy.x * 0.06, gl_FragCoord.xy.y * 0.24) + mosaicUv * 24.0);
+        vec3 inkCol = vec3(0.20, 0.17, 0.15);
+
+        float effOutline = uOutlineStrength * mix(1.0, 0.18, regionalT) * (1.0 - isAnyTidal);
+
+        if (regionalT > 0.02) {
+          float regLuma = dot(finalCol, vec3(0.299, 0.587, 0.114));
+          finalCol = mix(vec3(regLuma), finalCol, 1.0 + regionalT * 0.10);
+          finalCol = mix(finalCol, pow(max(finalCol, vec3(0.0)), vec3(0.94)), regionalT * 0.45);
+        }
+
+        if (uDaMode < 0.5) {
+          float grainAmp = mix(0.055, 0.028, zoomT) * mix(1.0, 0.65, regionalT) * uPainterlyStrength;
+          finalCol *= 1.0 + (screenPaper - 0.5) * grainAmp + (brushStroke - 0.5) * (mix(0.036, 0.018, zoomT) * uPainterlyStrength);
+          float gouacheEdgeWeight = mix(uPackVersion >= 1.5 ? 0.16 : 0.11, 0.12, zoomT);
+          finalCol = mix(finalCol, inkCol, crispEdge * gouacheEdgeWeight * effOutline);
+        } else if (uDaMode < 1.5) {
+          float cl = dot(finalCol, vec3(0.299, 0.587, 0.114));
+          finalCol = mix(vec3(cl), finalCol, 1.06);
+          finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.018, 0.009, zoomT);
+          float baseInkW = uPackVersion >= 1.5 ? mix(0.42, 0.46, zoomT) : mix(0.18, 0.22, zoomT);
+          float silInkW = mix(0.28, 0.16, zoomT);
+          vec3 treeInk = vec3(0.11, 0.22, 0.12);
+          float archInk = smoothstep(0.36, 0.80, crispEdge) * baseInkW * effOutline;
+          float vegInk = treeSilhouette * silInkW * effOutline;
+          finalCol = mix(finalCol, inkCol, clamp(archInk, 0.0, 0.65));
+          finalCol = mix(finalCol, treeInk, clamp(vegInk, 0.0, 0.38));
+        } else if (uDaMode < 2.5) {
+          finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.11, 0.05, zoomT) * uPainterlyStrength;
+          vec2 pOff = uTexelSize * mix(1.3, 0.55, zoomT);
+          vec3 aR = texture2D(uAlbedoMap, clamp(sampleUv + vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aL = texture2D(uAlbedoMap, clamp(sampleUv - vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aU = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
+          vec3 aD = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
+          float pool = smoothstep(0.06, 0.26, length(aR - aL) + length(aU - aD));
+          finalCol = mix(finalCol, finalCol * vec3(0.76, 0.80, 0.90), pool * mix(0.42, 0.24, zoomT));
+          finalCol = mix(finalCol, vec3(0.96, 0.94, 0.88), mix(0.12, 0.05, zoomT));
+          finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
+        } else {
+          float dith = bayer4(gl_FragCoord.xy * 0.5) - 0.5;
+          finalCol = mix(finalCol, inkCol, crispEdge * 0.34 * effOutline);
+          finalCol = floor(clamp(finalCol, 0.0, 1.0) * 12.0 + 0.5 + dith * 0.42) / 12.0;
+        }
+
+        // 6. Clean Atmospheric Aerial Perspective
+        float mistY = uTransparentBg > 0.5 ? vScreenUv.y : mapUv.y;
+        float horizonT = smoothstep(0.60, 1.0, mistY);
+        float valleyMist = (1.0 - smoothstep(0.02, 0.20, heightVal)) * smoothstep(0.36, 0.88, mistY);
+        float mistNoise = 0.85 + 0.30 * fbm((uTransparentBg > 0.5 ? vScreenUv : mapUv) * 7.0);
+        float mistAmt = clamp((horizonT * 0.48 + valleyMist * 0.30) * uMistDensity * mistNoise * mix(1.0, 0.25, zoomT), 0.0, 0.36);
+        finalCol = mix(finalCol, uMistColor, mistAmt);
+
+        gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}

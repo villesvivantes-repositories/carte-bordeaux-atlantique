@@ -1,0 +1,389 @@
+import type { VectorLayerPackClient } from './ignMultipassSynthesizer';
+
+export const CANONICAL_HD_SPAN_M = 512;
+export const REGIONAL_SPAN_M = 4096;
+export const REGIONAL_SCALE_FACTOR = REGIONAL_SPAN_M / CANONICAL_HD_SPAN_M; // 8.0
+export const OVERVIEW_SPAN_M = 16384;
+export const OVERVIEW_SCALE_FACTOR = OVERVIEW_SPAN_M / CANONICAL_HD_SPAN_M; // 32.0
+
+export type PyramidLodLevel = 0 | 1 | 2;
+
+export interface PyramidTileSpec {
+  id: string;
+  lod: PyramidLodLevel;
+  spanM: number;
+  tileScale: number;
+  ix: number;
+  iy: number;
+  centerE: number;
+  centerN: number;
+}
+
+/**
+ * Exploration territory matching the entire Gironde Ouest / Bordeaux ↔ Médoc / Blaye ↔ Bassin d'Arcachon ↔ Sanguinet map:
+ * - Easting:  352 256 .. 434 176 (5 × 16384 m = 20 × 4096 m = 160 × 512 m = 81.92 km, Océan → Est Bordeaux / Garonne)
+ * - Northing: 6 381 568 .. 6 463 488 (5 × 16384 m = 20 × 4096 m = 160 × 512 m = 81.92 km, Sanguinet / Cazaux → Blaye / Médoc)
+ * Aligned cleanly to multiples of 16384 m, 4096 m, and 512 m so LOD 0, LOD 1, and LOD 2 register to the sub-pixel!
+ */
+export const GIRONDE_BOUNDS = {
+  eMin: 352256,
+  eMax: 434176,
+  nMin: 6381568,
+  nMax: 6463488,
+  originE: 393216, // Exact center E
+  originN: 6422528, // Exact center N
+  spanE: 81920,
+  spanN: 81920,
+};
+
+export function makePyramidTile(lod: PyramidLodLevel, ix: number, iy: number): PyramidTileSpec {
+  const spanM = lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+  const tileScale = spanM / CANONICAL_HD_SPAN_M;
+  const centerE = GIRONDE_BOUNDS.eMin + (ix + 0.5) * spanM;
+  const centerN = GIRONDE_BOUNDS.nMin + (iy + 0.5) * spanM;
+  return {
+    id: `L${lod}_${spanM}_${centerE}_${centerN}`,
+    lod,
+    spanM,
+    tileScale,
+    ix,
+    iy,
+    centerE,
+    centerN,
+  };
+}
+
+export function enumerateLodTilesInBounds(
+  lod: PyramidLodLevel,
+  eMin: number,
+  eMax: number,
+  nMin: number,
+  nMax: number,
+): PyramidTileSpec[] {
+  const spanM = lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+  const maxCols = Math.round(GIRONDE_BOUNDS.spanE / spanM);
+  const maxRows = Math.round(GIRONDE_BOUNDS.spanN / spanM);
+  const ixMin = Math.max(0, Math.floor((eMin - GIRONDE_BOUNDS.eMin) / spanM));
+  const ixMax = Math.min(maxCols - 1, Math.floor((eMax - GIRONDE_BOUNDS.eMin) / spanM));
+  const iyMin = Math.max(0, Math.floor((nMin - GIRONDE_BOUNDS.nMin) / spanM));
+  const iyMax = Math.min(maxRows - 1, Math.floor((nMax - GIRONDE_BOUNDS.nMin) / spanM));
+
+  const out: PyramidTileSpec[] = [];
+  for (let iy = iyMin; iy <= iyMax; iy++) {
+    for (let ix = ixMin; ix <= ixMax; ix++) {
+      out.push(makePyramidTile(lod, ix, iy));
+    }
+  }
+  return out;
+}
+
+export interface ExplorerPlace {
+  id: string;
+  label: string;
+  centerE: number;
+  centerN: number;
+  /** Default zoom level in canonical 512 m UV units (0.015 = 80 km overview, 0.35 = town, 0.9 = neighborhood) */
+  zoom: number;
+}
+
+export const EXPLORER_PLACES: ExplorerPlace[] = [
+  {
+    id: 'bassin-arcachon',
+    label: "Bassin d'Arcachon · Vue générale",
+    centerE: 371200,
+    centerN: 6408192,
+    zoom: 0.068,
+  },
+  {
+    id: 'gironde-80km',
+    label: 'Toute la zone · Bordeaux ↔ Médoc ↔ Bassin (80 km)',
+    centerE: GIRONDE_BOUNDS.originE,
+    centerN: GIRONDE_BOUNDS.originN,
+    zoom: 0.0145,
+  },
+  {
+    id: 'cap-ferret-piquey',
+    label: 'Lège-Cap-Ferret · Grand Piquey & Parcs à huîtres',
+    centerE: 367616,
+    centerN: 6406656,
+    zoom: 0.36,
+  },
+  {
+    id: 'lege-bourg',
+    label: 'Lège · Bourg & Forêt de pins',
+    centerE: 372224,
+    centerN: 6418816,
+    zoom: 0.55,
+  },
+  {
+    id: 'arcachon-front',
+    label: "Arcachon · Front de mer & Ville d'Hiver",
+    centerE: 369152,
+    centerN: 6404608,
+    zoom: 0.42,
+  },
+  {
+    id: 'dune-pilat',
+    label: "Dune du Pilat & Banc d'Arguin",
+    centerE: 365568,
+    centerN: 6398464,
+    zoom: 0.28,
+  },
+  {
+    id: 'andernos',
+    label: 'Andernos-les-Bains · Bassin Nord',
+    centerE: 375808,
+    centerN: 6413824,
+    zoom: 0.38,
+  },
+  {
+    id: 'biganos',
+    label: 'Biganos & Delta de la Leyre',
+    centerE: 384000,
+    centerN: 6402560,
+    zoom: 0.32,
+  },
+  {
+    id: 'lacanau-ocean',
+    label: 'Lacanau-Océan · Plage & Lac',
+    centerE: 369664,
+    centerN: 6442496,
+    zoom: 0.30,
+  },
+  {
+    id: 'le-porge',
+    label: 'Le Porge · Forêt & Océan',
+    centerE: 371712,
+    centerN: 6429696,
+    zoom: 0.30,
+  },
+  {
+    id: 'sanguinet',
+    label: 'Sanguinet & Lac de Cazaux',
+    centerE: 373760,
+    centerN: 6385152,
+    zoom: 0.26,
+  },
+  {
+    id: 'bordeaux-centre',
+    label: 'Bordeaux · Place de la Bourse & Garonne',
+    centerE: 417792,
+    centerN: 6422528,
+    zoom: 0.46,
+  },
+  {
+    id: 'pessac',
+    label: 'Pessac · Métropole & Vignobles',
+    centerE: 411136,
+    centerN: 6418432,
+    zoom: 0.36,
+  },
+  {
+    id: 'saint-medard',
+    label: 'Saint-Médard-en-Jalles',
+    centerE: 405504,
+    centerN: 6429696,
+    zoom: 0.36,
+  },
+  {
+    id: 'blaye',
+    label: 'Blaye · Citadelle & Estuaire de la Gironde',
+    centerE: 412672,
+    centerN: 6456832,
+    zoom: 0.34,
+  },
+];
+
+export const EMPTY_VECTOR_PACK: VectorLayerPackClient = {
+  buildings: [],
+  roads: [],
+  waterPolygons: [],
+  waterways: [],
+  forestZones: [],
+  parcels: [],
+  oysterParks: [],
+};
+
+/** Optional Bunny.net Pull Zone CDN URL for static GitHub Pages deployment (zero Node backend required!) */
+export function getTileCdnBase(): string {
+  const raw = (import.meta.env.VITE_TILE_CDN_BASE as string | undefined) ?? '';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function isInArcachonBathyEnvelope(centerE: number, centerN: number, spanM: number): boolean {
+  const half = spanM * 0.5;
+  return (
+    centerE + half >= 352000 &&
+    centerE - half <= 394000 &&
+    centerN + half >= 6382000 &&
+    centerN - half <= 6442000
+  );
+}
+
+/**
+ * Dual-source fetch helpers:
+ * - When VITE_TILE_CDN_BASE is configured (GitHub Pages + Bunny.net CDN), fetches static pre-baked tiles from Bunny.net!
+ * - When running locally / on Cloud Run (or if a tile isn't on Bunny yet), seamlessly falls back to live /api/* endpoints.
+ */
+export async function fetchTileDsmBuffer(centerE: number, centerN: number, spanM: number, size: number): Promise<ArrayBuffer> {
+  const cdn = getTileCdnBase();
+  const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
+  if (cdn) {
+    const cdnUrl = `${cdn}/dsm/${spanM}/${centerE}_${centerN}.bin`;
+    try {
+      const r = await fetch(cdnUrl);
+      if (r.ok) return await r.arrayBuffer();
+    } catch {
+      // Fallback to backend API if available
+    }
+  }
+  const r = await fetch(apiUrl);
+  if (!r.ok) throw new Error(`Erreur MNT/LiDAR (${r.status})`);
+  return await r.arrayBuffer();
+}
+
+export async function fetchTileVectorsJson(centerE: number, centerN: number, spanM: number): Promise<VectorLayerPackClient> {
+  const cdn = getTileCdnBase();
+  const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}`;
+  if (cdn) {
+    const cdnUrl = `${cdn}/vectors/${centerE}_${centerN}.json`;
+    try {
+      const r = await fetch(cdnUrl);
+      if (r.ok) return (await r.json()) as VectorLayerPackClient;
+    } catch {
+      // Fallback to backend API if available
+    }
+  }
+  const r = await fetch(apiUrl);
+  if (!r.ok) throw new Error(`Erreur vecteurs (${r.status})`);
+  return (await r.json()) as VectorLayerPackClient;
+}
+
+export async function fetchTileBathyBuffer(centerE: number, centerN: number, spanM: number, size: number): Promise<ArrayBuffer | null> {
+  if (!isInArcachonBathyEnvelope(centerE, centerN, spanM)) return null;
+  const cdn = getTileCdnBase();
+  const apiUrl = `/api/shom/bathy?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
+  if (cdn) {
+    const cdnUrl = `${cdn}/bathy/${spanM}/${centerE}_${centerN}.bin`;
+    try {
+      const r = await fetch(cdnUrl);
+      if (r.ok) return await r.arrayBuffer();
+    } catch {
+      // Fallback
+    }
+  }
+  try {
+    const r = await fetch(apiUrl);
+    return r.ok ? await r.arrayBuffer() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadTileOrthoImage(centerE: number, centerN: number, spanM: number, px: number): Promise<HTMLImageElement | null> {
+  const cdn = getTileCdnBase();
+  const apiUrl = `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=${px}`;
+  const loadUrl = (url: string): Promise<HTMLImageElement | null> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+
+  if (cdn) {
+    const cdnUrl = `${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`;
+    return loadUrl(cdnUrl).then((img) => img ?? loadUrl(apiUrl));
+  }
+  return loadUrl(apiUrl);
+}
+
+export async function fetchTidesJson<T>(): Promise<T | null> {
+  const cdn = getTileCdnBase();
+  if (cdn) {
+    try {
+      const r = await fetch(`${cdn}/tides.json`);
+      if (r.ok) return (await r.json()) as T;
+    } catch {
+      // Fallback
+    }
+  }
+  try {
+    const r = await fetch('/api/shom/tides');
+    return r.ok ? ((await r.json()) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Exact WGS84 -> EPSG:2154 Lambert-93 conversion for direct client-side address search on GitHub Pages! */
+function wgs84ToLambert93Client(latDeg: number, lonDeg: number): { easting: number; northing: number } {
+  const a = 6378137.0;
+  const e = 0.0818191910428158;
+  const lon0 = (3 * Math.PI) / 180;
+  const n = 0.725607765053267;
+  const C = 11754255.426096;
+  const xs = 700000.0;
+  const ys = 12655612.049876;
+
+  const lat = (latDeg * Math.PI) / 180;
+  const lon = (lonDeg * Math.PI) / 180;
+  const esin = e * Math.sin(lat);
+  const latIso = Math.log(Math.tan(Math.PI / 4 + lat / 2) * Math.pow((1 - esin) / (1 + esin), e / 2));
+  const r = C * Math.exp(-n * latIso);
+  const gamma = n * (lon - lon0);
+  void a;
+  return {
+    easting: Math.round(xs + r * Math.sin(gamma)),
+    northing: Math.round(ys - r * Math.cos(gamma)),
+  };
+}
+
+export interface GeocodeResultClient {
+  label: string;
+  centerE: number;
+  centerN: number;
+}
+
+/**
+ * Searches French addresses, villages & beaches inside the 80×80 km Gironde zone.
+ * Works both with the local backend (/api/geo/geocode) AND directly on static GitHub Pages via public BAN API!
+ */
+export async function searchGirondePlace(query: string): Promise<GeocodeResultClient[]> {
+  const q = query.trim();
+  if (q.length < 2) return [];
+
+  // Try official French public BAN geocoder (CORS-enabled, 0 EUR, works directly on GitHub Pages!)
+  try {
+    const url = `https://api-adresse.data.gouv.fr/search/?q=${encodeURIComponent(q)}&lat=44.78&lon=-0.95&limit=6`;
+    const r = await fetch(url);
+    if (r.ok) {
+      const json = (await r.json()) as {
+        features?: Array<{
+          geometry?: { coordinates?: [number, number] };
+          properties?: { label?: string };
+        }>;
+      };
+      const out: GeocodeResultClient[] = [];
+      for (const f of json.features ?? []) {
+        const coords = f.geometry?.coordinates;
+        const label = f.properties?.label;
+        if (!coords || !label) continue;
+        const { easting, northing } = wgs84ToLambert93Client(coords[1], coords[0]);
+        if (
+          easting >= GIRONDE_BOUNDS.eMin &&
+          easting <= GIRONDE_BOUNDS.eMax &&
+          northing >= GIRONDE_BOUNDS.nMin &&
+          northing <= GIRONDE_BOUNDS.nMax
+        ) {
+          out.push({ label, centerE: easting, centerN: northing });
+        }
+      }
+      return out;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}

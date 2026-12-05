@@ -1,0 +1,54 @@
+name: Capturer les dalles vers Bunny.net
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Niveau de capture'
+        required: true
+        default: 'full-with-hd-presets'
+        type: choice
+        options:
+          - overview-only
+          - overview-and-regional
+          - full-with-hd-presets
+          - hd-only
+      hd_radius:
+        description: 'Rayon HD 512 m autour de chaque secteur clé (2 = 5×5 dalles, 3 = 7×7 dalles)'
+        required: false
+        default: '2'
+        type: string
+
+jobs:
+  export-bunny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Capture & upload tiles to Bunny.net Storage
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          EXPORT_MODE: ${{ inputs.mode }}
+          HD_RADIUS: ${{ inputs.hd_radius }}
+        run: |
+          if [ "$EXPORT_MODE" = "overview-only" ]; then
+            npm run export:bunny -- --overview-only --upload --concurrency=4
+          elif [ "$EXPORT_MODE" = "overview-and-regional" ]; then
+            npm run export:bunny -- --upload --concurrency=4
+          elif [ "$EXPORT_MODE" = "hd-only" ]; then
+            npm run export:bunny -- --hd-only --hd-radius="$HD_RADIUS" --upload --concurrency=4
+          else
+            npm run export:bunny -- --hd-presets --hd-radius="$HD_RADIUS" --upload --concurrency=4
+          fi
