@@ -53,6 +53,20 @@ export interface MultipassShaderUniforms {
   uHeightRaySlope: { value: number };
   /** Baked Cycles GPU sun direction in WebGL coords (+X=East, +Y=Up, +Z=South) */
   uBakedSunDir: { value: THREE.Vector3 };
+  /** Official Copernicus EFFIS 2026 Gironde Lambert-93 burn-mask texture (R=exact perimeter, G=core depth) */
+  uBurnMask: { value: THREE.Texture };
+  uHasBurnMask: { value: number };
+  /** Active camera orientation azimuth in radians (SE=45°, NE=135°, SO=-45°, NO=-135°, PLAN=0°) */
+  uOrientAz: { value: number };
+}
+
+let dummyBlackTex: THREE.DataTexture | null = null;
+function getDummyBlackTexture(): THREE.DataTexture {
+  if (!dummyBlackTex) {
+    dummyBlackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
+    dummyBlackTex.needsUpdate = true;
+  }
+  return dummyBlackTex;
 }
 
 /**
@@ -104,6 +118,9 @@ export function createMultipassPainterlyMaterial(
     uPackVersion: { value: 0.0 },
     uHeightRaySlope: { value: 8.5 },
     uBakedSunDir: { value: new THREE.Vector3(-0.683, 0.705, 0.184).normalize() },
+    uBurnMask: { value: getDummyBlackTexture() },
+    uHasBurnMask: { value: 0.0 },
+    uOrientAz: { value: (45 * Math.PI) / 180 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -171,6 +188,9 @@ export function createMultipassPainterlyMaterial(
       uniform float uPackVersion;
       uniform float uHeightRaySlope;
       uniform vec3 uBakedSunDir;
+      uniform sampler2D uBurnMask;
+      uniform float uHasBurnMask;
+      uniform float uOrientAz;
 
       varying vec2 vScreenUv;
 
@@ -905,24 +925,62 @@ export function createMultipassPainterlyMaterial(
           baseSrgb = clamp(baseSrgb + grassMicro + mineralMicro + vec3(roadGrain + roofMicro + treeStipple), 0.0, 1.0);
         }
 
-        // Live Scenarios (0 EUR): Post-Incendie & Projet Parc
-        if (uScenarioMode > 0.5 && uScenarioMode < 1.5) {
-          vec2 d = mapUv - vec2(0.38, 0.56);
-          float bNoise = fbm(mapUv * 9.0) * 0.14;
-          float bMask = (1.0 - smoothstep(0.11, 0.21, length(d) - bNoise)) * (1.0 - isAnyTidal);
-          float isVeg = smoothstep(0.02, 0.10, baseSrgb.g - baseSrgb.r);
-          vec3 charred = mix(vec3(0.28, 0.24, 0.22), vec3(0.50, 0.42, 0.34), fbm(mapUv * 45.0));
-          baseSrgb = mix(baseSrgb, charred, bMask * isVeg * 0.88);
-        } else if (uScenarioMode > 1.5) {
-          vec2 d = abs(mapUv - vec2(0.52, 0.54));
-          float pMask = (1.0 - smoothstep(0.065, 0.082, max(d.x, d.y))) * (1.0 - isAnyTidal);
-          if (pMask > 0.01) {
-            vec2 loc = fract(mapUv * 36.0);
-            float path = clamp(step(abs(loc.x - 0.5), 0.08) + step(abs(loc.y - 0.5), 0.08), 0.0, 1.0);
-            float pav = step(0.20, loc.x) * step(loc.x, 0.42) * step(0.22, loc.y) * step(loc.y, 0.42);
-            vec3 park = mix(vec3(0.52, 0.66, 0.38), vec3(0.86, 0.80, 0.69), path);
-            park = mix(park, vec3(0.79, 0.38, 0.23), pav);
-            baseSrgb = mix(baseSrgb, park, pMask * 0.90);
+        // Live Georeferenced Scenario: Official Copernicus EFFIS 2026 Gironde Burnt Areas (EPSG:2154 Lambert-93)
+        float burnMaskFinal = 0.0;
+        float burnCoreFinal = 0.0;
+        float burnRimFinal = 0.0;
+        float burnEdgeLine = 0.0;
+        if (uScenarioMode > 0.5 && uScenarioMode < 1.5 && uHasBurnMask > 0.5) {
+          // Exact inverse of worldOffsetToPanUv + ISO height parallax removal -> ground Lambert-93 (E, N)
+          float isPlanF = step(0.5, uIsPlan);
+          float sinIsoB = mix(0.57735027, 1.0, isPlanF);
+          float cosIsoB = mix(0.81649658, 0.0, isPlanF);
+          float scalePerM = mix(0.95 / (512.0 * 1.41421356), 0.94 / 512.0, isPlanF);
+          float panUB = mosaicUv.x - 0.5;
+          float panVB = (mosaicUv.y - 0.5) - heightVal * (68.0 * 1.35) * cosIsoB * scalePerM;
+          float rDistB = panUB / scalePerM;
+          float fDistB = panVB / (sinIsoB * scalePerM);
+          float cAz = cos(uOrientAz);
+          float sAz = sin(uOrientAz);
+          float rxB = mix(cAz, 1.0, isPlanF);
+          float rzB = mix(-sAz, 0.0, isPlanF);
+          float fxB = mix(-sAz, 0.0, isPlanF);
+          float fzB = mix(-cAz, -1.0, isPlanF);
+          float wxB = rDistB * rxB + fDistB * fxB;
+          float wzB = rDistB * rzB + fDistB * fzB;
+          float eastingM = 393216.0 + wxB;
+          float northingM = 6430720.0 - wzB;
+          vec2 burnUv = vec2((eastingM - 352256.0) / 81920.0, (northingM - 6381568.0) / 98304.0);
+
+          if (burnUv.x >= 0.0 && burnUv.x <= 1.0 && burnUv.y >= 0.0 && burnUv.y <= 1.0) {
+            vec2 bSamp = texture2D(uBurnMask, burnUv).rg;
+            float bPerim = smoothstep(0.14, 0.58, bSamp.r);
+            // Crisp official EFFIS contour highlight (works on both outer perimeter & unburnt interior enclaves)
+            burnEdgeLine = smoothstep(0.06, 0.42, bSamp.r) * (1.0 - smoothstep(0.56, 0.94, bSamp.r)) * (1.0 - isWater);
+            if (bPerim > 0.005) {
+              float bCore = smoothstep(0.14, 0.72, bSamp.g);
+              float isProtected = clamp(isWater + isAnyTidal + isRoofRed * 0.95 + isAsphalt * 0.85, 0.0, 1.0);
+              float isTreePix = step(0.58, haoRaw.b);
+              float isVegPix = max(isTreePix, smoothstep(0.005, 0.075, baseSrgb.g - baseSrgb.r * 0.88));
+
+              // High-contrast multi-scale soot-black charcoal, pale silver-ash & vivid rust-scorched pine belt
+              float ashMacro = fbm(mosaicUv * 16.0);
+              float ashFine = noise2(mosaicUv * 180.0) * 0.6 + noise2(mosaicUv * 420.0) * 0.4;
+              float ashStreak = smoothstep(0.58, 0.86, ashMacro) * 0.24;
+              vec3 singedPine = mix(vec3(0.66, 0.28, 0.09), vec3(0.42, 0.16, 0.06), ashFine);
+              vec3 charredCanopy = mix(vec3(0.045, 0.042, 0.045), vec3(0.15, 0.135, 0.125), ashMacro * 0.65 + ashFine * 0.35)
+                + vec3(0.24, 0.23, 0.22) * ashStreak;
+              vec3 ashSoil = mix(vec3(0.26, 0.23, 0.20), vec3(0.11, 0.10, 0.095), ashMacro * 0.7 + ashFine * 0.3);
+
+              vec3 burnVegCol = mix(singedPine, charredCanopy, bCore);
+              vec3 burnCol = mix(ashSoil, burnVegCol, isVegPix);
+              float surfaceWeight = mix(0.82, 0.98, isVegPix) * (1.0 - isProtected);
+              float effBurn = bPerim * surfaceWeight;
+              baseSrgb = mix(baseSrgb, burnCol, effBurn);
+              burnMaskFinal = effBurn;
+              burnCoreFinal = effBurn * bCore;
+              burnRimFinal = effBurn * (1.0 - bCore);
+            }
           }
         }
 
@@ -1070,13 +1128,26 @@ export function createMultipassPainterlyMaterial(
           finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
         }
 
+        // Post-lighting high-contrast EFFIS 2026 burn scar grading + crisp copper perimeter edge
+        if (burnMaskFinal > 0.005 || burnEdgeLine > 0.005) {
+          // Deepen obsidian-charcoal soot core so lighting/regional lift never washes it into flat grey
+          vec3 charredGrade = pow(max(finalCol, vec3(0.0)), vec3(1.32)) * vec3(0.56, 0.52, 0.51);
+          finalCol = mix(finalCol, charredGrade, burnCoreFinal * 0.86);
+          // Warm rust-copper glow on the heat-singed pine belt right inside the fire front
+          vec3 scorchedGrade = clamp(finalCol * vec3(1.35, 0.68, 0.34) + vec3(0.09, 0.025, 0.005), 0.0, 1.0);
+          finalCol = mix(finalCol, scorchedGrade, burnRimFinal * 0.68);
+          // Razor-sharp burnt-ember contour along the official Copernicus EFFIS perimeter & unburnt enclaves
+          finalCol = mix(finalCol, vec3(0.90, 0.36, 0.12), burnEdgeLine * 0.78);
+        }
+
         // 6. Clean Atmospheric Aerial Perspective
         float mistY = uTransparentBg > 0.5 ? vScreenUv.y : mapUv.y;
         float horizonT = smoothstep(0.60, 1.0, mistY);
         float valleyMist = (1.0 - smoothstep(0.02, 0.20, heightVal)) * smoothstep(0.36, 0.88, mistY);
         float mistNoise = 0.85 + 0.30 * fbm((uTransparentBg > 0.5 ? vScreenUv : mapUv) * 7.0);
         float mistAmt = clamp((horizonT * 0.48 + valleyMist * 0.30) * uMistDensity * mistNoise * mix(1.0, 0.25, zoomT), 0.0, 0.36);
-        finalCol = mix(finalCol, uMistColor, mistAmt);
+        // Slightly reduce mist wash-out over the burnt scar so it stays vivid at overview altitude
+        finalCol = mix(finalCol, uMistColor, mistAmt * (1.0 - burnMaskFinal * 0.45));
 
         gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
       }

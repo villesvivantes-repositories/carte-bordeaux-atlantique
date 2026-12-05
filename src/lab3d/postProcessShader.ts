@@ -9,6 +9,8 @@ export interface CloudCompositeUniforms {
   uCloudAmount: { value: number };
   uCloudSeed: { value: number };
   uCloudAltitude: { value: number };
+  /** Continuous wind-accumulated drift offset in cloud noise-cell space (zero jump when changing speed/direction) */
+  uCloudOffset: { value: THREE.Vector2 };
   /** Half-extent of the active loaded map in world-mosaic UV (clouds stay strictly over the map, never on empty paper!) */
   uMapHalfUv: { value: THREE.Vector2 };
   /** Active orientation diamond/square mask: 1.0 = PLAN (axis-aligned square), 0.0 = Isometric diamond */
@@ -49,6 +51,7 @@ export function createCloudCompositeMaterial(): {
     uCloudAmount: { value: 0.0 },
     uCloudSeed: { value: 1.37 },
     uCloudAltitude: { value: 0.52 },
+    uCloudOffset: { value: new THREE.Vector2(0, 0) },
     uMapHalfUv: { value: new THREE.Vector2(0.47, 0.47) },
     uIsPlan: { value: 0.0 },
     uSunDir: { value: new THREE.Vector3(0.6, 0.55, 0.55).normalize() },
@@ -80,6 +83,7 @@ export function createCloudCompositeMaterial(): {
       uniform float uCloudAmount;
       uniform float uCloudSeed;
       uniform float uCloudAltitude;
+      uniform vec2 uCloudOffset;
       uniform vec2 uMapHalfUv;
       uniform float uIsPlan;
       uniform vec3 uSunDir;
@@ -177,13 +181,13 @@ export function createCloudCompositeMaterial(): {
 
         float mapSize = max(uMapHalfUv.x, uMapHalfUv.y) * 2.0;
         float freqScale = clamp(mapSize * 0.24, 1.05, 18.0);
-        vec2 drift = vec2(uTime * 0.006, uTime * 0.0022);
         vec2 seedOff = vec2(uCloudSeed * 3.71, uCloudSeed * 2.19);
 
         // Smooth rotated domain warp -> 100% organic, asymmetric fair-weather cumulus clouds
-        vec2 p = mapRel * freqScale + drift + seedOff;
-        float wx = fbm3Low(vec3(p * 0.58, 1.7 + uCloudSeed * 0.31)) - 0.5;
-        float wy = fbm3Low(vec3(p * 0.58 + vec2(4.3, -2.9), 3.4 + uCloudSeed * 0.19)) - 0.5;
+        // Subtract uCloudOffset so positive wind direction visibly moves clouds along that exact compass heading!
+        vec2 p = mapRel * freqScale - uCloudOffset + seedOff;
+        float wx = fbm3Low(vec3(p * 0.58, 1.7 + uCloudSeed * 0.31 + uTime * 0.014)) - 0.5;
+        float wy = fbm3Low(vec3(p * 0.58 + vec2(4.3, -2.9), 3.4 + uCloudSeed * 0.19 + uTime * 0.012)) - 0.5;
         vec2 q = p + vec2(wx, wy) * 1.15;
 
         // Primary organic cloud masses + secondary smaller trailing puffs
@@ -212,10 +216,11 @@ export function createCloudCompositeMaterial(): {
         if (macro < 0.004) return 0.0;
 
         float mapSize = max(uMapHalfUv.x, uMapHalfUv.y) * 2.0;
+        float freqScale = clamp(mapSize * 0.24, 1.05, 18.0);
         float detailScale = clamp(mapSize * 0.72, 2.6, 52.0);
-        vec2 drift = vec2(uTime * 0.006, uTime * 0.0022);
+        vec2 detailDrift = uCloudOffset * (detailScale / max(0.01, freqScale));
         vec2 seedOff = vec2(uCloudSeed * 3.71, uCloudSeed * 2.19);
-        vec3 vPos = vec3(mapRel * detailScale + drift * 2.5 + seedOff, h * 2.8);
+        vec3 vPos = vec3(mapRel * detailScale - detailDrift + seedOff, h * 2.8 + uTime * 0.018);
 
         // Rounded 3D cauliflower turrets + fine feathery vapor tufts
         float cauli = billowCumulus3(vPos);

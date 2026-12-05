@@ -49,6 +49,7 @@ import {
 } from './ignMultipassSynthesizer';
 import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
 import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
+import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
 import {
   FreeOrbit3DScene,
   type CameraProjectionMode,
@@ -693,11 +694,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudAmount, setCloudAmount] = useState<number>(0.0);
   const [cloudAltitude, setCloudAltitude] = useState<number>(0.52);
   const [cloudSeed, setCloudSeed] = useState<number>(1.37);
+  const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
+  const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
   const [isFree3D, setIsFree3D] = useState<boolean>(false);
   const [projection3D, setProjection3D] = useState<CameraProjectionMode>('persp');
   const [nav3DMode, setNav3DMode] = useState<Navigation3DMode>('orbit');
   const [shomTides, setShomTides] = useState<ShomArcachonTidesClient | null>(null);
+  const [effis2026Meta, setEffis2026Meta] = useState<Pick<Effis2026Dataset, 'fireCount' | 'totalAreaHa'> | null>(null);
   const [focusCoords, setFocusCoords] = useState<{ e: number; n: number }>({
     e: initialPlace.centerE,
     n: initialPlace.centerN,
@@ -736,6 +740,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const cloudUniformsRef = useRef<CloudCompositeUniforms | null>(null);
   const tiltSceneRef = useRef<THREE.Scene | null>(null);
   const tiltUniformsRef = useRef<TiltShiftUniforms | null>(null);
+  const burnMaskTexRef = useRef<THREE.CanvasTexture | null>(null);
 
   // Persistent RAM caches across LOD 0 (16 km), LOD 1 (4 km), LOD 2 (512 m)
   const rawTileCacheRef = useRef<Map<string, LoadedPyramidTile>>(new Map());
@@ -770,6 +775,34 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   isFree3DRef.current = isFree3D;
 
   const oceanTimeRef = useRef<number>(0);
+  const cloudOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const cloudAmountRef = useRef<number>(cloudAmount);
+  cloudAmountRef.current = cloudAmount;
+  const cloudSpeedRef = useRef<number>(cloudSpeed);
+  cloudSpeedRef.current = cloudSpeed;
+  const cloudWindDegRef = useRef<number>(cloudWindDeg);
+  cloudWindDegRef.current = cloudWindDeg;
+
+  const advanceCloudDrift = useCallback((dtSec: number, playBoost = 1.0) => {
+    const spd = cloudSpeedRef.current;
+    if (cloudAmountRef.current < 0.005 || spd < 0.001) return;
+    const orient = orientationRef.current;
+    const isPlan = orient === 'PLAN';
+    const windRad = (cloudWindDegRef.current * Math.PI) / 180;
+    // Geographic heading (0°=N, 90°=E, 180°=S, 270°=O) -> world (wx=East, wz=South)
+    const wx = Math.sin(windRad);
+    const wz = -Math.cos(windRad);
+    const camAz = ORIENT_AZ_RAD[orient] ?? 0;
+    const rx = isPlan ? 1 : Math.cos(camAz);
+    const rz = isPlan ? 0 : -Math.sin(camAz);
+    const fx = isPlan ? 0 : -Math.sin(camAz);
+    const fz = isPlan ? -1 : -Math.cos(camAz);
+    const dmX = wx * rx + wz * rz;
+    const dmY = wx * fx + wz * fz;
+    const step = dtSec * spd * 0.075 * playBoost;
+    cloudOffsetRef.current.x += dmX * step;
+    cloudOffsetRef.current.y += dmY * step;
+  }, []);
   const streamTimerRef = useRef<number | null>(null);
   const streamSeqRef = useRef<number>(0);
   const hdPromoteTimerRef = useRef<number | null>(null);
@@ -908,6 +941,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       cloudU.uZoom.value = zoomRef.current;
       cloudU.uViewportAspect.value = rtW / Math.max(1, rtH);
       cloudU.uTime.value = oceanTimeRef.current;
+      cloudU.uCloudOffset.value.set(cloudOffsetRef.current.x, cloudOffsetRef.current.y);
 
       if (needTilt && tiltU && tiltScene) {
         const cloudRt = ensureRt(cloudRtRef);
@@ -973,6 +1007,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       uniforms.uTileScale.value = item.spec.tileScale;
       uniforms.uTransparentBg.value = 1.0;
       uniforms.uTime.value = oceanTimeRef.current;
+      uniforms.uOrientAz.value = ORIENT_AZ_RAD[orientationRef.current] ?? 0;
+      if (burnMaskTexRef.current) {
+        uniforms.uBurnMask.value = burnMaskTexRef.current;
+        uniforms.uHasBurnMask.value = 1.0;
+      }
 
       const mesh = new THREE.Mesh(quadGeo, material);
       mesh.frustumCulled = false;
@@ -1070,6 +1109,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         u.uTideLevel.value = tide.tideLevel;
         u.uTideHeightM.value = tide.heightM;
         u.uIsPlan.value = orientation === 'PLAN' ? 1.0 : 0.0;
+        u.uOrientAz.value = ORIENT_AZ_RAD[orientation] ?? 0;
+        if (burnMaskTexRef.current) {
+          u.uBurnMask.value = burnMaskTexRef.current;
+          u.uHasBurnMask.value = 1.0;
+        }
         u.uDaMode.value = PAINTERLY_DA_INDEX[daMode];
         u.uScenarioMode.value = LAB_SCENARIO_INDEX[scenario];
         u.uMistDensity.value = mistDensity;
@@ -1184,6 +1228,26 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     };
   }, []);
 
+  // Load official Copernicus EFFIS 2026 Gironde burn perimeters once & bind GPU Lambert-93 mask texture
+  useEffect(() => {
+    let cancelled = false;
+    void getEffis2026BurnMaskTexture().then((res) => {
+      if (cancelled || !res) return;
+      burnMaskTexRef.current = res.texture;
+      setEffis2026Meta({ fireCount: res.dataset.fireCount, totalAreaHa: res.dataset.totalAreaHa });
+      for (const entry of tileEntriesRef.current) {
+        entry.uniforms.uBurnMask.value = res.texture;
+        entry.uniforms.uHasBurnMask.value = 1.0;
+      }
+      if (tileEntriesRef.current.length > 0 && !isFree3DRef.current) {
+        renderFrame();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [renderFrame]);
+
   useEffect(() => {
     applyHourToGpu(playingSunRef.current ? hourRef.current : hour);
   }, [applyHourToGpu, hour]);
@@ -1269,6 +1333,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       }
       hourRef.current = curH;
       oceanTimeRef.current += smoothDt * 1.65;
+      advanceCloudDrift(smoothDt, 2.4);
 
       const readout = applyHourToGpuRef.current(curH, oceanTimeRef.current);
 
@@ -2170,13 +2235,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         lastDraw = now;
         return;
       }
-      if (now - lastDraw < 42) return;
+      const minIntervalMs = cloudAmountRef.current > 0.005 && cloudSpeedRef.current > 0.005 ? 32 : 42;
+      if (now - lastDraw < minIntervalMs) return;
       const entries = tileEntriesRef.current;
       if (entries.length === 0) return;
       const dt = Math.min(0.1, (now - lastNow) / 1000);
       lastNow = now;
       lastDraw = now;
       oceanTimeRef.current += dt;
+      advanceCloudDrift(dt, 1.0);
       const sec = oceanTimeRef.current;
       for (const entry of entries) {
         entry.uniforms.uTime.value = sec;
@@ -2185,7 +2252,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isFree3D, renderFrame]);
+  }, [isFree3D, renderFrame, advanceCloudDrift]);
 
   // Switch active orientation instantaneously around the exact geographic point under screen center!
   // Keeps the current crisp view on screen until visible tiles at the active LOD are ready (ZERO flash of flat low-res tiles!).
@@ -2901,33 +2968,51 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E2E8F0] dark:border-[#243140]">
-              <span className="font-semibold flex items-center gap-1.5">
-                <Flame className="w-3.5 h-3.5 text-[#C2592B]" />
-                <span>Scénario territorial</span>
-              </span>
-              <div className="flex items-center gap-1 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg">
-                {(
-                  [
-                    { id: 'actuel', label: 'État actuel' },
-                    { id: 'post-incendie', label: 'Post-incendie' },
-                    { id: 'projet-parc', label: 'Projet éco-parc' },
-                  ] as Array<{ id: LabScenarioMode; label: string }>
-                ).map((sc) => (
-                  <button
-                    key={sc.id}
-                    type="button"
-                    onClick={() => setScenario(sc.id)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
-                      scenario === sc.id
-                        ? 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs'
-                        : 'text-[#526273] dark:text-[#93A5B8] hover:text-[#141C24]'
-                    }`}
-                  >
-                    {sc.label}
-                  </button>
-                ))}
+            <div className="space-y-1.5 pb-2 border-b border-[#E2E8F0] dark:border-[#243140]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold flex items-center gap-1.5">
+                  <Flame className="w-3.5 h-3.5 text-[#C2592B]" />
+                  <span>Scénario territorial</span>
+                </span>
+                <div className="flex items-center gap-1 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg">
+                  {(
+                    [
+                      { id: 'actuel', label: 'État actuel' },
+                      { id: 'post-incendie', label: 'Post-incendie 2026' },
+                    ] as Array<{ id: LabScenarioMode; label: string }>
+                  ).map((sc) => (
+                    <button
+                      key={sc.id}
+                      type="button"
+                      onClick={() => setScenario(sc.id)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                        scenario === sc.id
+                          ? 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs'
+                          : 'text-[#526273] dark:text-[#93A5B8] hover:text-[#141C24]'
+                      }`}
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
               </div>
+              {scenario === 'post-incendie' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7C3A1E] dark:text-[#F0B290] bg-[#FDF2EC] dark:bg-[#2A1B14] rounded-lg px-2.5 py-1.5">
+                  <span>
+                    Périmètres officiels Copernicus EFFIS 2026
+                    {effis2026Meta
+                      ? ` · ${effis2026Meta.fireCount} foyers (${effis2026Meta.totalAreaHa.toLocaleString('fr-FR')} ha)`
+                      : ' · Le Porge / Médoc'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => flyToCoordinates(382880, 6423830, 0.028)}
+                    className="px-2 py-0.5 rounded bg-[#C2592B] text-white font-medium hover:bg-[#A64820] cursor-pointer whitespace-nowrap"
+                  >
+                    Voir la zone brûlée
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -3016,7 +3101,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
                 <label className="space-y-1">
                   <div className="flex justify-between text-[11px] text-[#526273]">
                     <span>Tilt-Shift</span>
@@ -3093,6 +3178,47 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                     step={0.02}
                     value={cloudAltitude}
                     onChange={(e) => setCloudAltitude(Number(e.target.value))}
+                    className="w-full accent-[#1D5B79]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-[#526273]">
+                    <span>Vitesse</span>
+                    <span className="font-mono tabular-nums">{cloudSpeed.toFixed(1)}×</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={3}
+                    step={0.05}
+                    value={cloudSpeed}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setCloudSpeed(v);
+                      if (v > 0.05 && cloudAmount < 0.05) setCloudAmount(0.56);
+                    }}
+                    className="w-full accent-[#1D5B79]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-[#526273]">
+                    <span>Sens du vent</span>
+                    <span className="font-mono tabular-nums">
+                      → {formatCompassDir(cloudWindDeg)} ({Math.round(cloudWindDeg)}°)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={355}
+                    step={5}
+                    value={cloudWindDeg}
+                    onChange={(e) => {
+                      setCloudWindDeg(Number(e.target.value));
+                      if (cloudAmount < 0.05) setCloudAmount(0.56);
+                    }}
                     className="w-full accent-[#1D5B79]"
                   />
                 </label>
