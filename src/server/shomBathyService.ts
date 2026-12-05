@@ -15,8 +15,8 @@ export function isInArcachonBathyZone(centerE: number, centerN: number, spanM: n
   return (
     centerE + half >= 352000 &&
     centerE - half <= 394000 &&
-    centerN + half >= 6382000 &&
-    centerN - half <= 6442000
+    centerN + half >= 6381500 &&
+    centerN - half <= 6480000
   );
 }
 
@@ -68,8 +68,27 @@ function invertHomonimRgbToMeters(r: number, g: number, b: number, a: number): n
   return bestDist2 <= 2200 ? bestZ : NaN;
 }
 
-async function fetchBinaryWithRetry(url: string, timeoutMs = 18000): Promise<Buffer | null> {
-  for (let attempt = 0; attempt <= 1; attempt++) {
+// Limit simultaneous upstream SHOM WMS requests so services.data.shom.fr never rate-limits/drops tiles during parallel streaming
+const MAX_SHOM_CONCURRENT = 3;
+let activeShomRequests = 0;
+const shomWaitQueue: Array<() => void> = [];
+
+async function withShomSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeShomRequests >= MAX_SHOM_CONCURRENT) {
+    await new Promise<void>((resolve) => shomWaitQueue.push(resolve));
+  }
+  activeShomRequests++;
+  try {
+    return await fn();
+  } finally {
+    activeShomRequests--;
+    const next = shomWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+async function fetchBinaryWithRetry(url: string, timeoutMs = 18000, maxRetries = 2): Promise<Buffer | null> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -82,13 +101,93 @@ async function fetchBinaryWithRetry(url: string, timeoutMs = 18000): Promise<Buf
       }
       if (res.status < 500 && res.status !== 429) return null;
     } catch {
-      if (attempt === 1) return null;
+      if (attempt === maxRetries) return null;
     } finally {
       clearTimeout(timer);
     }
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 350 * Math.pow(2, attempt)));
   }
   return null;
+}
+
+/**
+ * If live SHOM HOMONIM WMS transiently throttles on a 512 m or 4096 m tile, crop & bilinearly resample
+ * the exact real SHOM bathymetry from an already-cached coarser parent tile (4096 m or 16384 m) on disk.
+ * Guarantees 100% water-level continuity across every LOD boundary!
+ */
+function sampleParentCachedBathyInto(
+  cE: number,
+  cN: number,
+  spanM: number,
+  size: number,
+  dst: Float32Array,
+): number {
+  const originE = 352256;
+  const originN = 6381568;
+  const candidateSpans = spanM < 4096 ? [4096, 16384] : spanM < 16384 ? [16384] : [];
+  const candidateSizes = [384, 256];
+
+  for (const pSpan of candidateSpans) {
+    const ix = Math.floor((cE - originE) / pSpan);
+    const iy = Math.floor((cN - originN) / pSpan);
+    const pE = originE + (ix + 0.5) * pSpan;
+    const pN = originN + (iy + 0.5) * pSpan;
+
+    for (const pSize of candidateSizes) {
+      const pPath = path.join(BATHY_CACHE_DIR, `bathy_v3_${pE}_${pN}_${pSpan}_${pSize}.bin`);
+      if (!fs.existsSync(pPath)) continue;
+      try {
+        const buf = fs.readFileSync(pPath);
+        if (buf.byteLength < 16 + pSize * pSize * 2) continue;
+        const pMinZ = buf.readFloatLE(0);
+        const pMaxZ = buf.readFloatLE(4);
+        const pSz = Math.round(buf.readFloatLE(8));
+        const pHas = buf.readFloatLE(12);
+        if (pHas < 0.5 || pSz !== pSize) continue;
+
+        const pRange = pMaxZ - pMinZ;
+        const half = spanM * 0.5;
+        const pHalf = pSpan * 0.5;
+        let filled = 0;
+
+        const sampleParent = (uNorm: number, vNorm: number): number => {
+          const fx = Math.max(0, Math.min(pSz - 1.0001, uNorm * (pSz - 1)));
+          const fy = Math.max(0, Math.min(pSz - 1.0001, vNorm * (pSz - 1)));
+          const x0 = Math.floor(fx);
+          const y0 = Math.floor(fy);
+          const x1 = Math.min(pSz - 1, x0 + 1);
+          const y1 = Math.min(pSz - 1, y0 + 1);
+          const tx = fx - x0;
+          const ty = fy - y0;
+          const readZ = (x: number, y: number) =>
+            pMinZ + (buf.readUInt16LE(16 + (y * pSz + x) * 2) / 65535) * pRange;
+          const z00 = readZ(x0, y0);
+          const z10 = readZ(x1, y0);
+          const z01 = readZ(x0, y1);
+          const z11 = readZ(x1, y1);
+          return (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
+        };
+
+        for (let y = 0; y < size; y++) {
+          const worldN = cN + half - ((y + 0.5) / size) * spanM;
+          const vNorm = (pN + pHalf - worldN) / pSpan;
+          const row = y * size;
+          for (let x = 0; x < size; x++) {
+            const worldE = cE - half + ((x + 0.5) / size) * spanM;
+            const uNorm = (worldE - (pE - pHalf)) / pSpan;
+            if (uNorm >= 0 && uNorm <= 1 && vNorm >= 0 && vNorm <= 1) {
+              dst[row + x] = sampleParent(uNorm, vNorm);
+              filled++;
+            }
+          }
+        }
+        if (filled > 0) return filled;
+      } catch {
+        // try next parent candidate
+      }
+    }
+  }
+  return 0;
 }
 
 /**
@@ -146,9 +245,9 @@ export async function getShomLitto3dBathyPack(params: {
     '&LAYERS=IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93';
 
   const [homBuf, l3dBuf, ignBuf] = await Promise.all([
-    fetchBinaryWithRetry(homonimUrl, 18000),
-    fetchBinaryWithRetry(litto3dUrl, 18000),
-    fetchBinaryWithRetry(ignMntUrl, 18000),
+    withShomSlot(() => fetchBinaryWithRetry(homonimUrl, 20000, 2)),
+    withShomSlot(() => fetchBinaryWithRetry(litto3dUrl, 20000, 2)),
+    fetchBinaryWithRetry(ignMntUrl, 18000, 2),
   ]);
 
   let homRgba: Uint8Array | null = null;
@@ -192,8 +291,30 @@ export async function getShomLitto3dBathyPack(params: {
     }
   }
 
-  // If neither HOMONIM nor Litto3D has coastal/intertidal coverage here, return no-bathy marker
-  if (homValid < count * 0.05 && !l3dRgba) {
+  // Track whether live SHOM HOMONIM succeeded cleanly (for disk caching), and if it transiently throttled,
+  // seamlessly borrow exact SHOM elevations from the cached parent 4km/16km tile so water levels NEVER jump!
+  const liveHomonimOk = homValid > count * 0.05;
+  let parentFallbackCount = 0;
+  if (!liveHomonimOk) {
+    parentFallbackCount = sampleParentCachedBathyInto(cE, cN, spanM, size, homZ);
+    if (parentFallbackCount > 0) {
+      for (let i = 0; i < count; i++) {
+        if (Number.isFinite(homZ[i]) && homZ[i] <= 5.2) hasSubmergedOrIntertidal++;
+      }
+    }
+  }
+
+  // Count IGN LiDAR intertidal pixels as backup when inside coastal envelope
+  let ignIntertidalCount = 0;
+  if (ignMnt) {
+    for (let i = 0; i < count; i++) {
+      const v = ignMnt[i];
+      if (Number.isFinite(v) && v > -10 && v <= 3.2) ignIntertidalCount++;
+    }
+  }
+
+  // Only return no-bathy marker if HOMONIM, parent cache, Litto3D, AND IGN intertidal ALL have zero coastal coverage
+  if (!liveHomonimOk && parentFallbackCount === 0 && !l3dRgba && ignIntertidalCount < 8) {
     const empty = Buffer.alloc(headerBytes);
     empty.writeFloatLE(Z_MIN, 0);
     empty.writeFloatLE(Z_MAX, 4);
@@ -338,7 +459,13 @@ export async function getShomLitto3dBathyPack(params: {
   }
 
   const out = Buffer.allocUnsafe(headerBytes + count * 2);
-  const hasBathyFlag = hasSubmergedOrIntertidal > 8 || (l3dRgba !== null && homValid > 0) ? 1.0 : 0.0;
+  const hasBathyFlag =
+    hasSubmergedOrIntertidal > 8 ||
+    parentFallbackCount > 0 ||
+    l3dRgba !== null ||
+    ignIntertidalCount > 8
+      ? 1.0
+      : 0.0;
   out.writeFloatLE(Z_MIN, 0);
   out.writeFloatLE(Z_MAX, 4);
   out.writeFloatLE(size, 8);
@@ -352,7 +479,8 @@ export async function getShomLitto3dBathyPack(params: {
     off += 2;
   }
 
-  if (homValid > count * 0.05) {
+  // Only persist full live SHOM fusions to disk cache so any transient fallback self-heals on future visits
+  if (liveHomonimOk) {
     try {
       fs.writeFileSync(cachePath, out);
     } catch {

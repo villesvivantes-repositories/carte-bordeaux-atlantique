@@ -1,9 +1,15 @@
 import type { MapOrientation } from '../shared/types';
 
+export type MultipassBitmapSource =
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | OffscreenCanvas
+  | ImageBitmap;
+
 export interface MultipassOrientationBitmaps {
-  albedo: HTMLImageElement | HTMLCanvasElement;
-  normal: HTMLImageElement | HTMLCanvasElement;
-  heightAo: HTMLImageElement | HTMLCanvasElement;
+  albedo: MultipassBitmapSource;
+  normal: MultipassBitmapSource;
+  heightAo: MultipassBitmapSource;
 }
 
 export interface MultipassPackManifest {

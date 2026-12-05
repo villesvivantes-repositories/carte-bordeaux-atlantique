@@ -34,11 +34,13 @@ function sanitizeFloat32Bil(
   buf: Buffer | null,
   expectedCount: number,
   fallbackM = 0,
-): { values: Float32Array; minM: number; maxM: number; validCount: number } {
+): { values: Float32Array; invalidMask: Uint8Array; minM: number; maxM: number; validCount: number } {
   const values = new Float32Array(expectedCount);
+  const invalidMask = new Uint8Array(expectedCount);
   if (!buf || buf.byteLength < expectedCount * 4) {
     values.fill(fallbackM);
-    return { values, minM: fallbackM, maxM: fallbackM + 1, validCount: 0 };
+    invalidMask.fill(1);
+    return { values, invalidMask, minM: fallbackM, maxM: fallbackM + 1, validCount: 0 };
   }
   const src = new Float32Array(buf.buffer, buf.byteOffset, expectedCount);
   let minM = Infinity;
@@ -55,23 +57,78 @@ function sanitizeFloat32Bil(
       if (clamped > maxM) maxM = clamped;
     } else {
       values[i] = NaN;
+      invalidMask[i] = 1;
     }
   }
 
   if (validCount === 0) {
     values.fill(fallbackM);
-    return { values, minM: fallbackM, maxM: fallbackM + 1, validCount: 0 };
+    return { values, invalidMask, minM: fallbackM, maxM: fallbackM + 1, validCount: 0 };
   }
 
-  // Fill nodata voids (e.g. open Atlantic ocean pixels) smoothly with minM (sea level)
-  const fillVal = Math.max(0, minM);
+  // Fill remaining nodata voids (e.g. open Atlantic ocean pixels) smoothly with sea level (0 m)
+  const fillVal = 0;
   for (let i = 0; i < expectedCount; i++) {
     if (!Number.isFinite(values[i])) {
       values[i] = fillVal;
     }
   }
   if (maxM - minM < 0.5) maxM = minM + 1;
-  return { values, minM, maxM, validCount };
+  return { values, invalidMask, minM, maxM, validCount };
+}
+
+/**
+ * Patches LiDAR HD nodata voids (such as military/defense installations redacted to -99999 in LiDAR HD:
+ * Camp de Souge, CEA CESTA Le Barp, Poudrerie Saint-Médard, BA 106 Mérignac) AND their 2-pixel WMS
+ * bilinear interpolation fringes using complete IGN RGE ALTI (ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES).
+ */
+function patchGridWithFallback(
+  primary: { values: Float32Array; invalidMask: Uint8Array; minM: number; maxM: number; validCount: number },
+  fallback: { values: Float32Array; invalidMask: Uint8Array; minM: number; maxM: number; validCount: number },
+  size: number,
+): void {
+  if (fallback.validCount === 0) return;
+  const count = size * size;
+  // Dilate invalidMask by 2 pixels so WMS bilinear interpolation slopes into -99999 nodata are replaced too
+  const replaceMask = new Uint8Array(count);
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      const i = row + x;
+      if (!primary.invalidMask[i] && primary.values[i] > -8) continue;
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= size) continue;
+        const nrow = ny * size;
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= size) continue;
+          replaceMask[nrow + nx] = 1;
+        }
+      }
+    }
+  }
+
+  let patched = 0;
+  let minM = Infinity;
+  let maxM = -Infinity;
+  for (let i = 0; i < count; i++) {
+    if (replaceMask[i] && !fallback.invalidMask[i]) {
+      primary.values[i] = fallback.values[i];
+      if (primary.invalidMask[i]) {
+        primary.invalidMask[i] = 0;
+        primary.validCount++;
+      }
+      patched++;
+    }
+    const v = primary.values[i];
+    if (v < minM) minM = v;
+    if (v > maxM) maxM = v;
+  }
+  if (patched > 0) {
+    primary.minM = Number.isFinite(minM) ? minM : primary.minM;
+    primary.maxM = Number.isFinite(maxM) ? Math.max(primary.minM + 0.5, maxM) : primary.maxM;
+  }
 }
 
 /**
@@ -91,7 +148,7 @@ export async function getIgnLidarDsmPack(params: {
   const cN = Math.round(params.centerN);
   const spanM = Math.max(256, Math.min(16384, Math.round(params.spanM)));
   const size = Math.max(256, Math.min(768, Math.round(params.size)));
-  const cachePath = path.join(LAB_CACHE_DIR, `dsm_v1_${cE}_${cN}_${spanM}_${size}.bin`);
+  const cachePath = path.join(LAB_CACHE_DIR, `dsm_v2_${cE}_${cN}_${spanM}_${size}.bin`);
 
   if (fs.existsSync(cachePath)) {
     return fs.readFileSync(cachePath);
@@ -106,40 +163,74 @@ export async function getIgnLidarDsmPack(params: {
   const lidarHdMnsUrl = `${baseWms}&LAYERS=IGNF_LIDAR-HD_MNS_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93`;
   const fallbackMnsUrl = `${baseWms}&LAYERS=ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES.MNS`;
   const lidarHdMntUrl = `${baseWms}&LAYERS=IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93`;
-  const fallbackMntUrl = `${baseWms}&LAYERS=ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES`;
-
-  const [lidarHdBuf, lidarMntBuf] = await Promise.all([
-    fetchIgnBinary(lidarHdMnsUrl, 24000),
-    fetchIgnBinary(lidarHdMntUrl, 22000),
-  ]);
+  const rgeAltiMntUrl = `${baseWms}&LAYERS=ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES`;
 
   const count = size * size;
-  let mns = sanitizeFloat32Bil(lidarHdBuf, count, 0);
-  if (mns.validCount < count * 0.15) {
-    const fbBuf = await fetchIgnBinary(fallbackMnsUrl, 22000);
-    const fb = sanitizeFloat32Bil(fbBuf, count, 0);
-    if (fb.validCount > mns.validCount) {
-      mns = fb;
-    }
-  }
+  let mns: { values: Float32Array; invalidMask: Uint8Array; minM: number; maxM: number; validCount: number };
+  let mnt: { values: Float32Array; invalidMask: Uint8Array; minM: number; maxM: number; validCount: number };
+  let gotAnyIgnResponse = false;
 
-  let mnt = sanitizeFloat32Bil(lidarMntBuf, count, mns.minM);
-  if (mnt.validCount < count * 0.15) {
-    const fbMntBuf = await fetchIgnBinary(fallbackMntUrl, 22000);
-    const fbMnt = sanitizeFloat32Bil(fbMntBuf, count, mns.minM);
-    if (fbMnt.validCount > mnt.validCount) {
-      mnt = fbMnt;
+  if (spanM >= 2048) {
+    // Regional LOD 0 (16 km) & LOD 1 (4 km): use IGN RGE ALTI (HIGHRES) directly!
+    // Unlike LiDAR HD, RGE ALTI has ZERO military redaction craters (Camp de Souge, CEA CESTA, Saint-Médard, BA 106)
+    // while retaining full coastal dune, Dune du Pilat & Litto3D bathymetry detail.
+    const rgeBuf = await fetchIgnBinary(rgeAltiMntUrl, 24000);
+    if (rgeBuf) gotAnyIgnResponse = true;
+    mnt = sanitizeFloat32Bil(rgeBuf, count, 0);
+    if (mnt.validCount < count * 0.08 && cE + half > 372000) {
+      const lidarBuf = await fetchIgnBinary(lidarHdMntUrl, 22000);
+      if (lidarBuf) gotAnyIgnResponse = true;
+      const fb = sanitizeFloat32Bil(lidarBuf, count, 0);
+      if (fb.validCount > mnt.validCount) mnt = fb;
     }
-  }
-
-  // If MNS failed completely, gracefully fall back to MNT
-  if (mns.validCount === 0 && mnt.validCount > 0) {
     mns = {
       values: new Float32Array(mnt.values),
+      invalidMask: new Uint8Array(mnt.invalidMask),
       minM: mnt.minM,
       maxM: mnt.maxM,
       validCount: mnt.validCount,
     };
+  } else {
+    // Zoomed-in LOD 2 (512 m): use LiDAR HD MNS + MNT for 0.5 m canopy/tree height,
+    // and seamlessly patch any military/redacted nodata voids with IGN RGE ALTI!
+    const [lidarHdBuf, lidarMntBuf] = await Promise.all([
+      fetchIgnBinary(lidarHdMnsUrl, 24000),
+      fetchIgnBinary(lidarHdMntUrl, 22000),
+    ]);
+    if (lidarHdBuf || lidarMntBuf) gotAnyIgnResponse = true;
+
+    mns = sanitizeFloat32Bil(lidarHdBuf, count, 0);
+    if (mns.validCount < count * 0.15) {
+      const fbBuf = await fetchIgnBinary(fallbackMnsUrl, 22000);
+      const fb = sanitizeFloat32Bil(fbBuf, count, 0);
+      if (fb.validCount > mns.validCount) {
+        mns = fb;
+      }
+    }
+
+    mnt = sanitizeFloat32Bil(lidarMntBuf, count, mns.minM);
+    // If LiDAR HD MNT has any missing/redacted pixels (e.g. military zones or coverage gaps), patch with RGE ALTI
+    if (mnt.validCount < count * 0.995) {
+      const rgeMntBuf = await fetchIgnBinary(rgeAltiMntUrl, 22000);
+      const rgeMnt = sanitizeFloat32Bil(rgeMntBuf, count, mns.minM);
+      if (mnt.validCount < count * 0.15 && rgeMnt.validCount > mnt.validCount) {
+        mnt = rgeMnt;
+      } else if (rgeMnt.validCount > 0) {
+        patchGridWithFallback(mnt, rgeMnt, size);
+        patchGridWithFallback(mns, rgeMnt, size);
+      }
+    }
+
+    // If MNS failed completely, gracefully fall back to MNT
+    if (mns.validCount === 0 && mnt.validCount > 0) {
+      mns = {
+        values: new Float32Array(mnt.values),
+        invalidMask: new Uint8Array(mnt.invalidMask),
+        minM: mnt.minM,
+        maxM: mnt.maxM,
+        validCount: mnt.validCount,
+      };
+    }
   }
 
   // Ensure MNS >= MNT everywhere so canopy/building height (MNS - MNT) is never negative
@@ -180,7 +271,8 @@ export async function getIgnLidarDsmPack(params: {
     offsetMnt += 2;
   }
 
-  if (mns.validCount > count * 0.08 || mnt.validCount > count * 0.08) {
+  const isConfirmedOffshoreOcean = gotAnyIgnResponse && cE + half <= 372000;
+  if (mns.validCount > count * 0.08 || mnt.validCount > count * 0.08 || isConfirmedOffshoreOcean) {
     fs.writeFileSync(cachePath, out);
   }
   return out;
@@ -258,6 +350,8 @@ export interface LabBuildingFootprint {
   ring: Array<[number, number]>;
   heightM: number;
   roofType: 'terracotta' | 'slate' | 'flat';
+  /** Architectural roof shape from OSM roof:shape / heritage / LiDAR HD */
+  roofShape?: 'mansard' | 'hipped' | 'gabled' | 'flat' | 'dome';
   /** Enriched from live CSTB BDNB Open Data (mat_mur_txt, mat_toit_txt, annee_construction, nb_niveau, usage, menuiserie) */
   wallMat?: 'pierre' | 'brique' | 'bois' | 'enduit' | 'beton';
   era?: 'ancien' | 'entre_deux_guerres' | 'moderne' | 'contemporain';
@@ -404,16 +498,21 @@ export async function getIgnLidarBuildingsPack(params: {
         const usage = String(props.usage_1 ?? '').toLowerCase();
 
         let roofType: 'terracotta' | 'slate' | 'flat' = 'terracotta';
-        if (matToit.includes('ardoise') || matToit.startsWith('2')) {
+        if (
+          matToit.includes('ardoise') ||
+          matToit.startsWith('2') ||
+          (matToit.includes('zinc') && !matToit.includes('béton') && !matToit.includes('beton') && !matToit.includes('terrasse'))
+        ) {
           roofType = 'slate';
         } else if (
           matToit.includes('béton') ||
           matToit.includes('beton') ||
-          matToit.includes('zinc') ||
+          matToit.includes('terrasse') ||
+          matToit.includes('gravier') ||
+          matToit.includes('bitume') ||
           matToit.includes('tôle') ||
           matToit.includes('tole') ||
           usage.includes('industriel') ||
-          usage.includes('commercial') ||
           nature.includes('industriel')
         ) {
           roofType = 'flat';
@@ -500,12 +599,43 @@ export async function getIgnLidarBuildingsPack(params: {
 
 export interface LabWaterPolygon {
   ring: Array<[number, number]>;
-  kind: 'bassin' | 'marsh' | 'pond';
+  /** Interior island holes (e.g. Île Verte, Île Margaux, Île Patiras, Île d'Arcins) carved out with evenodd fill */
+  holes?: Array<Array<[number, number]>>;
+  kind: 'bassin' | 'estuary' | 'lake' | 'river' | 'pond' | 'marsh';
+}
+
+export type RegionalLandCoverKind =
+  | 'urban_dense'
+  | 'urban_suburban'
+  | 'industrial'
+  | 'park'
+  | 'farmland'
+  | 'vineyard'
+  | 'pasture'
+  | 'forest_pine'
+  | 'forest_leafy'
+  | 'forest_mixed'
+  | 'heath'
+  | 'sand_dune'
+  | 'marsh';
+
+export interface LabLandCoverPolygon {
+  ring: Array<[number, number]>;
+  holes?: Array<Array<[number, number]>>;
+  kind: RegionalLandCoverKind;
+}
+
+export interface LabRegionalRoad {
+  points: Array<[number, number]>;
+  kind: 'motorway' | 'trunk' | 'primary' | 'secondary';
 }
 
 export interface LabPolylineFeature {
   points: Array<[number, number]>;
   kind: 'primary' | 'secondary' | 'street' | 'forest_track' | 'cycle_path' | 'stream';
+  isBridge?: boolean;
+  widthM?: number;
+  name?: string;
 }
 
 export interface LabParcelPolygon {
@@ -524,6 +654,8 @@ export interface LabPoolPolygon {
 }
 
 export interface LabFullVectorPack {
+  centerE?: number;
+  centerN?: number;
   buildings: LabBuildingFootprint[];
   forestZones: LabForestZone[];
   waterPolygons: LabWaterPolygon[];
@@ -552,12 +684,90 @@ function classifyRoadKind(nature: string, importance: string): LabPolylineFeatur
   return 'street';
 }
 
-function classifyWaterKind(nature: string): LabWaterPolygon['kind'] {
-  const n = nature.toLowerCase();
-  if (n.includes('marais') || n.includes('estran') || n.includes('sal')) return 'marsh';
-  if (n.includes('mer') || n.includes('estuaire') || n.includes('bassin') || n.includes('lagune')) {
+function classifyWaterKind(
+  props: Record<string, unknown>,
+  worldCenterE: number,
+  worldCenterN: number,
+  areaM2 = 0,
+): LabWaterPolygon['kind'] {
+  const n = String(props.nature ?? '').toLowerCase();
+  const topo = [
+    props.toponyme,
+    props.cpx_toponyme_de_cours_d_eau,
+    props.cpx_toponyme_de_plan_d_eau,
+    props.cpx_toponyme_d_entite_de_transition,
+    props.nom,
+  ]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase())
+    .join(' ');
+
+  if (n.includes('marais') || n.includes('estran') || n.includes('salin') || n.includes('salé') || n.includes('sale')) {
+    return 'marsh';
+  }
+
+  // 1. Silty tidal rivers & estuary: La Garonne, La Dordogne, Estuaire de la Gironde (warm golden-ochre silt!)
+  const isSiltyName =
+    topo.includes('garonne') ||
+    topo.includes('dordogne') ||
+    topo.includes('gironde') ||
+    topo.includes('estuaire');
+  const isEstuaryFlow =
+    (n.includes('estuaire') || n.includes('écoulement') || n.includes('ecoulement') || n.includes('cours')) &&
+    (worldCenterE >= 398500 || (worldCenterN >= 6442000 && worldCenterE >= 388000));
+  if (isSiltyName || isEstuaryFlow) {
+    // Keep enclosed urban lakes / sand quarries near Bordeaux (e.g. Lac de Bordeaux) as clear freshwater lakes, not silty Garonne!
+    const isExplicitLake =
+      n.includes("plan d'eau") ||
+      n.includes('lac') ||
+      n.includes('étang') ||
+      n.includes('etang') ||
+      n.includes('gravi') ||
+      n.includes('carri') ||
+      n.includes('retenue') ||
+      n.includes('bassin');
+    if (!isExplicitLake) {
+      return 'estuary';
+    }
+  }
+
+  // 2. Atlantic Ocean & Bassin d'Arcachon (marine saltwater + real SHOM tides)
+  const inAtlanticOrBassin =
+    worldCenterE <= 368500 ||
+    (worldCenterE <= 386800 && worldCenterN >= 6394500 && worldCenterN <= 6421500);
+  if ((n.includes('mer') || n.includes('lagune') || n.includes('estuaire') || n.includes('bassin')) && inAtlanticOrBassin) {
     return 'bassin';
   }
+
+  // 3. Major freshwater lakes & large gravel-pit lakes (Hourtin-Carcans, Lacanau, Cazaux-Sanguinet, Lac de Bordeaux, Sogiex)
+  if (
+    n.includes("plan d'eau") ||
+    n.includes('lac') ||
+    n.includes('étang') ||
+    n.includes('etang') ||
+    n.includes('retenue') ||
+    n.includes('gravi') ||
+    n.includes('carri') ||
+    topo.includes('lac ') ||
+    topo.includes('étang') ||
+    topo.includes('etang') ||
+    areaM2 >= 25000
+  ) {
+    return 'lake';
+  }
+
+  // 4. Clear freshwater rivers, streams & canals (La Leyre, Jalles, Crastes)
+  if (
+    n.includes('écoulement') ||
+    n.includes('ecoulement') ||
+    n.includes('canal') ||
+    n.includes('cours') ||
+    n.includes('rivière') ||
+    n.includes('riviere')
+  ) {
+    return 'river';
+  }
+
   return 'pond';
 }
 
@@ -580,7 +790,7 @@ export async function getIgnLidarVectorLayersPack(params: {
   const inBassinZone = isInArcachonBathyZone(cE, cN, spanM);
   const cachePath = path.join(
     LAB_CACHE_DIR,
-    `${inBassinZone ? 'fullvec_v9' : 'fullvec_v8'}_${cE}_${cN}_${spanM}.json`,
+    `${inBassinZone ? 'fullvec_v15b' : 'fullvec_v15'}_${cE}_${cN}_${spanM}.json`,
   );
 
   if (fs.existsSync(cachePath)) {
@@ -593,6 +803,9 @@ export async function getIgnLidarVectorLayersPack(params: {
 
   const half = Math.round(spanM / 2);
   const fullBbox = `${cE - half},${cN - half},${cE + half},${cN + half}`;
+  // Pad building WFS query by +18 m on 512 m HD tiles so border-straddling buildings and cross-tile shadow casters are complete!
+  const bPad = spanM <= 1024 ? 18 : 0;
+  const bldgFullBbox = `${cE - half - bPad},${cN - half - bPad},${cE + half + bPad},${cN + half + bPad}`;
 
   // Split buildings across 2x2 quadrants above 1.4 km so 1.5–5 km captures never truncate at 2600 buildings!
   const bldgBboxes =
@@ -603,7 +816,7 @@ export async function getIgnLidarVectorLayersPack(params: {
           `${cE - half},${cN},${cE},${cN + half}`,
           `${cE},${cN},${cE + half},${cN + half}`,
         ]
-      : [fullBbox];
+      : [bldgFullBbox];
 
   const mkWfs = (typeName: string, bb: string, count: number) =>
     'https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature' +
@@ -737,18 +950,29 @@ export async function getIgnLidarVectorLayersPack(params: {
     return out;
   };
 
-  const extractOuterRings = (geom: { type?: string; coordinates?: unknown }): number[][][] => {
+  const extractPolygonsWithHoles = (
+    geom: { type?: string; coordinates?: unknown },
+  ): Array<{ outer: number[][]; holes: number[][][] }> => {
     if (!geom.coordinates) return [];
     if (geom.type === 'Polygon') {
       const c = geom.coordinates as number[][][];
-      return c[0] ? [c[0]] : [];
+      return c[0] ? [{ outer: c[0], holes: c.slice(1).filter((h) => h && h.length >= 4) }] : [];
     }
     if (geom.type === 'MultiPolygon') {
       const mp = geom.coordinates as number[][][][];
-      return mp.map((p) => p?.[0]).filter(Boolean) as number[][][];
+      const out: Array<{ outer: number[][]; holes: number[][][] }> = [];
+      for (const p of mp) {
+        if (p && p[0]) {
+          out.push({ outer: p[0], holes: p.slice(1).filter((h) => h && h.length >= 4) });
+        }
+      }
+      return out;
     }
     return [];
   };
+
+  const extractOuterRings = (geom: { type?: string; coordinates?: unknown }): number[][][] =>
+    extractPolygonsWithHoles(geom).map((p) => p.outer);
 
   const extractLines = (geom: { type?: string; coordinates?: unknown }): number[][][] => {
     if (!geom.coordinates) return [];
@@ -819,15 +1043,20 @@ export async function getIgnLidarVectorLayersPack(params: {
           isLeger ||
           matToit.includes('béton') ||
           matToit.includes('beton') ||
-          matToit.includes('zinc') ||
+          matToit.includes('terrasse') ||
+          matToit.includes('gravier') ||
+          matToit.includes('bitume') ||
           matToit.includes('tôle') ||
           matToit.includes('tole') ||
           usage.includes('industriel') ||
-          usage.includes('commercial') ||
           nature.includes('industriel')
         ) {
           roofType = 'flat';
-        } else if (matToit.includes('ardoise') || matToit.startsWith('2')) {
+        } else if (
+          matToit.includes('ardoise') ||
+          matToit.startsWith('2') ||
+          matToit.includes('zinc')
+        ) {
           roofType = 'slate';
         }
         for (const rawRing of extractOuterRings(feat.geometry)) {
@@ -954,9 +1183,15 @@ export async function getIgnLidarVectorLayersPack(params: {
         if (toit.includes('ardoise')) b.roofType = 'slate';
         else if (toit.includes('tuile')) b.roofType = 'terracotta';
         else if (
+          toit.includes('zinc') &&
+          !toit.includes('beton') &&
+          !toit.includes('béton') &&
+          !toit.includes('terrasse')
+        ) {
+          b.roofType = 'slate';
+        } else if (
           toit.includes('beton') ||
           toit.includes('béton') ||
-          toit.includes('zinc') ||
           toit.includes('tole') ||
           toit.includes('tôle') ||
           toit.includes('terrasse')
@@ -1040,7 +1275,7 @@ export async function getIgnLidarVectorLayersPack(params: {
     }
   }
 
-  // 3. Water polygons (Bassin d'Arcachon, marais, prés salés, étangs)
+  // 3. Water polygons (Garonne, Dordogne, Estuaire, Bassin d'Arcachon, lacs, marais — preserving interior river islands!)
   const waterPolygons: LabWaterPolygon[] = [];
   if (hydroSurfBuf) {
     try {
@@ -1049,11 +1284,31 @@ export async function getIgnLidarVectorLayersPack(params: {
       for (const feat of parsed.features ?? []) {
         if (!feat.geometry) continue;
         const props = feat.properties ?? {};
-        const kind = classifyWaterKind(String(props.nature ?? ''));
-        for (const rawRing of extractOuterRings(feat.geometry)) {
-          if (rawRing.length < 4) continue;
-          const ring = simplifyRing(rawRing, step);
-          if (ring.length >= 4) waterPolygons.push({ ring, kind });
+        const persistance = String(props.persistance ?? '').toLowerCase();
+        if (persistance.includes('intermittent')) continue;
+        for (const poly of extractPolygonsWithHoles(feat.geometry)) {
+          if (poly.outer.length < 4) continue;
+          const ring = simplifyRing(poly.outer, step);
+          if (ring.length < 4) continue;
+          let sumX = 0;
+          let sumZ = 0;
+          let area2 = 0;
+          for (let i = 0; i < ring.length; i++) {
+            const [x1, z1] = ring[i];
+            const [x2, z2] = ring[(i + 1) % ring.length];
+            sumX += x1;
+            sumZ += z1;
+            area2 += x1 * z2 - x2 * z1;
+          }
+          const wCenterE = cE + sumX / ring.length;
+          const wCenterN = cN - sumZ / ring.length;
+          const kind = classifyWaterKind(props, wCenterE, wCenterN, Math.abs(area2) * 0.5);
+          const holes: Array<Array<[number, number]>> = [];
+          for (const rawHole of poly.holes) {
+            const hRing = simplifyRing(rawHole, step);
+            if (hRing.length >= 4) holes.push(hRing);
+          }
+          waterPolygons.push(holes.length > 0 ? { ring, holes, kind } : { ring, kind });
         }
       }
     } catch {
@@ -1061,7 +1316,7 @@ export async function getIgnLidarVectorLayersPack(params: {
     }
   }
 
-  // 4. Waterways / crastes (troncon_hydrographique)
+  // 4. Surface waterways / crastes (troncon_hydrographique) — strictly exclude underground culverts & fictif river centerlines!
   const waterways: LabPolylineFeature[] = [];
   if (hydroLineBuf) {
     try {
@@ -1069,6 +1324,22 @@ export async function getIgnLidarVectorLayersPack(params: {
       const step = Math.max(2, spanM / 500);
       for (const feat of parsed.features ?? []) {
         if (!feat.geometry) continue;
+        const props = feat.properties ?? {};
+        const isFictif =
+          props.fictif === true ||
+          String(props.fictif ?? '').toLowerCase() === 'true' ||
+          String(props.fictif ?? '').toLowerCase() === 'oui';
+        const posSol = Number(props.position_par_rapport_au_sol ?? 0);
+        const nature = String(props.nature ?? '').toLowerCase();
+        const isUndergroundOrCulvert =
+          (Number.isFinite(posSol) && posSol < 0) ||
+          nature.includes('souterrain') ||
+          nature.includes('conduit') ||
+          nature.includes('aqueduc') ||
+          nature.includes('fictif') ||
+          nature.includes('conduite');
+        if (isFictif || isUndergroundOrCulvert) continue;
+
         for (const rawLine of extractLines(feat.geometry)) {
           if (rawLine.length < 2) continue;
           const points = simplifyRing(rawLine, step);
@@ -1089,11 +1360,58 @@ export async function getIgnLidarVectorLayersPack(params: {
       for (const feat of parsed.features ?? []) {
         if (!feat.geometry) continue;
         const props = feat.properties ?? {};
-        const kind = classifyRoadKind(String(props.nature ?? ''), String(props.importance ?? '5'));
+        const natureRaw = String(props.nature ?? '');
+        const natureLow = natureRaw.toLowerCase();
+        const etatLow = String(props.etat_de_l_objet ?? '').toLowerCase();
+        const isFictif =
+          props.fictif === true ||
+          String(props.fictif ?? '').toLowerCase() === 'true' ||
+          String(props.fictif ?? '').toLowerCase() === 'oui';
+        const posSol = Number(props.position_par_rapport_au_sol ?? 0);
+        // Reject maritime ferry lines ("Bac ou liaison maritime"), underground tunnels, fictif & unbuilt planned roads!
+        const isExcludedRoad =
+          isFictif ||
+          (Number.isFinite(posSol) && posSol < 0) ||
+          natureLow.includes('bac') ||
+          natureLow.includes('maritime') ||
+          natureLow.includes('ferry') ||
+          natureLow.includes('liaison') ||
+          natureLow.includes('navette') ||
+          natureLow.includes('tunnel') ||
+          natureLow.includes('souterrain') ||
+          etatLow.includes('projet') ||
+          etatLow.includes('construction');
+        if (isExcludedRoad) continue;
+
+        const kind = classifyRoadKind(natureRaw, String(props.importance ?? '5'));
+        const franchLow = String(props.franchissement ?? '').toLowerCase();
+        const isBridge =
+          (Number.isFinite(posSol) && posSol >= 1) ||
+          franchLow.includes('pont') ||
+          franchLow.includes('viaduc') ||
+          natureLow.includes('pont') ||
+          natureLow.includes('viaduc');
+        const rawW = Number(props.largeur_de_chaussee);
+        const widthM =
+          Number.isFinite(rawW) && rawW >= 2.2 && rawW <= 34 ? Number(rawW.toFixed(1)) : undefined;
+        const rawName = String(
+          props.cpx_toponyme_route_nommee ??
+            props.nom_collaboratif_gauche ??
+            props.nom_1_gauche ??
+            '',
+        ).trim();
         for (const rawLine of extractLines(feat.geometry)) {
           if (rawLine.length < 2) continue;
           const points = simplifyRing(rawLine, step);
-          if (points.length >= 2) roads.push({ points, kind });
+          if (points.length >= 2) {
+            roads.push({
+              points,
+              kind,
+              ...(isBridge ? { isBridge: true } : {}),
+              ...(widthM !== undefined ? { widthM } : {}),
+              ...(rawName ? { name: rawName } : {}),
+            });
+          }
         }
       }
     } catch {
@@ -1198,18 +1516,147 @@ export async function getIgnLidarVectorLayersPack(params: {
           ]);
         }
       }
+      const osmBldgTags: Array<{
+        cx: number;
+        cz: number;
+        minX: number;
+        maxX: number;
+        minZ: number;
+        maxZ: number;
+        tags: Record<string, string>;
+      }> = [];
+
       for (const el of parsed.elements ?? []) {
         if (el.type !== 'way' || !el.nodes || el.nodes.length < 4) continue;
         const tags = el.tags ?? {};
-        if (tags.leisure !== 'swimming_pool' && tags.amenity !== 'swimming_pool') continue;
-        if (tags.building) continue;
-        const ring: Array<[number, number]> = [];
-        for (const nid of el.nodes) {
-          const pt = nodeMap.get(nid);
-          if (pt) ring.push(pt);
+        if (tags.leisure === 'swimming_pool' || tags.amenity === 'swimming_pool') {
+          if (!tags.building) {
+            const ring: Array<[number, number]> = [];
+            for (const nid of el.nodes) {
+              const pt = nodeMap.get(nid);
+              if (pt) ring.push(pt);
+            }
+            if (ring.length >= 4) {
+              pools.push({ ring, source: 'osm' });
+            }
+          }
+          continue;
         }
-        if (ring.length >= 4) {
-          pools.push({ ring, source: 'osm' });
+        if (
+          (tags.building || tags['building:part']) &&
+          (tags['roof:shape'] ||
+            tags['roof:material'] ||
+            tags['roof:colour'] ||
+            tags['building:material'] ||
+            tags.heritage ||
+            tags.historic ||
+            tags['ref:mhs'])
+        ) {
+          let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+          let sx = 0, sz = 0, cnt = 0;
+          for (const nid of el.nodes) {
+            const pt = nodeMap.get(nid);
+            if (!pt) continue;
+            if (pt[0] < minX) minX = pt[0];
+            if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minZ) minZ = pt[1];
+            if (pt[1] > maxZ) maxZ = pt[1];
+            sx += pt[0];
+            sz += pt[1];
+            cnt++;
+          }
+          if (cnt >= 3) {
+            osmBldgTags.push({ cx: sx / cnt, cz: sz / cnt, minX, maxX, minZ, maxZ, tags });
+          }
+        }
+      }
+
+      // Enrich BD TOPO buildings with OpenStreetMap architectural roof:shape, roof:material, roof:colour & heritage tags!
+      if (osmBldgTags.length > 0 && buildings.length > 0) {
+        for (const b of buildings) {
+          const nPts = Math.max(1, b.ring.length - 1);
+          let cx = 0, cz = 0;
+          for (let i = 0; i < nPts; i++) {
+            cx += b.ring[i][0];
+            cz += b.ring[i][1];
+          }
+          cx /= nPts;
+          cz /= nPts;
+
+          let best: Record<string, string> | null = null;
+          let bestScore = 5.0;
+          for (const item of osmBldgTags) {
+            const inside =
+              cx >= item.minX - 1.5 &&
+              cx <= item.maxX + 1.5 &&
+              cz >= item.minZ - 1.5 &&
+              cz <= item.maxZ + 1.5;
+            const d = Math.hypot(cx - item.cx, cz - item.cz);
+            if (!inside && d > 4.5) continue;
+            const score = inside ? d * 0.25 : d;
+            if (score < bestScore) {
+              bestScore = score;
+              best = item.tags;
+            }
+          }
+          if (!best) continue;
+
+          const rShape = (best['roof:shape'] ?? '').toLowerCase();
+          if (rShape === 'mansard') {
+            b.roofShape = 'mansard';
+            if (b.roofType === 'flat') b.roofType = 'slate';
+          } else if (rShape === 'hipped' || rShape === 'half-hipped' || rShape === 'pyramidal') {
+            b.roofShape = 'hipped';
+            if (b.roofType === 'flat') b.roofType = 'terracotta';
+          } else if (rShape === 'gabled' || rShape === 'double_saltbox' || rShape === 'gambrel') {
+            b.roofShape = 'gabled';
+            if (b.roofType === 'flat') b.roofType = 'terracotta';
+          } else if (rShape === 'dome' || rShape === 'onion') {
+            b.roofShape = 'dome';
+            b.roofType = 'slate';
+          } else if (rShape === 'flat') {
+            b.roofShape = 'flat';
+          }
+
+          const rMat = (best['roof:material'] ?? '').toLowerCase();
+          const rCol = (best['roof:colour'] ?? '').toLowerCase();
+          if (
+            rMat.includes('slate') ||
+            rMat.includes('zinc') ||
+            rMat.includes('copper') ||
+            rMat.includes('lead') ||
+            rCol.includes('slate') ||
+            rCol.includes('grey') ||
+            rCol.includes('gray') ||
+            rCol.includes('blue')
+          ) {
+            b.roofType = 'slate';
+          } else if (
+            rMat.includes('tile') ||
+            rMat.includes('terracotta') ||
+            rCol.includes('red') ||
+            rCol.includes('orange') ||
+            rCol.includes('brown') ||
+            rCol.includes('terracotta')
+          ) {
+            b.roofType = 'terracotta';
+          } else if (rMat.includes('concrete') || rMat.includes('gravel') || rMat.includes('tar_paper')) {
+            b.roofType = 'flat';
+          }
+
+          const bMat = (best['building:material'] ?? '').toLowerCase();
+          if (bMat.includes('stone') || bMat.includes('limestone') || bMat.includes('sandstone')) {
+            b.wallMat = 'pierre';
+          } else if (bMat.includes('brick')) {
+            b.wallMat = 'brique';
+          } else if (bMat.includes('wood')) {
+            b.wallMat = 'bois';
+          }
+
+          if (best.heritage || best.historic || best['ref:mhs']) {
+            b.era = 'ancien';
+            if (!b.wallMat) b.wallMat = 'pierre';
+          }
         }
       }
     } catch {
@@ -1217,7 +1664,73 @@ export async function getIgnLidarVectorLayersPack(params: {
     }
   }
 
+  // Optional live Bordeaux Métropole Open Data WFS enrichment (if BORDEAUX_METROPOLE_WFS_KEY is configured in .env)
+  const bmKey = (process.env.BORDEAUX_METROPOLE_WFS_KEY ?? '').trim();
+  const inBordeauxMetropole =
+    cE >= 398000 && cE <= 434500 && cN >= 6406000 && cN <= 6448000 && spanM <= 1024;
+  if (bmKey && inBordeauxMetropole && buildings.length > 0) {
+    try {
+      const bmUrl =
+        `https://data.bordeaux-metropole.fr/wfs?key=${encodeURIComponent(bmKey)}` +
+        `&SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&OUTPUTFORMAT=application/json` +
+        `&SRSNAME=EPSG:2154&TYPENAMES=bm:to_eqbat_s&BBOX=${fullBbox},EPSG:2154&COUNT=400`;
+      const bmBuf = await fetchIgnBinary(bmUrl, 7000);
+      if (bmBuf) {
+        const bmJson = JSON.parse(bmBuf.toString('utf-8')) as WfsJson;
+        const bmCenters: Array<{ cx: number; cz: number; kind: string }> = [];
+        for (const feat of bmJson.features ?? []) {
+          if (!feat.geometry) continue;
+          const rings = extractOuterRings(feat.geometry);
+          if (rings.length === 0 || rings[0].length < 3) continue;
+          let sx = 0, sz = 0;
+          for (const pt of rings[0]) {
+            sx += pt[0] - cE;
+            sz += -(pt[1] - cN);
+          }
+          bmCenters.push({
+            cx: sx / rings[0].length,
+            cz: sz / rings[0].length,
+            kind: `${String(feat.properties?.nom ?? '')} ${String(feat.properties?.theme ?? '')}`.toLowerCase(),
+          });
+        }
+        for (const b of buildings) {
+          const nPts = Math.max(1, b.ring.length - 1);
+          let cx = 0, cz = 0;
+          for (let i = 0; i < nPts; i++) {
+            cx += b.ring[i][0];
+            cz += b.ring[i][1];
+          }
+          cx /= nPts;
+          cz /= nPts;
+          for (const eq of bmCenters) {
+            if (Math.hypot(cx - eq.cx, cz - eq.cz) < 12) {
+              if (
+                eq.kind.includes('patrimoine') ||
+                eq.kind.includes('musée') ||
+                eq.kind.includes('musee') ||
+                eq.kind.includes('palais') ||
+                eq.kind.includes('église') ||
+                eq.kind.includes('eglise') ||
+                eq.kind.includes('mairie') ||
+                eq.kind.includes('théâtre')
+              ) {
+                b.era = 'ancien';
+                b.wallMat = 'pierre';
+                if (b.roofType === 'flat') b.roofType = 'slate';
+              }
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal optional Bordeaux Metropole enrichment
+    }
+  }
+
   const payload: LabFullVectorPack = {
+    centerE: cE,
+    centerN: cN,
     buildings,
     forestZones,
     waterPolygons,
@@ -1237,4 +1750,316 @@ export async function getIgnLidarVectorLayersPack(params: {
   }
   return payload;
 }
+
+function classifyClc18Kind(codeRaw: unknown): RegionalLandCoverKind | null {
+  const code = String(codeRaw ?? '').trim();
+  if (!code || code.startsWith('5')) return null; // Water comes from high-precision BD TOPO + SHOM!
+  if (code === '111') return 'urban_dense';
+  if (code === '112') return 'urban_suburban';
+  if (code.startsWith('12') || code.startsWith('13')) return 'industrial';
+  if (code.startsWith('14')) return 'park';
+  if (code === '221') return 'vineyard';
+  if (code.startsWith('21')) return 'farmland';
+  if (code.startsWith('22') || code.startsWith('23') || code.startsWith('24')) return 'pasture';
+  if (code === '312') return 'forest_pine';
+  if (code === '311') return 'forest_leafy';
+  if (code === '313') return 'forest_mixed';
+  if (code === '331' || code === '332' || code === '333') return 'sand_dune';
+  if (code.startsWith('32')) return 'heath';
+  if (code.startsWith('4')) return 'marsh';
+  return null;
+}
+
+function classifyRegionalRoadKind(
+  typeDeRouteRaw: unknown,
+  numeroRaw: unknown,
+): LabRegionalRoad['kind'] | null {
+  const t = String(typeDeRouteRaw ?? '').toLowerCase();
+  const num = String(numeroRaw ?? '').toUpperCase().trim();
+  if (t.includes('europ')) return null; // Avoid duplicating E5/E70/E606 on top of A10/A63/N10
+  if (t.includes('autoroute') || /^A\d+/.test(num)) return 'motorway';
+  if (t.includes('nationale') || /^N\d+/.test(num)) return 'trunk';
+  if (t.includes('départementale') || t.includes('departementale') || /^D\d+/.test(num)) {
+    return 'primary';
+  }
+  if (t.includes('nomm')) return 'secondary';
+  return null;
+}
+
+/**
+ * Fast, lightweight official IGN regional editorial atlas pack for LOD 0 (16 km) & LOD 1 (4 km):
+ * 1. Official IGN BD TOPO v3 hydrography polygons (Garonne, Dordogne, Estuaire, Lacs) with interior islands preserved.
+ * 2. Official IGN CORINE Land Cover (urban dense/suburban, vineyards, farmland, pine/leafy forests, dunes, marshes).
+ * 3. Official IGN numbered road hierarchy (Autoroutes A630/A10/A62/A63/A660, Nationales, Départementales).
+ */
+export async function getIgnHydroWaterPack(params: {
+  centerE: number;
+  centerN: number;
+  spanM: number;
+}): Promise<{
+  waterPolygons: LabWaterPolygon[];
+  landCoverPolygons: LabLandCoverPolygon[];
+  regionalRoads: LabRegionalRoad[];
+}> {
+  const cE = Math.round(params.centerE);
+  const cN = Math.round(params.centerN);
+  const spanM = Math.max(512, Math.min(16384, Math.round(params.spanM)));
+  const cachePath = path.join(LAB_CACHE_DIR, `hydro_v3_${cE}_${cN}_${spanM}.json`);
+
+  if (fs.existsSync(cachePath)) {
+    try {
+      return JSON.parse(fs.readFileSync(cachePath, 'utf-8')) as {
+        waterPolygons: LabWaterPolygon[];
+        landCoverPolygons: LabLandCoverPolygon[];
+        regionalRoads: LabRegionalRoad[];
+      };
+    } catch {
+      // Refetch if corrupted
+    }
+  }
+
+  const half = Math.round(spanM / 2);
+  const fullBbox = `${cE - half},${cN - half},${cE + half},${cN + half}`;
+  const bboxes =
+    spanM >= 12000
+      ? [
+          `${cE - half},${cN - half},${cE},${cN}`,
+          `${cE},${cN - half},${cE + half},${cN}`,
+          `${cE - half},${cN},${cE},${cN + half}`,
+          `${cE},${cN},${cE + half},${cN + half}`,
+        ]
+      : [fullBbox];
+
+  const mkWfs = (typeName: string, bb: string, count: number) =>
+    'https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature' +
+    '&OUTPUTFORMAT=application/json&SRSNAME=EPSG:2154' +
+    `&TYPENAMES=${typeName}&BBOX=${bb},EPSG:2154&COUNT=${count}`;
+
+  const fetchWithRetry = async (url: string) =>
+    (await fetchIgnBinary(url, 18000)) ?? (await fetchIgnBinary(url, 20000));
+
+  const [bufs, clcBuf, roadBuf] = await Promise.all([
+    Promise.all(bboxes.map((bb) => fetchWithRetry(mkWfs('BDTOPO_V3:surface_hydrographique', bb, 800)))),
+    fetchWithRetry(mkWfs('LANDCOVER.CLC18_FR:clc18_fr', fullBbox, 600)),
+    fetchWithRetry(mkWfs('BDTOPO_V3:route_numerotee_ou_nommee', fullBbox, 500)),
+  ]);
+
+  const simplifyRing = (rawRing: number[][], minStep: number): Array<[number, number]> => {
+    const out: Array<[number, number]> = [];
+    let px = Infinity;
+    let pz = Infinity;
+    for (let i = 0; i < rawRing.length; i++) {
+      const x = rawRing[i][0] - cE;
+      const z = -(rawRing[i][1] - cN);
+      if (i === 0 || i === rawRing.length - 1 || Math.hypot(x - px, z - pz) >= minStep) {
+        out.push([Number(x.toFixed(1)), Number(z.toFixed(1))]);
+        px = x;
+        pz = z;
+      }
+    }
+    return out;
+  };
+
+  const ringAbsArea = (ring: Array<[number, number]>): number => {
+    let a = 0;
+    for (let i = 0, n = ring.length; i < n; i++) {
+      const j = (i + 1) % n;
+      a += ring[i][0] * ring[j][1] - ring[j][0] * ring[i][1];
+    }
+    return Math.abs(a) * 0.5;
+  };
+
+  const step = Math.max(4, spanM / 420);
+  const minAreaM2 = spanM >= 12000 ? 6000 : 800;
+  const seenIds = new Set<string>();
+  const waterPolygons: LabWaterPolygon[] = [];
+
+  type WfsJson = {
+    features?: Array<{
+      id?: string;
+      geometry?: { type?: string; coordinates?: unknown };
+      properties?: Record<string, unknown>;
+    }>;
+  };
+
+  // 1. Official IGN BD TOPO v3 hydrography polygons (with island holes)
+  for (const buf of bufs) {
+    if (!buf) continue;
+    try {
+      const parsed = JSON.parse(buf.toString('utf-8')) as WfsJson;
+      for (const feat of parsed.features ?? []) {
+        if (!feat.geometry || !feat.geometry.coordinates) continue;
+        const fid = String(feat.id ?? feat.properties?.cleabs ?? '');
+        if (fid) {
+          if (seenIds.has(fid)) continue;
+          seenIds.add(fid);
+        }
+        const props = feat.properties ?? {};
+        const nature = String(props.nature ?? '').toLowerCase();
+        const persistance = String(props.persistance ?? '').toLowerCase();
+        if (
+          persistance.includes('intermittent') ||
+          nature.includes('marais') ||
+          nature.includes('estran') ||
+          nature.includes('salin') ||
+          nature.includes('salé') ||
+          nature.includes('sale') ||
+          nature.includes('glacier') ||
+          nature.includes('inond')
+        ) {
+          continue;
+        }
+        const polys: Array<{ outer: number[][]; holes: number[][][] }> = [];
+        if (feat.geometry.type === 'Polygon') {
+          const c = feat.geometry.coordinates as number[][][];
+          if (c[0]) polys.push({ outer: c[0], holes: c.slice(1).filter((h) => h && h.length >= 4) });
+        } else if (feat.geometry.type === 'MultiPolygon') {
+          const mp = feat.geometry.coordinates as number[][][][];
+          for (const p of mp) {
+            if (p && p[0]) polys.push({ outer: p[0], holes: p.slice(1).filter((h) => h && h.length >= 4) });
+          }
+        }
+
+        for (const poly of polys) {
+          if (poly.outer.length < 4) continue;
+          const ring = simplifyRing(poly.outer, step);
+          const areaM2 = ringAbsArea(ring);
+          if (ring.length < 4 || areaM2 < minAreaM2) continue;
+          let sumX = 0;
+          let sumZ = 0;
+          for (let i = 0; i < ring.length; i++) {
+            sumX += ring[i][0];
+            sumZ += ring[i][1];
+          }
+          const wCenterE = cE + sumX / ring.length;
+          const wCenterN = cN - sumZ / ring.length;
+          const kind = classifyWaterKind(props, wCenterE, wCenterN, areaM2);
+          if (kind === 'marsh') continue;
+
+          const holes: Array<Array<[number, number]>> = [];
+          for (const rawHole of poly.holes) {
+            const hRing = simplifyRing(rawHole, step);
+            if (hRing.length >= 4 && ringAbsArea(hRing) >= minAreaM2 * 0.35) {
+              holes.push(hRing);
+            }
+          }
+          waterPolygons.push(holes.length > 0 ? { ring, holes, kind } : { ring, kind });
+        }
+      }
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  // 2. Official IGN CORINE Land Cover (urban, vineyards, farmland, pine/leafy forests, dunes, marshes)
+  const landCoverPolygons: LabLandCoverPolygon[] = [];
+  const clcStep = Math.max(12, spanM / 220);
+  const clipLim = half + Math.max(800, spanM * 0.25);
+  const overlapsTile = (pts: number[][]): boolean => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const lx = pts[i][0] - cE;
+      const lz = -(pts[i][1] - cN);
+      if (lx < minX) minX = lx;
+      if (lx > maxX) maxX = lx;
+      if (lz < minZ) minZ = lz;
+      if (lz > maxZ) maxZ = lz;
+    }
+    return maxX >= -clipLim && minX <= clipLim && maxZ >= -clipLim && minZ <= clipLim;
+  };
+  if (clcBuf) {
+    try {
+      const parsed = JSON.parse(clcBuf.toString('utf-8')) as WfsJson;
+      for (const feat of parsed.features ?? []) {
+        if (!feat.geometry || !feat.geometry.coordinates) continue;
+        const kind = classifyClc18Kind(feat.properties?.code_18);
+        if (!kind) continue;
+        const polys: Array<{ outer: number[][]; holes: number[][][] }> = [];
+        if (feat.geometry.type === 'Polygon') {
+          const c = feat.geometry.coordinates as number[][][];
+          if (c[0]) polys.push({ outer: c[0], holes: c.slice(1).filter((h) => h && h.length >= 4) });
+        } else if (feat.geometry.type === 'MultiPolygon') {
+          const mp = feat.geometry.coordinates as number[][][][];
+          for (const p of mp) {
+            if (p && p[0]) polys.push({ outer: p[0], holes: p.slice(1).filter((h) => h && h.length >= 4) });
+          }
+        }
+        for (const poly of polys) {
+          if (poly.outer.length < 4 || !overlapsTile(poly.outer)) continue;
+          const ring = simplifyRing(poly.outer, clcStep);
+          if (ring.length < 4) continue;
+          const holes: Array<Array<[number, number]>> = [];
+          for (const rawHole of poly.holes) {
+            if (!overlapsTile(rawHole)) continue;
+            const hRing = simplifyRing(rawHole, clcStep);
+            if (hRing.length >= 4) holes.push(hRing);
+          }
+          landCoverPolygons.push(holes.length > 0 ? { ring, holes, kind } : { ring, kind });
+        }
+      }
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  // 3. Official IGN Numbered Road Hierarchy (Autoroutes, Nationales, Départementales)
+  const regionalRoads: LabRegionalRoad[] = [];
+  const roadStep = Math.max(8, spanM / 320);
+  const roadBound = half + Math.max(400, spanM * 0.12);
+  const pushClippedLine = (rawLine: number[][], kind: LabRegionalRoad['kind']) => {
+    let run: Array<[number, number]> = [];
+    for (let i = 0; i < rawLine.length; i++) {
+      const lx = Number((rawLine[i][0] - cE).toFixed(1));
+      const lz = Number((-(rawLine[i][1] - cN)).toFixed(1));
+      const near = Math.abs(lx) <= roadBound && Math.abs(lz) <= roadBound;
+      if (near) {
+        if (
+          run.length === 0 ||
+          i === rawLine.length - 1 ||
+          Math.hypot(lx - run[run.length - 1][0], lz - run[run.length - 1][1]) >= roadStep
+        ) {
+          run.push([lx, lz]);
+        }
+      } else if (run.length >= 2) {
+        regionalRoads.push({ points: run, kind });
+        run = [];
+      } else {
+        run = [];
+      }
+    }
+    if (run.length >= 2) {
+      regionalRoads.push({ points: run, kind });
+    }
+  };
+  if (roadBuf) {
+    try {
+      const parsed = JSON.parse(roadBuf.toString('utf-8')) as WfsJson;
+      for (const feat of parsed.features ?? []) {
+        if (!feat.geometry || !feat.geometry.coordinates) continue;
+        const kind = classifyRegionalRoadKind(feat.properties?.type_de_route, feat.properties?.numero);
+        if (!kind) continue;
+        if (feat.geometry.type === 'LineString') {
+          pushClippedLine(feat.geometry.coordinates as number[][], kind);
+        } else if (feat.geometry.type === 'MultiLineString') {
+          for (const line of feat.geometry.coordinates as number[][][]) {
+            pushClippedLine(line, kind);
+          }
+        }
+      }
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  const allOk = bufs.every((b) => b !== null) && clcBuf !== null && roadBuf !== null;
+  const payload = { waterPolygons, landCoverPolygons, regionalRoads };
+  if (allOk) {
+    fs.writeFileSync(cachePath, JSON.stringify(payload));
+  }
+  return payload;
+}
+
 

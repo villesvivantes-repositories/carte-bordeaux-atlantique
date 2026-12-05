@@ -8,6 +8,7 @@ import {
   Clock,
   Cloud,
   Compass,
+  Download,
   Flame,
   Hand,
   MapPin,
@@ -20,6 +21,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Waves,
   X,
@@ -41,12 +43,12 @@ import {
 import {
   decodeIgnDsmPack,
   decodeShomBathyPack,
-  synthesizeIgnVectorMultipass,
   type DecodedBathyPack,
   type DecodedDsmPack,
   type VectorLayerPackClient,
 } from './ignMultipassSynthesizer';
-import type { MultipassOrientationBitmaps } from './multipassZipLoader';
+import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
+import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
 import {
   FreeOrbit3DScene,
   type CameraProjectionMode,
@@ -61,9 +63,11 @@ import {
   fetchTidesJson,
   fetchTileBathyBuffer,
   fetchTileDsmBuffer,
+  fetchTileRegionalAtlas,
   fetchTileVectorsJson,
   GIRONDE_BOUNDS,
   loadTileOrthoImage,
+  makePyramidTile,
   OVERVIEW_SPAN_M,
   REGIONAL_SPAN_M,
   searchGirondePlace,
@@ -82,20 +86,40 @@ export interface LidarPainterlyLabProps {
 
 const GLOBAL_MIN_MNT = 0;
 const GLOBAL_MAX_ELEV_SPAN = 68;
-const MIN_ZOOM = 0.011;
+const MIN_ZOOM = 0.0052;
 const MAX_ZOOM = 10.0;
-const LOD1_ENTER_ZOOM = 0.036;
-const LOD1_EXIT_ZOOM = 0.028;
-const LOD2_ENTER_ZOOM = 0.22;
-const LOD2_EXIT_ZOOM = 0.16;
-const HD_PROMOTE_ZOOM = 1.45;
+const LOD1_ENTER_ZOOM = 0.042;
+const LOD1_EXIT_ZOOM = 0.034;
+const LOD2_ENTER_ZOOM = 0.25;
+const LOD2_EXIT_ZOOM = 0.20;
+const LOD2_CRISP_ZOOM = 0.34;
+const HD_PROMOTE_ZOOM = 0.34;
+const ULTRA_HD_PROMOTE_ZOOM = 0.72;
 
-const DA_MODES: Array<{ id: PainterlyDaMode; label: string }> = [
-  { id: 'gouache', label: 'Gouache' },
-  { id: 'ligne-claire', label: 'Ligne Claire' },
-  { id: 'aquarelle', label: 'Aquarelle' },
-  { id: 'pixel', label: 'Pixel Iso' },
-];
+function buildSymmetricLod2Grid(centerE: number, centerN: number, radius: number): PyramidTileSpec[] {
+  const maxCols = Math.round(GIRONDE_BOUNDS.spanE / CANONICAL_HD_SPAN_M);
+  const maxRows = Math.round(GIRONDE_BOUNDS.spanN / CANONICAL_HD_SPAN_M);
+  const ix0 = Math.max(
+    0,
+    Math.min(maxCols - 1, Math.floor((centerE - GIRONDE_BOUNDS.eMin) / CANONICAL_HD_SPAN_M)),
+  );
+  const iy0 = Math.max(
+    0,
+    Math.min(maxRows - 1, Math.floor((centerN - GIRONDE_BOUNDS.nMin) / CANONICAL_HD_SPAN_M)),
+  );
+  const out: Array<{ spec: PyramidTileSpec; d2: number }> = [];
+  for (let dy = -radius; dy <= radius; dy++) {
+    const iy = iy0 + dy;
+    if (iy < 0 || iy >= maxRows) continue;
+    for (let dx = -radius; dx <= radius; dx++) {
+      const ix = ix0 + dx;
+      if (ix < 0 || ix >= maxCols) continue;
+      out.push({ spec: makePyramidTile(2, ix, iy), d2: dx * dx + dy * dy });
+    }
+  }
+  out.sort((a, b) => a.d2 - b.d2);
+  return out.map((o) => o.spec);
+}
 
 const ORIENTATIONS: MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
 
@@ -424,6 +448,51 @@ function computeArcachonTide(
   };
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Exact sunrise/sunset hours computed at solar noon (12:00) so the daylight window never drifts as hour changes */
+function computeDaylightWindow(
+  dateStr: string,
+  latDeg: number,
+  lonDeg: number,
+): { sunriseHour: number; sunsetHour: number } {
+  const parts = dateStr.split('-').map(Number);
+  const year = Number.isFinite(parts[0]) && parts[0] >= 1900 ? parts[0] : 2026;
+  const month = Number.isFinite(parts[1]) && parts[1] >= 1 && parts[1] <= 12 ? parts[1] : 6;
+  const day = Number.isFinite(parts[2]) && parts[2] >= 1 && parts[2] <= 31 ? parts[2] : 21;
+  const DEG2RAD = Math.PI / 180;
+  const RAD2DEG = 180 / Math.PI;
+  const utcOffset = getFranceUtcOffset(year, month, day, 12);
+  const doy = getDayOfYear(year, month, day);
+  const gamma = ((2 * Math.PI) / 365) * (doy - 1);
+  const eotMin =
+    229.18 *
+    (0.000075 +
+      0.001868 * Math.cos(gamma) -
+      0.032077 * Math.sin(gamma) -
+      0.014615 * Math.cos(2 * gamma) -
+      0.040849 * Math.sin(2 * gamma));
+  const declRad =
+    0.006918 -
+    0.399912 * Math.cos(gamma) +
+    0.070257 * Math.sin(gamma) -
+    0.006758 * Math.cos(2 * gamma) +
+    0.000907 * Math.sin(2 * gamma) -
+    0.002697 * Math.cos(3 * gamma) +
+    0.00148 * Math.sin(3 * gamma);
+  const latRad = latDeg * DEG2RAD;
+  const cosHa0 = Math.cos(90.833 * DEG2RAD) / (Math.cos(latRad) * Math.cos(declRad)) - Math.tan(latRad) * Math.tan(declRad);
+  const ha0Deg = Math.acos(Math.max(-1, Math.min(1, cosHa0))) * RAD2DEG;
+  const solarNoonMin = 720 - 4 * lonDeg - eotMin + 60 * utcOffset;
+  return {
+    sunriseHour: Math.max(0.5, (solarNoonMin - ha0Deg * 4) / 60),
+    sunsetHour: Math.min(23.5, (solarNoonMin + ha0Deg * 4) / 60),
+  };
+}
+
 function computeSunUniforms(
   dateStr: string,
   hour: number,
@@ -484,14 +553,11 @@ function computeSunUniforms(
   const elevationDeg = elGeomDeg + refracDeg;
   const azimuthDeg = ((Math.atan2(sunEastGeom, -sunSouthGeom) * RAD2DEG) + 360) % 360;
 
-  const cosHa0 = Math.cos(90.833 * DEG2RAD) / (cosL * cosD) - Math.tan(latRad) * Math.tan(declRad);
-  const ha0Deg = Math.acos(Math.max(-1, Math.min(1, cosHa0))) * RAD2DEG;
-  const solarNoonMin = 720 - 4 * lonDeg - eotMin + 60 * utcOffset;
-  const sunriseHour = Math.max(0, (solarNoonMin - ha0Deg * 4) / 60);
-  const sunsetHour = Math.min(24, (solarNoonMin + ha0Deg * 4) / 60);
+  const { sunriseHour, sunsetHour } = computeDaylightWindow(dateStr, latDeg, lonDeg);
 
-  const isNight = elevationDeg < 0.2;
-  const effElevRad = Math.max(2.2, elevationDeg) * DEG2RAD;
+  // Smooth C1 soft-floor for shadow elevation so grazing sunrise/sunset shadows glide continuously without snapping
+  const effElevDeg = 4.2 + Math.log1p(Math.exp((elevationDeg - 4.2) * 0.55)) / 0.55;
+  const effElevRad = effElevDeg * DEG2RAD;
   const azRad = azimuthDeg * DEG2RAD;
   const sunDir = new THREE.Vector3(
     Math.sin(azRad) * Math.cos(effElevRad),
@@ -525,27 +591,18 @@ function computeSunUniforms(
   const heightRaySlope =
     (sunDir.y / Math.max(0.14, projLen)) * (Math.max(64, uvSpanMeters) / Math.max(18, maxSceneZ));
 
-  if (isNight) {
-    return {
-      sunDir,
-      sunDir2D,
-      heightRaySlope,
-      elevationDeg,
-      azimuthDeg,
-      sunriseHour,
-      sunsetHour,
-      utcOffset,
-      sunColor: new THREE.Color('#6f8fc2'),
-      skyColor: new THREE.Color('#47628f'),
-      shadowTint: new THREE.Color('#2c3e5e'),
-      mistColor: new THREE.Color('#2c3e56'),
-      sunPower: 0.24,
-      ambientPower: 0.42,
-    };
-  }
-
+  // Continuous twilight-to-daylight blend (ZERO hard binary night/day flash at sunrise or sunset!)
+  const dayFactor = smoothstep(-3.0, 3.2, elevationDeg);
   const rawSunUp = Math.sin(effElevRad);
   const golden = Math.pow(1 - Math.min(1, rawSunUp / 0.54), 1.45);
+
+  const daySunColor = new THREE.Color('#fff5de').lerp(new THREE.Color('#ffbe6e'), golden);
+  const daySkyColor = new THREE.Color('#c8ddf2').lerp(new THREE.Color('#b6c3d8'), golden);
+  const dayShadowTint = new THREE.Color('#5a627c').lerp(new THREE.Color('#47556e'), golden);
+  const dayMistColor = new THREE.Color('#e8e2d6').lerp(new THREE.Color('#ebd5bc'), golden);
+  const daySunPower = 0.88 + 0.30 * Math.min(1, rawSunUp * 1.65);
+  const dayAmbientPower = 0.35 + 0.14 * Math.min(1, rawSunUp * 1.35);
+
   return {
     sunDir,
     sunDir2D,
@@ -555,12 +612,12 @@ function computeSunUniforms(
     sunriseHour,
     sunsetHour,
     utcOffset,
-    sunColor: new THREE.Color('#fff5de').lerp(new THREE.Color('#ffbe6e'), golden),
-    skyColor: new THREE.Color('#c8ddf2').lerp(new THREE.Color('#b6c3d8'), golden),
-    shadowTint: new THREE.Color('#5a627c').lerp(new THREE.Color('#47556e'), golden),
-    mistColor: new THREE.Color('#e8e2d6').lerp(new THREE.Color('#ebd5bc'), golden),
-    sunPower: 0.88 + 0.30 * Math.min(1, rawSunUp * 1.65),
-    ambientPower: 0.35 + 0.14 * Math.min(1, rawSunUp * 1.35),
+    sunColor: new THREE.Color('#6f8fc2').lerp(daySunColor, dayFactor),
+    skyColor: new THREE.Color('#47628f').lerp(daySkyColor, dayFactor),
+    shadowTint: new THREE.Color('#2c3e5e').lerp(dayShadowTint, dayFactor),
+    mistColor: new THREE.Color('#2c3e56').lerp(dayMistColor, dayFactor),
+    sunPower: 0.24 + (daySunPower - 0.24) * dayFactor,
+    ambientPower: 0.42 + (dayAmbientPower - 0.42) * dayFactor,
   };
 }
 
@@ -571,8 +628,10 @@ function formatHourLabel(hour: number): string {
   return `${String(h).padStart(2, '0')}h${String(m).padStart(2, '0')}`;
 }
 
-function makePassTexture(source: HTMLImageElement | HTMLCanvasElement): THREE.Texture {
-  const tex = new THREE.Texture(source);
+function makePassTexture(source: MultipassBitmapSource): THREE.Texture {
+  const tex = new THREE.Texture(source as HTMLImageElement | HTMLCanvasElement);
+  const isImageBitmap = typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap;
+  tex.flipY = !isImageBitmap;
   tex.colorSpace = THREE.NoColorSpace;
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
@@ -583,10 +642,11 @@ function makePassTexture(source: HTMLImageElement | HTMLCanvasElement): THREE.Te
   return tex;
 }
 
-function getCanvasPxForLod(lod: PyramidLodLevel): number {
-  if (lod === 0) return 768;
-  if (lod === 1) return 1024;
-  return 1024;
+function getCanvasPxForLod(lod: PyramidLodLevel, zoom = 0.5): number {
+  if (lod === 0) return 1536;
+  if (lod === 1) return 2048;
+  // Direct 2048×2048 dalle témoin master resolution when zoomed in; fast 1024px -> immediate 2048px promotion on intermediate zoom!
+  return zoom >= 0.55 ? 2048 : 1024;
 }
 
 export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPainterlyLabProps) {
@@ -617,7 +677,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [searching, setSearching] = useState<boolean>(false);
 
   const [orientation, setOrientation] = useState<MapOrientation>('SE');
-  const [daMode, setDaMode] = useState<PainterlyDaMode>('ligne-claire');
+  const daMode: PainterlyDaMode = 'ligne-claire';
   const [scenario, setScenario] = useState<LabScenarioMode>('actuel');
   const [solarDate, setSolarDate] = useState<string>(() => getFrenchNow().dateStr);
   const [hour, setHour] = useState<number>(15.5);
@@ -647,6 +707,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [loading3D, setLoading3D] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Interactive AI + Panoramax Ligne Claire test state
+  const [stylizeOpen, setStylizeOpen] = useState<boolean>(false);
+  const [stylizeBusy, setStylizeBusy] = useState<boolean>(false);
+  const [stylizeError, setStylizeError] = useState<string | null>(null);
+  const [stylizeSplit, setStylizeSplit] = useState<number>(50);
+  const [stylizeBeforeUrl, setStylizeBeforeUrl] = useState<string | null>(null);
+  const [stylizeResult, setStylizeResult] = useState<{
+    beforeUrl: string;
+    afterUrl: string;
+    panoramaxCount: number;
+    panoramaxThumbs: string[];
+    durationMs: number;
+    label: string;
+  } | null>(null);
+
   const mountRef = useRef<HTMLDivElement | null>(null);
   const mount3dRef = useRef<HTMLDivElement | null>(null);
   const scene3dRef = useRef<FreeOrbit3DScene | null>(null);
@@ -665,10 +740,29 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   // Persistent RAM caches across LOD 0 (16 km), LOD 1 (4 km), LOD 2 (512 m)
   const rawTileCacheRef = useRef<Map<string, LoadedPyramidTile>>(new Map());
   const inFlightTilesRef = useRef<Map<string, Promise<LoadedPyramidTile | null>>>(new Map());
+  const inFlightControllersRef = useRef<Map<string, AbortController>>(new Map());
   const synthTileCacheRef = useRef<Map<string, MultipassOrientationBitmaps>>(new Map());
-  const failedTilesRef = useRef<Set<string>>(new Set());
+  const inFlightSynthRef = useRef<Map<string, Promise<MultipassOrientationBitmaps>>>(new Map());
+  const synthPoolRef = useRef<TileSynthWorkerPool | null>(null);
+  const failedTilesRef = useRef<Map<string, number>>(new Map());
 
   const syncUniformsRef = useRef<() => void>(() => {});
+  const applyHourToGpuRef = useRef<
+    (targetHour: number, oceanSec?: number) => { elevationDeg: number; tideHeightM: number; tideTrend: string }
+  >(() => ({ elevationDeg: 30, tideHeightM: 2.5, tideTrend: '·' }));
+  const hourRef = useRef<number>(hour);
+  const playingSunRef = useRef<boolean>(playingSun);
+  playingSunRef.current = playingSun;
+  if (!playingSun) {
+    hourRef.current = hour;
+  }
+  const daylightWindowRef = useRef<{ sunriseHour: number; sunsetHour: number }>({
+    sunriseHour: 7.0,
+    sunsetHour: 19.0,
+  });
+  const hourInputRef = useRef<HTMLInputElement | null>(null);
+  const hourLabelRef = useRef<HTMLSpanElement | null>(null);
+  const tideLabelRef = useRef<HTMLSpanElement | null>(null);
   const orientationRef = useRef<MapOrientation>(orientation);
   orientationRef.current = orientation;
   const prevOrientationRef = useRef<MapOrientation>(orientation);
@@ -680,8 +774,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const streamSeqRef = useRef<number>(0);
   const hdPromoteTimerRef = useRef<number | null>(null);
   const hdPromoteBusyRef = useRef<boolean>(false);
+  const isoPrewarmTimerRef = useRef<number | null>(null);
+  const isoPrewarmSeqRef = useRef<number>(0);
   const scheduleStreamRef = useRef<() => void>(() => {});
   const scheduleHdPromotionRef = useRef<() => void>(() => {});
+  const scheduleIsoPrewarmRef = useRef<() => void>(() => {});
 
   const initialPan = worldOffsetToPanUv(
     initialPlace.centerE - GIRONDE_BOUNDS.originE,
@@ -701,6 +798,73 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const scene = sceneRef.current;
     const camera = cameraRef.current;
     if (!renderer || !scene || !camera) return;
+
+    // CPU-side frustum culling + coarse-LOD occlusion culling so off-screen & fully covered parent tiles issue zero GPU draw calls
+    const entries = tileEntriesRef.current;
+    if (entries.length > 0) {
+      const container = mountRef.current;
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+      const aspect = w / Math.max(1, h);
+      const z = Math.max(0.004, zoomRef.current);
+      const halfVisX = (aspect >= 1 ? aspect * 0.5 : 0.5) / z;
+      const halfVisY = (aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect)) / z;
+      const px = panRef.current.x;
+      const py = panRef.current.y;
+
+      const visLod2: WebGlTileEntry[] = [];
+      const visLod1: WebGlTileEntry[] = [];
+      for (const e of entries) {
+        const halfTile = e.tileScale * 0.52;
+        const onScreen =
+          Math.abs(e.offsetU - px) <= halfVisX + halfTile &&
+          Math.abs(e.offsetV - py) <= halfVisY + halfTile;
+        e.mesh.visible = onScreen;
+        if (onScreen) {
+          if (e.lod === 2) visLod2.push(e);
+          else if (e.lod === 1) visLod1.push(e);
+        }
+      }
+
+      // Check whether finer LOD tiles cover a full 5x5 screen sample grid (exact diamond check in ISO, square in PLAN)
+      const isPlanNow = orientationRef.current === 'PLAN';
+      const coversViewport = (tiles: WebGlTileEntry[]): boolean => {
+        if (tiles.length === 0) return false;
+        const rPlan = 0.455;
+        const rIsoU = 0.455;
+        const rIsoV = 0.455 * 0.57735;
+        for (let sy = -2; sy <= 2; sy++) {
+          const qy = py + (sy * 0.5) * halfVisY * 0.98;
+          for (let sx = -2; sx <= 2; sx++) {
+            const qx = px + (sx * 0.5) * halfVisX * 0.98;
+            let hit = false;
+            for (let i = 0; i < tiles.length; i++) {
+              const t = tiles[i];
+              const du = Math.abs(qx - t.offsetU) / t.tileScale;
+              const dv = Math.abs(qy - t.offsetV) / t.tileScale;
+              if (isPlanNow ? du <= rPlan && dv <= rPlan : du / rIsoU + dv / rIsoV <= 0.985) {
+                hit = true;
+                break;
+              }
+            }
+            if (!hit) return false;
+          }
+        }
+        return true;
+      };
+
+      const lod2CoversAll = z >= LOD2_ENTER_ZOOM && coversViewport(visLod2);
+      const lod1CoversAll = !lod2CoversAll && z >= LOD1_ENTER_ZOOM && coversViewport(visLod1);
+      if (lod2CoversAll) {
+        for (const e of entries) {
+          if (e.lod < 2) e.mesh.visible = false;
+        }
+      } else if (lod1CoversAll) {
+        for (const e of entries) {
+          if (e.lod === 0) e.mesh.visible = false;
+        }
+      }
+    }
 
     const cloudU = cloudUniformsRef.current;
     const tiltU = tiltUniformsRef.current;
@@ -872,117 +1036,134 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     old.textures.forEach((t) => t.dispose());
   }, []);
 
-  const syncAllShaderUniforms = useCallback(() => {
-    const entries = tileEntriesRef.current;
-    const uvSpanMeters =
-      orientation === 'PLAN'
-        ? CANONICAL_HD_SPAN_M / 0.94
-        : (CANONICAL_HD_SPAN_M * 1.4142) / 0.95;
+  const applyHourToGpu = useCallback(
+    (targetHour: number, oceanSec?: number) => {
+      const entries = tileEntriesRef.current;
+      const uvSpanMeters =
+        orientation === 'PLAN'
+          ? CANONICAL_HD_SPAN_M / 0.94
+          : (CANONICAL_HD_SPAN_M * 1.4142) / 0.95;
 
-    const geo = lambert93ToWgs84(focusCoords.e, focusCoords.n);
-    const sun = computeSunUniforms(
-      solarDate,
-      hour,
-      geo.latDeg,
-      geo.lonDeg,
-      orientation,
-      uvSpanMeters,
-      GLOBAL_MAX_ELEV_SPAN,
-    );
-    const tide = computeArcachonTide(solarDate, hour, shomTides, focusCoords.e, focusCoords.n);
+      const geo = lambert93ToWgs84(focusCoords.e, focusCoords.n);
+      const sun = computeSunUniforms(
+        solarDate,
+        targetHour,
+        geo.latDeg,
+        geo.lonDeg,
+        orientation,
+        uvSpanMeters,
+        GLOBAL_MAX_ELEV_SPAN,
+      );
+      const tide = computeArcachonTide(solarDate, targetHour, shomTides, focusCoords.e, focusCoords.n);
 
-    for (const entry of entries) {
-      const u = entry.uniforms;
-      u.uSunDir.value.copy(sun.sunDir);
-      u.uSunDir2D.value.copy(sun.sunDir2D);
-      u.uHeightRaySlope.value = sun.heightRaySlope * entry.tileScale;
-      u.uSunColor.value.copy(sun.sunColor);
-      u.uSkyColor.value.copy(sun.skyColor);
-      u.uShadowTint.value.copy(sun.shadowTint);
-      u.uMistColor.value.copy(sun.mistColor);
-      u.uSunPower.value = sun.sunPower;
-      u.uAmbientPower.value = sun.ambientPower;
-      u.uTideLevel.value = tide.tideLevel;
-      u.uTideHeightM.value = tide.heightM;
-      u.uIsPlan.value = orientation === 'PLAN' ? 1.0 : 0.0;
-      u.uDaMode.value = PAINTERLY_DA_INDEX[daMode];
-      u.uScenarioMode.value = LAB_SCENARIO_INDEX[scenario];
-      u.uMistDensity.value = mistDensity;
-      u.uShadowStrength.value = shadowStrength;
-      u.uPainterlyStrength.value = painterlyStrength;
-      u.uOutlineStrength.value = outlineStrength;
-      u.uPackVersion.value = 0.0;
-    }
-
-    if (cloudUniformsRef.current) {
-      const cu = cloudUniformsRef.current;
-      cu.uCloudAmount.value = cloudAmount;
-      cu.uCloudSeed.value = cloudSeed;
-      cu.uCloudAltitude.value = cloudAltitude;
-      const tilesAcross = GIRONDE_BOUNDS.spanE / CANONICAL_HD_SPAN_M; // 160
-      if (orientation === 'PLAN') {
-        cu.uMapHalfUv.value.set(0.47 * tilesAcross, 0.47 * tilesAcross);
-      } else {
-        cu.uMapHalfUv.value.set(
-          0.475 * tilesAcross,
-          0.475 * Math.sin((35.264 * Math.PI) / 180) * tilesAcross,
-        );
+      for (const entry of entries) {
+        const u = entry.uniforms;
+        u.uSunDir.value.copy(sun.sunDir);
+        u.uSunDir2D.value.copy(sun.sunDir2D);
+        u.uHeightRaySlope.value = sun.heightRaySlope * entry.tileScale;
+        u.uSunColor.value.copy(sun.sunColor);
+        u.uSkyColor.value.copy(sun.skyColor);
+        u.uShadowTint.value.copy(sun.shadowTint);
+        u.uMistColor.value.copy(sun.mistColor);
+        u.uSunPower.value = sun.sunPower;
+        u.uAmbientPower.value = sun.ambientPower;
+        u.uTideLevel.value = tide.tideLevel;
+        u.uTideHeightM.value = tide.heightM;
+        u.uIsPlan.value = orientation === 'PLAN' ? 1.0 : 0.0;
+        u.uDaMode.value = PAINTERLY_DA_INDEX[daMode];
+        u.uScenarioMode.value = LAB_SCENARIO_INDEX[scenario];
+        u.uMistDensity.value = mistDensity;
+        u.uShadowStrength.value = shadowStrength;
+        u.uPainterlyStrength.value = painterlyStrength;
+        u.uOutlineStrength.value = outlineStrength;
+        u.uPackVersion.value = 0.0;
+        if (oceanSec !== undefined) {
+          u.uTime.value = oceanSec;
+        }
       }
-      cu.uSunDir.value.copy(sun.sunDir);
-      cu.uSunDir2D.value.copy(sun.sunDir2D);
-      cu.uSunColor.value.copy(sun.sunColor);
-      cu.uSkyColor.value.copy(sun.skyColor);
-      cu.uShadowTint.value.copy(sun.shadowTint);
-      cu.uIsPlan.value = orientation === 'PLAN' ? 1.0 : 0.0;
-    }
 
-    if (tiltUniformsRef.current) {
-      const tu = tiltUniformsRef.current;
-      tu.uTiltShift.value = tiltShiftAmount;
-      tu.uFocusY.value = tiltFocusY;
-      tu.uFocusBand.value = tiltFocusBand;
-    }
+      if (cloudUniformsRef.current) {
+        const cu = cloudUniformsRef.current;
+        cu.uCloudAmount.value = cloudAmount;
+        cu.uCloudSeed.value = cloudSeed;
+        cu.uCloudAltitude.value = cloudAltitude;
+        const tilesAcross = Math.max(GIRONDE_BOUNDS.spanE, GIRONDE_BOUNDS.spanN) / CANONICAL_HD_SPAN_M;
+        if (orientation === 'PLAN') {
+          cu.uMapHalfUv.value.set(0.47 * tilesAcross, 0.47 * tilesAcross);
+        } else {
+          cu.uMapHalfUv.value.set(
+            0.475 * tilesAcross,
+            0.475 * Math.sin((35.264 * Math.PI) / 180) * tilesAcross,
+          );
+        }
+        cu.uSunDir.value.copy(sun.sunDir);
+        cu.uSunDir2D.value.copy(sun.sunDir2D);
+        cu.uSunColor.value.copy(sun.sunColor);
+        cu.uSkyColor.value.copy(sun.skyColor);
+        cu.uShadowTint.value.copy(sun.shadowTint);
+        cu.uIsPlan.value = orientation === 'PLAN' ? 1.0 : 0.0;
+      }
 
-    if (entries.length > 0) {
-      renderFrame();
-    }
+      if (tiltUniformsRef.current) {
+        const tu = tiltUniformsRef.current;
+        tu.uTiltShift.value = tiltShiftAmount;
+        tu.uFocusY.value = tiltFocusY;
+        tu.uFocusBand.value = tiltFocusBand;
+      }
 
-    if (scene3dRef.current) {
-      scene3dRef.current.updateLighting({
-        sunDir: sun.sunDir,
-        sunColor: sun.sunColor,
-        skyColor: sun.skyColor,
-        shadowTint: sun.shadowTint,
-        mistColor: sun.mistColor,
-        sunPower: sun.sunPower,
-        ambientPower: sun.ambientPower,
-        shadowStrength,
-        mistDensity,
-        daMode,
-        scenario,
-      });
-    }
-  }, [
-    solarDate,
-    hour,
-    orientation,
-    daMode,
-    scenario,
-    mistDensity,
-    shadowStrength,
-    painterlyStrength,
-    outlineStrength,
-    tiltShiftAmount,
-    tiltFocusY,
-    tiltFocusBand,
-    cloudAmount,
-    cloudAltitude,
-    cloudSeed,
-    focusCoords.e,
-    focusCoords.n,
-    shomTides,
-    renderFrame,
-  ]);
+      if (entries.length > 0 && !isFree3DRef.current) {
+        renderFrame();
+      }
+
+      if (scene3dRef.current) {
+        scene3dRef.current.updateLighting({
+          sunDir: sun.sunDir,
+          sunColor: sun.sunColor,
+          skyColor: sun.skyColor,
+          shadowTint: sun.shadowTint,
+          mistColor: sun.mistColor,
+          sunPower: sun.sunPower,
+          ambientPower: sun.ambientPower,
+          shadowStrength,
+          mistDensity,
+          daMode,
+          scenario,
+        });
+      }
+
+      return {
+        elevationDeg: sun.elevationDeg,
+        tideHeightM: tide.heightM,
+        tideTrend: tide.trend === 'Montante' ? '↗' : tide.trend === 'Descendante' ? '↘' : '·',
+      };
+    },
+    [
+      solarDate,
+      orientation,
+      daMode,
+      scenario,
+      mistDensity,
+      shadowStrength,
+      painterlyStrength,
+      outlineStrength,
+      tiltShiftAmount,
+      tiltFocusY,
+      tiltFocusBand,
+      cloudAmount,
+      cloudAltitude,
+      cloudSeed,
+      focusCoords.e,
+      focusCoords.n,
+      shomTides,
+      renderFrame,
+    ],
+  );
+
+  applyHourToGpuRef.current = applyHourToGpu;
+
+  const syncAllShaderUniforms = useCallback(() => {
+    applyHourToGpu(hourRef.current);
+  }, [applyHourToGpu]);
 
   syncUniformsRef.current = syncAllShaderUniforms;
 
@@ -1004,13 +1185,19 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, []);
 
   useEffect(() => {
-    syncAllShaderUniforms();
-  }, [syncAllShaderUniforms]);
+    applyHourToGpu(playingSunRef.current ? hourRef.current : hour);
+  }, [applyHourToGpu, hour]);
 
   const solarGeo = useMemo(
     () => lambert93ToWgs84(focusCoords.e, focusCoords.n),
     [focusCoords.e, focusCoords.n],
   );
+
+  const daylightWindow = useMemo(
+    () => computeDaylightWindow(solarDate, solarGeo.latDeg, solarGeo.lonDeg),
+    [solarDate, solarGeo.latDeg, solarGeo.lonDeg],
+  );
+  daylightWindowRef.current = daylightWindow;
 
   const solarReadout = useMemo(
     () => computeSunUniforms(solarDate, hour, solarGeo.latDeg, solarGeo.lonDeg, orientation, 256, 34),
@@ -1021,6 +1208,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     () => computeArcachonTide(solarDate, hour, shomTides, focusCoords.e, focusCoords.n),
     [solarDate, hour, shomTides, focusCoords.e, focusCoords.n],
   );
+
+  // Sync slider & readout DOM when NOT actively animating so React re-renders never fight the 60 FPS Play loop
+  useEffect(() => {
+    if (playingSun) return;
+    if (hourInputRef.current) {
+      hourInputRef.current.value = hour.toFixed(2);
+    }
+    if (hourLabelRef.current) {
+      hourLabelRef.current.textContent = `${formatHourLabel(hour)} · ${Math.max(0, Math.round(solarReadout.elevationDeg))}°`;
+    }
+    if (tideLabelRef.current) {
+      const arrow = tideReadout.trend === 'Montante' ? '↗' : tideReadout.trend === 'Descendante' ? '↘' : '·';
+      tideLabelRef.current.textContent = `${tideReadout.heightM.toFixed(2)}m ${arrow}`;
+    }
+  }, [hour, playingSun, solarReadout.elevationDeg, tideReadout.heightM, tideReadout.trend]);
 
   // Real-time French clock ("Direct")
   useEffect(() => {
@@ -1035,27 +1237,62 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return () => window.clearInterval(timer);
   }, [liveNowMode]);
 
-  // Animated sun & tide loop
+  // Silky 60 FPS GPU-direct sunrise-to-sunset & accelerated tide animation loop (ZERO React re-renders, ZERO time jumps!)
   useEffect(() => {
     if (!playingSun) return;
     let raf = 0;
     let last = performance.now();
-    const minH = Math.max(5.0, solarReadout.sunriseHour - 0.15);
-    const maxH = Math.min(22.5, solarReadout.sunsetHour + 0.15);
+    let smoothDt = 1 / 60;
+
+    const initWin = daylightWindowRef.current;
+    let curH = hourRef.current;
+    if (!Number.isFinite(curH) || curH < initWin.sunriseHour || curH >= initWin.sunsetHour - 0.06) {
+      curH = initWin.sunriseHour;
+    }
+    hourRef.current = curH;
+
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - last) / 1000);
+      const rawDt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
       last = now;
-      setHour((prev) => {
-        const next = prev + dt * 1.1;
-        return next > maxH ? minH : next < minH ? minH : next;
-      });
+      // Exponentially smooth frame dt to absorb any transient GC/tile-upload micro-stutter
+      smoothDt = smoothDt * 0.72 + rawDt * 0.28;
+
+      const { sunriseHour, sunsetHour } = daylightWindowRef.current;
+      const daySpan = Math.max(4.0, sunsetHour - sunriseHour);
+      // Full sunrise -> sunset sweep in ~18 seconds (continuous accelerated sun + smooth tidal rise/fall)
+      const hoursPerSec = daySpan / 18.0;
+      curH += smoothDt * hoursPerSec;
+      if (curH > sunsetHour) {
+        curH = sunriseHour + (curH - sunsetHour) % daySpan;
+      } else if (curH < sunriseHour) {
+        curH = sunriseHour;
+      }
+      hourRef.current = curH;
+      oceanTimeRef.current += smoothDt * 1.65;
+
+      const readout = applyHourToGpuRef.current(curH, oceanTimeRef.current);
+
+      // Direct DOM updates at 60 FPS so React never re-renders or resets controls during playback
+      if (hourInputRef.current) {
+        hourInputRef.current.value = curH.toFixed(2);
+      }
+      if (hourLabelRef.current) {
+        hourLabelRef.current.textContent = `${formatHourLabel(curH)} · ${Math.max(0, Math.round(readout.elevationDeg))}°`;
+      }
+      if (tideLabelRef.current) {
+        tideLabelRef.current.textContent = `${readout.tideHeightM.toFixed(2)}m ${readout.tideTrend}`;
+      }
+
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [playingSun, solarReadout.sunriseHour, solarReadout.sunsetHour]);
+    return () => {
+      cancelAnimationFrame(raf);
+      setHour(Number(hourRef.current.toFixed(2)));
+    };
+  }, [playingSun]);
 
-  // Helper: fetch a pyramid tile (LOD 0 = 16 km, LOD 1 = 4 km, LOD 2 = 512 m HD) with deduplication & bounded LRU cache
+  // Helper: fetch a pyramid tile (LOD 0 = 16 km, LOD 1 = 4 km, LOD 2 = 512 m HD) with deduplication, AbortController & IndexedDB + LRU cache
   const fetchPyramidTile = useCallback(async (spec: PyramidTileSpec): Promise<LoadedPyramidTile | null> => {
     const cached = rawTileCacheRef.current.get(spec.id);
     if (cached) {
@@ -1063,25 +1300,46 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       rawTileCacheRef.current.set(spec.id, cached);
       return cached;
     }
-    if (failedTilesRef.current.has(spec.id)) return null;
+    const failedAt = failedTilesRef.current.get(spec.id);
+    if (failedAt !== undefined && Date.now() - failedAt < 5_000) return null;
 
     const existingPromise = inFlightTilesRef.current.get(spec.id);
     if (existingPromise) return existingPromise;
 
+    const controller = new AbortController();
+    inFlightControllersRef.current.set(spec.id, controller);
+
     const job = (async (): Promise<LoadedPyramidTile | null> => {
       try {
-        const dsmSize = spec.lod === 2 ? 384 : 256;
-        const orthoPx = spec.lod === 2 ? 1536 : 1024;
-        const bathySize = 256;
+        const sig = controller.signal;
+        const dsmSize = spec.lod === 2 ? 512 : spec.lod === 1 ? 384 : 256;
+        // High-res IGN BD ORTHO on ALL zoom levels (2048px on LOD 1 & LOD 2, 1536px on LOD 0; automatic 1024 fallback on timeout)
+        const orthoPx = spec.lod === 0 ? 1536 : 2048;
+        const bathySize = spec.lod === 0 ? 256 : 384;
 
         const [dsmBuf, vectors, orthoImg, bathyBuf] = await Promise.all([
-          fetchTileDsmBuffer(spec.centerE, spec.centerN, spec.spanM, dsmSize),
+          fetchTileDsmBuffer(spec.centerE, spec.centerN, spec.spanM, dsmSize, sig),
           spec.lod === 2
-            ? fetchTileVectorsJson(spec.centerE, spec.centerN, spec.spanM).catch(() => EMPTY_VECTOR_PACK)
-            : Promise.resolve(EMPTY_VECTOR_PACK),
-          loadTileOrthoImage(spec.centerE, spec.centerN, spec.spanM, orthoPx),
-          fetchTileBathyBuffer(spec.centerE, spec.centerN, spec.spanM, bathySize),
+            ? fetchTileVectorsJson(spec.centerE, spec.centerN, spec.spanM, sig).catch((err) => {
+                if (sig.aborted) throw err;
+                return EMPTY_VECTOR_PACK;
+              })
+            : fetchTileRegionalAtlas(spec.centerE, spec.centerN, spec.spanM, sig)
+                .then((atlas) => ({
+                  ...EMPTY_VECTOR_PACK,
+                  waterPolygons: atlas.waterPolygons,
+                  landCoverPolygons: atlas.landCoverPolygons,
+                  regionalRoads: atlas.regionalRoads,
+                }))
+                .catch((err) => {
+                  if (sig.aborted) throw err;
+                  return EMPTY_VECTOR_PACK;
+                }),
+          loadTileOrthoImage(spec.centerE, spec.centerN, spec.spanM, orthoPx, sig),
+          fetchTileBathyBuffer(spec.centerE, spec.centerN, spec.spanM, bathySize, sig),
         ]);
+
+        if (sig.aborted) return null;
 
         const dsm = decodeIgnDsmPack(dsmBuf);
         dsm.centerE = spec.centerE;
@@ -1094,23 +1352,89 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             bathy = null;
           }
         }
-        const loaded: LoadedPyramidTile = { spec, dsm, vectors, orthoImg, bathy };
-        if (rawTileCacheRef.current.size >= 220) {
-          // Prefer evicting LOD 2 / LOD 1 before LOD 0 overview tiles
-          for (const [k, v] of rawTileCacheRef.current) {
-            if (v.spec.lod > 0) {
-              rawTileCacheRef.current.delete(k);
+        // Guarantee 100% water-level continuity across LOD boundaries: if a child tile transiently missed SHOM bathy,
+        // bilinearly crop exact real SHOM bathymetry from its already-loaded parent LOD 1 (4 km) or LOD 0 (16 km) tile!
+        if ((!bathy || !bathy.hasBathy) && spec.lod > 0) {
+          const half = spec.spanM * 0.5;
+          for (const parentLod of spec.lod === 2 ? ([1, 0] as const) : ([0] as const)) {
+            let parentTile: LoadedPyramidTile | null = null;
+            for (const cand of rawTileCacheRef.current.values()) {
+              if (cand.spec.lod !== parentLod || !cand.bathy || !cand.bathy.hasBathy) continue;
+              const pHalf = cand.spec.spanM * 0.5;
+              if (
+                spec.centerE >= cand.spec.centerE - pHalf &&
+                spec.centerE <= cand.spec.centerE + pHalf &&
+                spec.centerN >= cand.spec.centerN - pHalf &&
+                spec.centerN <= cand.spec.centerN + pHalf
+              ) {
+                parentTile = cand;
+                break;
+              }
+            }
+            if (parentTile && parentTile.bathy) {
+              const pb = parentTile.bathy;
+              const pSpan = parentTile.spec.spanM;
+              const pHalf = pSpan * 0.5;
+              const outSz = 256;
+              const outZ = new Float32Array(outSz * outSz);
+              for (let y = 0; y < outSz; y++) {
+                const worldN = spec.centerN + half - ((y + 0.5) / outSz) * spec.spanM;
+                const vNorm = Math.max(0, Math.min(1, (parentTile.spec.centerN + pHalf - worldN) / pSpan));
+                const fy = vNorm * (pb.size - 1);
+                const y0 = Math.floor(fy);
+                const y1 = Math.min(pb.size - 1, y0 + 1);
+                const ty = fy - y0;
+                const row = y * outSz;
+                for (let x = 0; x < outSz; x++) {
+                  const worldE = spec.centerE - half + ((x + 0.5) / outSz) * spec.spanM;
+                  const uNorm = Math.max(0, Math.min(1, (worldE - (parentTile.spec.centerE - pHalf)) / pSpan));
+                  const fx = uNorm * (pb.size - 1);
+                  const x0 = Math.floor(fx);
+                  const x1 = Math.min(pb.size - 1, x0 + 1);
+                  const tx = fx - x0;
+                  const z00 = pb.zZh[y0 * pb.size + x0];
+                  const z10 = pb.zZh[y0 * pb.size + x1];
+                  const z01 = pb.zZh[y1 * pb.size + x0];
+                  const z11 = pb.zZh[y1 * pb.size + x1];
+                  outZ[row + x] = (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
+                }
+              }
+              bathy = { size: outSz, minZ: pb.minZ, maxZ: pb.maxZ, hasBathy: true, zZh: outZ };
               break;
+            }
+          }
+        }
+        const loaded: LoadedPyramidTile = { spec, dsm, vectors, orthoImg, bathy };
+        if (rawTileCacheRef.current.size >= 300) {
+          // Prefer evicting oldest LOD 2 before LOD 1, never evicting LOD 0 overview tiles
+          let evicted = false;
+          for (const [k, v] of rawTileCacheRef.current) {
+            if (v.spec.lod === 2) {
+              rawTileCacheRef.current.delete(k);
+              evicted = true;
+              break;
+            }
+          }
+          if (!evicted) {
+            for (const [k, v] of rawTileCacheRef.current) {
+              if (v.spec.lod > 0) {
+                rawTileCacheRef.current.delete(k);
+                break;
+              }
             }
           }
         }
         rawTileCacheRef.current.set(spec.id, loaded);
         return loaded;
-      } catch {
-        failedTilesRef.current.add(spec.id);
+      } catch (err) {
+        // Do not penalize aborted off-screen fetches in failedTilesRef so returning to them works immediately
+        if (!(err instanceof DOMException && err.name === 'AbortError') && !controller.signal.aborted) {
+          failedTilesRef.current.set(spec.id, Date.now());
+        }
         return null;
       } finally {
         inFlightTilesRef.current.delete(spec.id);
+        inFlightControllersRef.current.delete(spec.id);
       }
     })();
 
@@ -1119,8 +1443,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, []);
 
   const getOrSynthPyramidTile = useCallback(
-    (lt: LoadedPyramidTile, orient: MapOrientation, pxOverride?: number): MultipassOrientationBitmaps => {
-      const px = pxOverride ?? getCanvasPxForLod(lt.spec.lod);
+    async (
+      lt: LoadedPyramidTile,
+      orient: MapOrientation,
+      pxOverride?: number,
+      signal?: AbortSignal,
+    ): Promise<MultipassOrientationBitmaps> => {
+      const px = pxOverride ?? getCanvasPxForLod(lt.spec.lod, zoomRef.current);
       const seamlessPadM = 1.8 * lt.spec.tileScale;
       const synthKey = `${lt.spec.id}|${orient}|${px}`;
       const cached = synthTileCacheRef.current.get(synthKey);
@@ -1129,24 +1458,61 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         synthTileCacheRef.current.set(synthKey, cached);
         return cached;
       }
-      const bitmaps = synthesizeIgnVectorMultipass({
-        dsm: lt.dsm,
-        vectors: lt.vectors,
-        orthoImg: lt.orthoImg,
-        bathy: lt.bathy,
-        orientation: orient,
-        reliefScale: 1.35,
-        canvasSize: px,
-        globalMinMnt: GLOBAL_MIN_MNT,
-        globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
-        seamlessPadM,
-      });
-      if (synthTileCacheRef.current.size >= 220) {
-        const oldest = synthTileCacheRef.current.keys().next().value;
-        if (oldest) synthTileCacheRef.current.delete(oldest);
+      const existing = inFlightSynthRef.current.get(synthKey);
+      if (existing) return existing;
+
+      if (!synthPoolRef.current) {
+        synthPoolRef.current = new TileSynthWorkerPool();
       }
-      synthTileCacheRef.current.set(synthKey, bitmaps);
-      return bitmaps;
+      const pool = synthPoolRef.current;
+
+      const job = pool
+        .synthesize({
+          tileId: lt.spec.id,
+          dsm: lt.dsm,
+          vectors: lt.vectors,
+          orthoImg: lt.orthoImg,
+          bathy: lt.bathy,
+          orientation: orient,
+          reliefScale: 1.35,
+          canvasSize: px,
+          globalMinMnt: GLOBAL_MIN_MNT,
+          globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+          seamlessPadM,
+          signal,
+        })
+        .then((bitmaps) => {
+          // Keep RAM/VRAM lean: cap synthesized bitmap cache to 140 entries and close evicted ImageBitmaps not active on GPU
+          const MAX_SYNTH_CACHE = 140;
+          if (synthTileCacheRef.current.size >= MAX_SYNTH_CACHE) {
+            const activeBitmaps = new Set<MultipassBitmapSource>();
+            for (const entry of tileEntriesRef.current) {
+              for (const tex of entry.textures) {
+                if (tex.image) activeBitmaps.add(tex.image as MultipassBitmapSource);
+              }
+            }
+            for (const [k, oldBm] of synthTileCacheRef.current) {
+              if (synthTileCacheRef.current.size < MAX_SYNTH_CACHE) break;
+              if (
+                activeBitmaps.has(oldBm.albedo) ||
+                activeBitmaps.has(oldBm.normal) ||
+                activeBitmaps.has(oldBm.heightAo)
+              ) {
+                continue;
+              }
+              synthTileCacheRef.current.delete(k);
+              closeMultipassBitmaps(oldBm);
+            }
+          }
+          synthTileCacheRef.current.set(synthKey, bitmaps);
+          return bitmaps;
+        })
+        .finally(() => {
+          inFlightSynthRef.current.delete(synthKey);
+        });
+
+      inFlightSynthRef.current.set(synthKey, job);
+      return job;
     },
     [],
   );
@@ -1202,48 +1568,86 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         : prev,
     );
 
-    const byDist = (a: PyramidTileSpec, b: PyramidTileSpec) =>
-      Math.hypot(a.centerE - vis.focusE, a.centerN - vis.focusN) -
-      Math.hypot(b.centerE - vis.focusE, b.centerN - vis.focusN);
+    const container = mountRef.current;
+    const vw = container?.clientWidth || window.innerWidth;
+    const vh = container?.clientHeight || window.innerHeight;
+    const aspect = vw / Math.max(1, vh);
+    const halfVisX = (aspect >= 1 ? 0.5 * aspect : 0.5) / Math.max(MIN_ZOOM, z);
+    const halfVisY = (aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect)) / Math.max(MIN_ZOOM, z);
+    const panX = panRef.current.x;
+    const panY = panRef.current.y;
+    const isPlanOrient = orient === 'PLAN';
 
-    // 1. Desired LOD 0 (all 25 16384 m overview tiles covering the full 81.92 × 81.92 km territory)
+    // Exact screen-space frustum check & normalized screen-radial priority (guarantees 100% uniform LOD across ALL corners of wide screens!)
+    const screenMetrics = (t: PyramidTileSpec) => {
+      const off = computeTileUvOffset(t.centerE, t.centerN, orient);
+      const du = Math.abs(off.u - panX);
+      const dv = Math.abs(off.v - panY);
+      const halfU = t.tileScale * 0.56;
+      const halfV = t.tileScale * (isPlanOrient ? 0.56 : 0.36);
+      const onScreen = du <= halfVisX + halfU && dv <= halfVisY + halfV;
+      const inPrefetchRing = !onScreen && du <= halfVisX + halfU * 2.1 && dv <= halfVisY + halfV * 2.1;
+      const screenDist = Math.hypot(du / Math.max(0.05, halfVisX), dv / Math.max(0.05, halfVisY));
+      return { onScreen, inPrefetchRing, screenDist };
+    };
+
+    const byScreenDist = (a: PyramidTileSpec, b: PyramidTileSpec) =>
+      screenMetrics(a).screenDist - screenMetrics(b).screenDist;
+
+    // 1. Desired LOD 0 (all overview tiles covering the territory, visible ones prioritized first)
     const desiredLod0 = enumerateLodTilesInBounds(
       0,
       GIRONDE_BOUNDS.eMin,
       GIRONDE_BOUNDS.eMax - 1,
       GIRONDE_BOUNDS.nMin,
       GIRONDE_BOUNDS.nMax - 1,
-    ).sort(byDist);
+    ).sort(byScreenDist);
+    const visLod0 = desiredLod0.filter((t) => screenMetrics(t).onScreen);
+    const bgLod0 = desiredLod0.filter((t) => !screenMetrics(t).onScreen);
 
-    // 2. Desired LOD 1 (4096 m regional tiles visible in viewport when zoomed >= 0.036)
+    // 2. Desired LOD 1 (4096 m regional tiles — EVERY single tile intersecting the screen is included, ZERO truncation!)
     const wantLod1 = z >= LOD1_ENTER_ZOOM;
-    const desiredLod1 = wantLod1
+    const allCandLod1 = wantLod1
       ? enumerateLodTilesInBounds(
           1,
-          vis.eMin - REGIONAL_SPAN_M * 0.6,
-          vis.eMax + REGIONAL_SPAN_M * 0.6,
-          vis.nMin - REGIONAL_SPAN_M * 0.6,
-          vis.nMax + REGIONAL_SPAN_M * 0.6,
-        )
-          .sort(byDist)
-          .slice(0, 28)
+          vis.eMin - REGIONAL_SPAN_M * 0.8,
+          vis.eMax + REGIONAL_SPAN_M * 0.8,
+          vis.nMin - REGIONAL_SPAN_M * 0.8,
+          vis.nMax + REGIONAL_SPAN_M * 0.8,
+        ).sort(byScreenDist)
       : [];
+    const visLod1 = allCandLod1.filter((t) => screenMetrics(t).onScreen);
+    const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 12);
+    const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3. Desired LOD 2 (512 m full architectural HD tiles visible in viewport when zoomed >= 0.22)
+    // 3. Desired LOD 2 (512 m full architectural HD tiles — EVERY single tile intersecting the screen is included, ZERO truncation!)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
-    const desiredLod2 = wantLod2
+    const allCandLod2 = wantLod2
       ? enumerateLodTilesInBounds(
           2,
-          vis.eMin - CANONICAL_HD_SPAN_M * 0.7,
-          vis.eMax + CANONICAL_HD_SPAN_M * 0.7,
-          vis.nMin - CANONICAL_HD_SPAN_M * 0.7,
-          vis.nMax + CANONICAL_HD_SPAN_M * 0.7,
-        )
-          .sort(byDist)
-          .slice(0, 24)
+          vis.eMin - CANONICAL_HD_SPAN_M * 0.9,
+          vis.eMax + CANONICAL_HD_SPAN_M * 0.9,
+          vis.nMin - CANONICAL_HD_SPAN_M * 0.9,
+          vis.nMax + CANONICAL_HD_SPAN_M * 0.9,
+        ).sort(byScreenDist)
       : [];
+    const visLod2 = allCandLod2.filter((t) => screenMetrics(t).onScreen);
+    const ringLod2 = allCandLod2.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 14);
+    const desiredLod2 = [...visLod2, ...ringLod2];
 
-    // Evict off-screen / out-of-range LOD 1 & LOD 2 GPU entries to keep VRAM crisp & fast
+    // Abort stale in-flight HTTP downloads that have scrolled completely outside the current desired LOD sets!
+    const allDesiredIds = new Set<string>([
+      ...desiredLod0.map((t) => t.id),
+      ...desiredLod1.map((t) => t.id),
+      ...desiredLod2.map((t) => t.id),
+    ]);
+    for (const [inFlightId, ctrl] of inFlightControllersRef.current) {
+      if (!allDesiredIds.has(inFlightId)) {
+        ctrl.abort();
+      }
+    }
+
+    // Evict off-screen / out-of-range LOD 1 & LOD 2 GPU entries (NEVER evict any tile currently visible on screen!)
     const keepLod1Ids = new Set(desiredLod1.map((t) => t.id));
     const keepLod2Ids = new Set(desiredLod2.map((t) => t.id));
     const visHalfSpan = Math.max(vis.eMax - vis.eMin, vis.nMax - vis.nMin) * 0.5;
@@ -1269,32 +1673,75 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     }
 
     const loadedGpuIds = new Set(tileEntriesRef.current.map((e) => e.tileId));
+    const notLoaded = (arr: PyramidTileSpec[]) => arr.filter((t) => !loadedGpuIds.has(t.id));
 
-    // Build center-out priority queue: visible overview tiles first so screen is never empty,
-    // then active zoom's highest-detail visible tiles, then off-screen overview tiles!
-    const visLod0 = desiredLod0.filter(
-      (t) =>
-        t.centerE + OVERVIEW_SPAN_M * 0.6 >= vis.eMin &&
-        t.centerE - OVERVIEW_SPAN_M * 0.6 <= vis.eMax &&
-        t.centerN + OVERVIEW_SPAN_M * 0.6 >= vis.nMin &&
-        t.centerN - OVERVIEW_SPAN_M * 0.6 <= vis.nMax,
-    );
-    const bgLod0 = desiredLod0.filter((t) => !visLod0.includes(t));
+    // Strict screen-uniform queue: ALL visible tiles at the active target LOD load together BEFORE any prefetch ring!
+    const queue: PyramidTileSpec[] = wantLod2
+      ? [
+          ...notLoaded(visLod0),
+          ...notLoaded(visLod1),
+          ...notLoaded(visLod2),
+          ...notLoaded(ringLod2),
+          ...notLoaded(ringLod1),
+          ...notLoaded(bgLod0),
+        ]
+      : wantLod1
+        ? [
+            ...notLoaded(visLod0),
+            ...notLoaded(visLod1),
+            ...notLoaded(ringLod1),
+            ...notLoaded(bgLod0),
+          ]
+        : [
+            ...notLoaded(visLod0),
+            ...notLoaded(bgLod0),
+          ];
 
-    const queue: PyramidTileSpec[] = [
-      ...visLod0.filter((t) => !loadedGpuIds.has(t.id)),
-      ...desiredLod1.filter((t) => !loadedGpuIds.has(t.id)),
-      ...desiredLod2.filter((t) => !loadedGpuIds.has(t.id)),
-      ...bgLod0.filter((t) => !loadedGpuIds.has(t.id)),
-    ];
+    // Predictive next-LOD warm prefetch into RAM cache when approaching a zoom threshold (silent, non-blocking)
+    const prefetchSpecs: PyramidTileSpec[] = [];
+    if (!wantLod2 && z >= LOD2_ENTER_ZOOM * 0.65) {
+      prefetchSpecs.push(
+        ...enumerateLodTilesInBounds(
+          2,
+          vis.focusE - CANONICAL_HD_SPAN_M * 0.8,
+          vis.focusE + CANONICAL_HD_SPAN_M * 0.8,
+          vis.focusN - CANONICAL_HD_SPAN_M * 0.8,
+          vis.focusN + CANONICAL_HD_SPAN_M * 0.8,
+        )
+          .sort(byScreenDist)
+          .slice(0, 4)
+          .filter((t) => !rawTileCacheRef.current.has(t.id)),
+      );
+    } else if (!wantLod1 && z >= LOD1_ENTER_ZOOM * 0.65) {
+      prefetchSpecs.push(
+        ...enumerateLodTilesInBounds(
+          1,
+          vis.focusE - REGIONAL_SPAN_M * 0.6,
+          vis.focusE + REGIONAL_SPAN_M * 0.6,
+          vis.focusN - REGIONAL_SPAN_M * 0.6,
+          vis.focusN + REGIONAL_SPAN_M * 0.6,
+        )
+          .sort(byScreenDist)
+          .slice(0, 4)
+          .filter((t) => !rawTileCacheRef.current.has(t.id)),
+      );
+    }
 
     if (queue.length === 0) {
       setInitialLoading(false);
+      if (prefetchSpecs.length > 0 && !playingSunRef.current) {
+        void Promise.all(prefetchSpecs.slice(0, 2).map((s) => fetchPyramidTile(s)));
+      }
+      if (zoomRef.current >= LOD2_CRISP_ZOOM) {
+        scheduleHdPromotionRef.current();
+      }
       return;
     }
 
+    const visActiveIds = new Set((wantLod2 ? visLod2 : wantLod1 ? visLod1 : visLod0).map((t) => t.id));
+    let anyVisibleFailed = false;
     let nextIdx = 0;
-    const CONCURRENCY = 4;
+    const CONCURRENCY = 8;
 
     const worker = async () => {
       while (seq === streamSeqRef.current) {
@@ -1302,14 +1749,32 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         if (idx >= queue.length) break;
         const spec = queue[idx];
         const lt = await fetchPyramidTile(spec);
-        if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
-        if (!lt) continue;
+        if (!lt) {
+          if (visActiveIds.has(spec.id) && seq === streamSeqRef.current) {
+            anyVisibleFailed = true;
+          }
+          continue;
+        }
+        if (orientationRef.current !== orient) continue;
 
-        await new Promise((r) => setTimeout(r, 0));
-        if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
+        const curZ = zoomRef.current;
+        const stillRelevant =
+          spec.lod === 0 ||
+          (spec.lod === 1 && curZ >= LOD1_EXIT_ZOOM) ||
+          (spec.lod === 2 && curZ >= LOD2_EXIT_ZOOM);
+        if (!stillRelevant) {
+          if (seq !== streamSeqRef.current) return;
+          continue;
+        }
 
-        const px = getCanvasPxForLod(spec.lod);
-        const bitmaps = getOrSynthPyramidTile(lt, orient, px);
+        const px = getCanvasPxForLod(spec.lod, curZ);
+        let bitmaps: MultipassOrientationBitmaps;
+        try {
+          bitmaps = await getOrSynthPyramidTile(lt, orient, px);
+        } catch {
+          continue;
+        }
+        if (orientationRef.current !== orient) return;
         const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
         upsertTileEntry({
           spec,
@@ -1326,9 +1791,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()));
     if (seq === streamSeqRef.current) {
       setInitialLoading(false);
-      if (zoomRef.current >= HD_PROMOTE_ZOOM) {
+      if (anyVisibleFailed) {
+        // Automatically retry any transient failure on visible active-LOD tiles so no patch stays blurry
+        window.setTimeout(() => {
+          if (seq === streamSeqRef.current && !isFree3DRef.current) {
+            void runViewportStreaming();
+          }
+        }, 1600);
+      }
+      if (prefetchSpecs.length > 0 && !playingSunRef.current) {
+        void Promise.all(prefetchSpecs.slice(0, 4).map((s) => fetchPyramidTile(s)));
+      }
+      if (zoomRef.current >= LOD2_CRISP_ZOOM) {
         scheduleHdPromotionRef.current();
       }
+      scheduleIsoPrewarmRef.current();
     }
   }, [
     computeVisibleBounds,
@@ -1341,62 +1818,169 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   ]);
 
   scheduleStreamRef.current = () => {
+    isoPrewarmSeqRef.current++;
+    if (isoPrewarmTimerRef.current !== null) {
+      window.clearTimeout(isoPrewarmTimerRef.current);
+      isoPrewarmTimerRef.current = null;
+    }
     if (streamTimerRef.current !== null) {
       window.clearTimeout(streamTimerRef.current);
     }
     streamTimerRef.current = window.setTimeout(() => {
       streamTimerRef.current = null;
       void runViewportStreaming();
-    }, 120);
+    }, 70);
   };
 
-  // Auto-promote centered 512 m HD tiles to crisp 2048 px when zoomed in closely
+  // Auto-promote ALL visible on-screen 512 m HD tiles UNIFORMLY to the exact same resolution (no sharp/soft seams across viewport!)
   scheduleHdPromotionRef.current = () => {
     if (isFree3DRef.current) return;
     if (hdPromoteTimerRef.current !== null) {
       window.clearTimeout(hdPromoteTimerRef.current);
       hdPromoteTimerRef.current = null;
     }
-    if (zoomRef.current < HD_PROMOTE_ZOOM) return;
+    const zNow = zoomRef.current;
+    if (zNow < LOD2_CRISP_ZOOM) return;
     hdPromoteTimerRef.current = window.setTimeout(async () => {
-      if (hdPromoteBusyRef.current || zoomRef.current < HD_PROMOTE_ZOOM) return;
+      const zCheck = zoomRef.current;
+      if (hdPromoteBusyRef.current || zCheck < LOD2_CRISP_ZOOM) return;
+      const baseDesiredPx = zCheck >= HD_PROMOTE_ZOOM ? 2048 : 1024;
+      const maxTexSz = rendererRef.current?.capabilities.maxTextureSize ?? 2048;
       const orientSnapshot = orientationRef.current;
-      const candidates = tileEntriesRef.current
-        .filter((e) => e.lod === 2 && e.px < 2048)
+      const container = mountRef.current;
+      const vw = container?.clientWidth || window.innerWidth;
+      const vh = container?.clientHeight || window.innerHeight;
+      const aspect = vw / Math.max(1, vh);
+      const halfVisX = (aspect >= 1 ? 0.5 * aspect : 0.5) / Math.max(MIN_ZOOM, zCheck);
+      const halfVisY = (aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect)) / Math.max(MIN_ZOOM, zCheck);
+      const panX = panRef.current.x;
+      const panY = panRef.current.y;
+      const isPlanNow = orientSnapshot === 'PLAN';
+
+      const onScreenLod2 = tileEntriesRef.current
+        .filter((e) => {
+          if (e.lod !== 2) return false;
+          const halfU = e.tileScale * 0.56;
+          const halfV = e.tileScale * (isPlanNow ? 0.56 : 0.36);
+          return Math.abs(e.offsetU - panX) <= halfVisX + halfU && Math.abs(e.offsetV - panY) <= halfVisY + halfV;
+        })
         .map((e) => ({
           entry: e,
-          dist: Math.hypot(e.offsetU - panRef.current.x, e.offsetV - panRef.current.y),
+          screenDist: Math.hypot(
+            (e.offsetU - panX) / Math.max(0.05, halfVisX),
+            (e.offsetV - panY) / Math.max(0.05, halfVisY),
+          ),
         }))
-        .filter((c) => c.dist < 0.85)
-        .sort((a, b) => a.dist - b.dist)
-        .slice(0, 3);
+        .sort((a, b) => a.screenDist - b.screenDist);
 
-      if (candidates.length === 0) return;
+      // Promote ALL visible tiles uniformly to 4K when zoomed super close (<= 16 tiles on screen), or uniformly to 2K otherwise
+      const uniformTargetPx =
+        zCheck >= ULTRA_HD_PROMOTE_ZOOM && maxTexSz >= 4096 && onScreenLod2.length <= 16 ? 4096 : baseDesiredPx;
+
+      const candidates: Array<{ entry: WebGlTileEntry; targetPx: number }> = [];
+      for (const { entry } of onScreenLod2) {
+        if (entry.px < uniformTargetPx) {
+          candidates.push({ entry, targetPx: uniformTargetPx });
+        }
+      }
+      // Demote drifted off-screen 4K tiles back to 2048 px to keep GPU VRAM lean
+      for (const entry of tileEntriesRef.current) {
+        if (entry.lod === 2 && entry.px > 2048 && (zCheck < ULTRA_HD_PROMOTE_ZOOM - 0.1 || !onScreenLod2.some((x) => x.entry.tileId === entry.tileId))) {
+          candidates.push({ entry, targetPx: 2048 });
+        }
+      }
+
+      if (candidates.length === 0) {
+        scheduleIsoPrewarmRef.current();
+        return;
+      }
       hdPromoteBusyRef.current = true;
       try {
-        for (const cand of candidates) {
-          if (orientationRef.current !== orientSnapshot || zoomRef.current < HD_PROMOTE_ZOOM - 0.15) {
+        // Process in parallel batches of 4 across the Web Worker pool for uniform, flicker-free sharpness upgrades
+        for (let i = 0; i < candidates.length; i += 4) {
+          if (orientationRef.current !== orientSnapshot || zoomRef.current < LOD2_CRISP_ZOOM - 0.08) {
             break;
           }
-          const lt = rawTileCacheRef.current.get(cand.entry.tileId);
-          if (!lt) continue;
-          await new Promise((r) => setTimeout(r, 0));
-          if (orientationRef.current !== orientSnapshot) break;
-          const bitmaps = getOrSynthPyramidTile(lt, orientSnapshot, 2048);
-          const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientSnapshot);
-          upsertTileEntry({
-            spec: lt.spec,
-            px: 2048,
-            bitmaps,
-            offsetU: off.u,
-            offsetV: off.v,
-            depthFwd: off.depthFwd,
-          });
+          const batch = candidates.slice(i, i + 4);
+          await Promise.all(
+            batch.map(async (cand) => {
+              const lt = rawTileCacheRef.current.get(cand.entry.tileId);
+              if (!lt) return;
+              try {
+                const bitmaps = await getOrSynthPyramidTile(lt, orientSnapshot, cand.targetPx);
+                if (orientationRef.current !== orientSnapshot) return;
+                const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientSnapshot);
+                upsertTileEntry({
+                  spec: lt.spec,
+                  px: cand.targetPx,
+                  bitmaps,
+                  offsetU: off.u,
+                  offsetV: off.v,
+                  depthFwd: off.depthFwd,
+                });
+              } catch {
+                // Ignore aborted promotion
+              }
+            }),
+          );
         }
       } finally {
         hdPromoteBusyRef.current = false;
+        scheduleIsoPrewarmRef.current();
       }
-    }, 260);
+    }, 120);
+  };
+
+  // Silently pre-warm the other 3 ISO views (SE/NE/SO/NO) off-thread in Web Workers so rotating is instant!
+  scheduleIsoPrewarmRef.current = () => {
+    if (isFree3DRef.current || playingSunRef.current) return;
+    const seq = ++isoPrewarmSeqRef.current;
+    if (isoPrewarmTimerRef.current !== null) {
+      window.clearTimeout(isoPrewarmTimerRef.current);
+      isoPrewarmTimerRef.current = null;
+    }
+    isoPrewarmTimerRef.current = window.setTimeout(async () => {
+      isoPrewarmTimerRef.current = null;
+      if (seq !== isoPrewarmSeqRef.current || isFree3DRef.current || hdPromoteBusyRef.current || playingSunRef.current) return;
+      const curOrient = orientationRef.current;
+      const zNow = zoomRef.current;
+      const targetLod: PyramidLodLevel = zNow >= LOD2_ENTER_ZOOM ? 2 : zNow >= LOD1_ENTER_ZOOM ? 1 : 0;
+      const vis = computeVisibleBounds();
+      const visibleAtLod = tileEntriesRef.current
+        .filter((e) => {
+          if (e.lod !== targetLod) return false;
+          const spanM = e.lod === 0 ? OVERVIEW_SPAN_M : e.lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+          return (
+            e.centerE + spanM * 0.6 >= vis.eMin &&
+            e.centerE - spanM * 0.6 <= vis.eMax &&
+            e.centerN + spanM * 0.6 >= vis.nMin &&
+            e.centerN - spanM * 0.6 <= vis.nMax
+          );
+        })
+        .sort(
+          (a, b) =>
+            Math.hypot(a.centerE - vis.focusE, a.centerN - vis.focusN) -
+            Math.hypot(b.centerE - vis.focusE, b.centerN - vis.focusN),
+        )
+        .slice(0, 6);
+
+      const otherIsos: MapOrientation[] = (['SE', 'NE', 'SO', 'NO'] as const).filter((o) => o !== curOrient);
+      for (const nextOrient of otherIsos) {
+        for (const entry of visibleAtLod) {
+          if (seq !== isoPrewarmSeqRef.current || isFree3DRef.current || orientationRef.current !== curOrient) return;
+          const lt = rawTileCacheRef.current.get(entry.tileId);
+          if (!lt) continue;
+          const prewarmPx = Math.min(2048, entry.px);
+          const synthKey = `${lt.spec.id}|${nextOrient}|${prewarmPx}`;
+          if (synthTileCacheRef.current.has(synthKey)) continue;
+          try {
+            await getOrSynthPyramidTile(lt, nextOrient, prewarmPx);
+          } catch {
+            // Ignore aborted prewarm
+          }
+        }
+      }
+    }, 450);
   };
 
   // Mount WebGL2 multi-scale compositor once
@@ -1531,8 +2115,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
     return () => {
       streamSeqRef.current++;
+      isoPrewarmSeqRef.current++;
       if (streamTimerRef.current !== null) window.clearTimeout(streamTimerRef.current);
       if (hdPromoteTimerRef.current !== null) window.clearTimeout(hdPromoteTimerRef.current);
+      if (isoPrewarmTimerRef.current !== null) window.clearTimeout(isoPrewarmTimerRef.current);
       window.removeEventListener('resize', onResize);
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('pointermove', onPointerMove);
@@ -1554,6 +2140,16 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       sceneRtRef.current = null;
       cloudRtRef.current?.dispose();
       cloudRtRef.current = null;
+      for (const ctrl of inFlightControllersRef.current.values()) {
+        ctrl.abort();
+      }
+      inFlightControllersRef.current.clear();
+      synthPoolRef.current?.dispose();
+      synthPoolRef.current = null;
+      for (const bm of synthTileCacheRef.current.values()) {
+        closeMultipassBitmaps(bm);
+      }
+      synthTileCacheRef.current.clear();
       quadGeo.dispose();
       quadGeoRef.current = null;
       renderer.dispose();
@@ -1561,20 +2157,27 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [renderFrame]);
 
-  // Subtle ~24 fps water & cloud animation loop
+  // Subtle ~24 fps water & cloud animation loop (yields automatically to the 60 FPS Play loop)
   useEffect(() => {
     if (isFree3D) return;
     let raf = 0;
-    const t0 = performance.now();
+    let lastNow = performance.now();
     let lastDraw = 0;
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
+      if (playingSunRef.current) {
+        lastNow = now;
+        lastDraw = now;
+        return;
+      }
       if (now - lastDraw < 42) return;
       const entries = tileEntriesRef.current;
       if (entries.length === 0) return;
+      const dt = Math.min(0.1, (now - lastNow) / 1000);
+      lastNow = now;
       lastDraw = now;
-      const sec = (now - t0) / 1000;
-      oceanTimeRef.current = sec;
+      oceanTimeRef.current += dt;
+      const sec = oceanTimeRef.current;
       for (const entry of entries) {
         entry.uniforms.uTime.value = sec;
       }
@@ -1584,7 +2187,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return () => cancelAnimationFrame(raf);
   }, [isFree3D, renderFrame]);
 
-  // Switch active orientation seamlessly around the exact geographic point under screen center!
+  // Switch active orientation instantaneously around the exact geographic point under screen center!
+  // Keeps the current crisp view on screen until visible tiles at the active LOD are ready (ZERO flash of flat low-res tiles!).
   useEffect(() => {
     const prevOrient = prevOrientationRef.current;
     prevOrientationRef.current = orientation;
@@ -1600,54 +2204,130 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     );
     panRef.current = nextPan;
 
-    const focusE = GIRONDE_BOUNDS.originE + worldFocus.wx;
-    const focusN = GIRONDE_BOUNDS.originN - worldFocus.wz;
+    const zNow = zoomRef.current;
+    const vis = computeVisibleBounds();
+    const targetLod: PyramidLodLevel = zNow >= LOD2_ENTER_ZOOM ? 2 : zNow >= LOD1_ENTER_ZOOM ? 1 : 0;
 
-    // Re-synthesize currently loaded GPU tiles in the new orientation center-out, then stream any newly visible tiles
-    const snapshotIds = [...tileEntriesRef.current]
-      .sort((a, b) => {
-        if (a.lod !== b.lod) return a.lod - b.lod;
+    // Prioritize strictly VISIBLE tiles at the ACTIVE (highest) LOD first — never block on off-screen 16 km flat overview tiles!
+    const visibleSnapshots = tileEntriesRef.current
+      .filter((e) => {
+        const spanM = e.lod === 0 ? OVERVIEW_SPAN_M : e.lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+        const margin = e.lod === targetLod ? 0.65 : 0.55;
         return (
-          Math.hypot(a.centerE - focusE, a.centerN - focusN) -
-          Math.hypot(b.centerE - focusE, b.centerN - focusN)
+          e.centerE + spanM * margin >= vis.eMin &&
+          e.centerE - spanM * margin <= vis.eMax &&
+          e.centerN + spanM * margin >= vis.nMin &&
+          e.centerN - spanM * margin <= vis.nMax
         );
       })
-      .map((e) => e.tileId);
+      .sort((a, b) => {
+        // Active highest LOD FIRST so zoomed-in buildings/trees appear immediately instead of flat LOD 0!
+        if (a.lod !== b.lod) return b.lod - a.lod;
+        return (
+          Math.hypot(a.centerE - vis.focusE, a.centerN - vis.focusN) -
+          Math.hypot(b.centerE - vis.focusE, b.centerN - vis.focusN)
+        );
+      })
+      .map((e) => ({ tileId: e.tileId, lod: e.lod, px: e.px }));
 
+    // Split into primary visible tiles (active LOD) vs visible backdrop tiles (coarser LODs underneath)
+    const primaryBatch = visibleSnapshots.filter((s) => s.lod === targetLod);
+    const backdropBatch = visibleSnapshots.filter((s) => s.lod < targetLod);
+
+    const orientAbort = new AbortController();
     let cancelled = false;
     streamSeqRef.current++;
-    clearTileEntries();
+    isoPrewarmSeqRef.current++;
 
     (async () => {
-      for (let i = 0; i < snapshotIds.length; i++) {
-        if (cancelled) return;
-        const lt = rawTileCacheRef.current.get(snapshotIds[i]);
-        if (!lt) continue;
-        if (i > 0) {
-          await new Promise((r) => setTimeout(r, 0));
-          if (cancelled) return;
+      // Synthesize all visible tiles at the active LOD IN PARALLEL across Web Workers!
+      const primaryResults = await Promise.all(
+        primaryBatch.map(async (snap): Promise<TileUploadItem | null> => {
+          const lt = rawTileCacheRef.current.get(snap.tileId);
+          if (!lt || cancelled) return null;
+          const desiredPx = Math.max(snap.px, getCanvasPxForLod(lt.spec.lod, zNow));
+          try {
+            const bitmaps = await getOrSynthPyramidTile(lt, orientation, desiredPx, orientAbort.signal);
+            if (cancelled) return null;
+            const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientation);
+            return {
+              spec: lt.spec,
+              px: desiredPx,
+              bitmaps,
+              offsetU: off.u,
+              offsetV: off.v,
+              depthFwd: off.depthFwd,
+            };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const readyPrimary = primaryResults.filter((x): x is TileUploadItem => x !== null);
+
+      if (cancelled) return;
+
+      // Atomic scene swap: replace old orientation with the complete crisp new orientation in ONE frame!
+      clearTileEntries();
+      const scene = sceneRef.current;
+      const container = mountRef.current;
+      const aspect = (container?.clientWidth || window.innerWidth) / Math.max(1, container?.clientHeight || window.innerHeight);
+      if (scene) {
+        for (const item of readyPrimary) {
+          const entry = buildTileEntry(item, aspect);
+          if (!entry) continue;
+          tileEntriesRef.current.push(entry);
+          scene.add(entry.mesh);
         }
-        const px = getCanvasPxForLod(lt.spec.lod);
-        const bitmaps = getOrSynthPyramidTile(lt, orientation, px);
-        const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientation);
-        upsertTileEntry({
-          spec: lt.spec,
-          px,
-          bitmaps,
-          offsetU: off.u,
-          offsetV: off.v,
-          depthFwd: off.depthFwd,
-        });
+        sortAndAssignRenderOrders();
+        syncUniformsRef.current();
       }
+
+      // Now quietly attach any coarser backdrop tiles underneath in parallel via workers
+      await Promise.all(
+        backdropBatch.map(async (snap) => {
+          if (cancelled) return;
+          const lt = rawTileCacheRef.current.get(snap.tileId);
+          if (!lt) return;
+          const desiredPx = getCanvasPxForLod(lt.spec.lod, zNow);
+          try {
+            const bitmaps = await getOrSynthPyramidTile(lt, orientation, desiredPx, orientAbort.signal);
+            if (cancelled) return;
+            const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientation);
+            upsertTileEntry({
+              spec: lt.spec,
+              px: desiredPx,
+              bitmaps,
+              offsetU: off.u,
+              offsetV: off.v,
+              depthFwd: off.depthFwd,
+            });
+          } catch {
+            // Aborted orientation switch
+          }
+        }),
+      );
+
       if (!cancelled) {
         void runViewportStreaming();
+        scheduleHdPromotionRef.current();
       }
     })();
 
     return () => {
       cancelled = true;
+      orientAbort.abort();
     };
-  }, [orientation, clearTileEntries, getOrSynthPyramidTile, upsertTileEntry, runViewportStreaming]);
+  }, [
+    orientation,
+    buildTileEntry,
+    clearTileEntries,
+    computeVisibleBounds,
+    getOrSynthPyramidTile,
+    sortAndAssignRenderOrders,
+    upsertTileEntry,
+    runViewportStreaming,
+  ]);
 
   // Mount & dispose the real-time 3D Free-Orbit Engine centered on the current viewport location
   useEffect(() => {
@@ -1669,16 +2349,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const vis = computeVisibleBounds();
     const cx = vis.focusE;
     const cy = vis.focusN;
-    // Fetch/reuse a 3×3 (1.5 × 1.5 km) neighborhood of 512 m HD tiles around the viewport center
-    const specs = enumerateLodTilesInBounds(
-      2,
-      cx - CANONICAL_HD_SPAN_M * 1.1,
-      cx + CANONICAL_HD_SPAN_M * 1.1,
-      cy - CANONICAL_HD_SPAN_M * 1.1,
-      cy + CANONICAL_HD_SPAN_M * 1.1,
-    )
-      .sort((a, b) => Math.hypot(a.centerE - cx, a.centerN - cy) - Math.hypot(b.centerE - cx, b.centerN - cy))
-      .slice(0, 9);
+    // Exact symmetric 3×3 (1.5 × 1.5 km) square of 512 m HD tiles centered on the viewport — NEVER cut-off staircase corners!
+    const specs = buildSymmetricLod2Grid(cx, cy, 1);
 
     (async () => {
       const results = await Promise.all(specs.map((s) => fetchPyramidTile(s)));
@@ -1692,7 +2364,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       }
 
       const centerTile = valid[0];
-      const geo = lambert93ToWgs84(centerTile.spec.centerE, centerTile.spec.centerN);
+      const originE = centerTile.spec.centerE;
+      const originN = centerTile.spec.centerN;
+      const geo = lambert93ToWgs84(originE, originN);
       const sun = computeSunUniforms(
         solarDate,
         hour,
@@ -1705,13 +2379,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
       const tileInputs: FreeOrbitTileInput[] = valid.map((lt) => ({
         id: lt.spec.id,
-        offsetX: lt.spec.centerE - centerTile.spec.centerE,
-        offsetZ: -(lt.spec.centerN - centerTile.spec.centerN),
+        offsetX: lt.spec.centerE - originE,
+        offsetZ: -(lt.spec.centerN - originN),
         dsm: lt.dsm,
         vectors: lt.vectors,
         orthoImg: lt.orthoImg,
       }));
 
+      const inflight3d = new Set<string>();
       const engine = new FreeOrbit3DScene({
         container,
         dsm: centerTile.dsm,
@@ -1736,6 +2411,42 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           mistDensity,
           daMode,
           scenario,
+        },
+        onTargetMoved: (offsetX, offsetZ) => {
+          if (cancelled || scene3dRef.current !== engine) return;
+          const curE = originE + offsetX;
+          const curN = originN - offsetZ;
+          // Keep 2.5D map center synced so exiting 3D Libre lands exactly where the user flew!
+          const panUv = worldOffsetToPanUv(
+            curE - GIRONDE_BOUNDS.originE,
+            -(curN - GIRONDE_BOUNDS.originN),
+            orientationRef.current,
+          );
+          const syncedPan = clampPanToGironde(panUv.x, panUv.y, orientationRef.current);
+          panRef.current = syncedPan;
+          setFocusCoords({ e: Math.round(curE), n: Math.round(curN) });
+
+          // Dynamically stream the new exact 3×3 neighborhood around the explored sector and prune far tiles (> 5×5)
+          const wanted = buildSymmetricLod2Grid(curE, curN, 1);
+          const keepIds = new Set(buildSymmetricLod2Grid(curE, curN, 2).map((s) => s.id));
+          engine.pruneTilesOutside(keepIds);
+
+          for (const spec of wanted) {
+            if (engine.hasTile(spec.id) || inflight3d.has(spec.id)) continue;
+            inflight3d.add(spec.id);
+            void fetchPyramidTile(spec).then((lt) => {
+              inflight3d.delete(spec.id);
+              if (cancelled || !lt || scene3dRef.current !== engine) return;
+              engine.addTile({
+                id: lt.spec.id,
+                offsetX: lt.spec.centerE - originE,
+                offsetZ: -(lt.spec.centerN - originN),
+                dsm: lt.dsm,
+                vectors: lt.vectors,
+                orthoImg: lt.orthoImg,
+              });
+            });
+          }
         },
       });
       scene3dRef.current = engine;
@@ -1843,6 +2554,102 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     setSelectedPlaceId(overview.id);
     flyToCoordinates(overview.centerE, overview.centerN, overview.zoom);
   };
+
+  const captureSquareCanvasDataUrl = useCallback(async (targetPx = 1024): Promise<string | null> => {
+    const out = document.createElement('canvas');
+    out.width = targetPx;
+    out.height = targetPx;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+
+    if (isFree3D && scene3dRef.current) {
+      const pngUrl = scene3dRef.current.exportPngDataUrl();
+      const img = await new Promise<HTMLImageElement | null>((resolve) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => resolve(null);
+        el.src = pngUrl;
+      });
+      if (!img) return null;
+      const side = Math.min(img.width, img.height);
+      const sx = Math.floor((img.width - side) * 0.5);
+      const sy = Math.floor((img.height - side) * 0.5);
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, targetPx, targetPx);
+      return out.toDataURL('image/jpeg', 0.93);
+    }
+
+    const renderer = rendererRef.current;
+    if (!renderer) return null;
+    renderFrame();
+    const srcCanvas = renderer.domElement;
+    const side = Math.min(srcCanvas.width, srcCanvas.height);
+    if (side < 64) return null;
+    const sx = Math.floor((srcCanvas.width - side) * 0.5);
+    const sy = Math.floor((srcCanvas.height - side) * 0.5);
+    ctx.drawImage(srcCanvas, sx, sy, side, side, 0, 0, targetPx, targetPx);
+    return out.toDataURL('image/jpeg', 0.93);
+  }, [isFree3D, renderFrame]);
+
+  const handleRunStylizeTest = useCallback(async () => {
+    if (stylizeBusy) return;
+    setStylizeOpen(true);
+    setStylizeError(null);
+    setStylizeBusy(true);
+    setStylizeSplit(52);
+    try {
+      const beforeUrl = await captureSquareCanvasDataUrl(1024);
+      if (!beforeUrl) {
+        throw new Error('Impossible de capturer la vue courante de la carte.');
+      }
+      setStylizeBeforeUrl(beforeUrl);
+      const activePlace =
+        EXPLORER_PLACES.find((p) => p.id === selectedPlaceId)?.label ||
+        `Secteur ${Math.round(focusCoords.e)}E / ${Math.round(focusCoords.n)}N`;
+
+      const resp = await fetch('/api/lab/stylize-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseImageDataUrl: beforeUrl,
+          centerE: focusCoords.e,
+          centerN: focusCoords.n,
+          view: isFree3D ? '3D' : orientation,
+          label: activePlace,
+          usePanoramax: true,
+        }),
+      });
+      const data = (await resp.json()) as {
+        dataUrl?: string;
+        panoramaxCount?: number;
+        panoramaxThumbs?: string[];
+        durationMs?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.dataUrl) {
+        throw new Error(data.error || `Erreur serveur (${resp.status})`);
+      }
+      setStylizeResult({
+        beforeUrl,
+        afterUrl: data.dataUrl,
+        panoramaxCount: data.panoramaxCount ?? 0,
+        panoramaxThumbs: data.panoramaxThumbs ?? [],
+        durationMs: data.durationMs ?? 0,
+        label: activePlace,
+      });
+    } catch (err) {
+      setStylizeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStylizeBusy(false);
+    }
+  }, [
+    stylizeBusy,
+    captureSquareCanvasDataUrl,
+    selectedPlaceId,
+    focusCoords.e,
+    focusCoords.n,
+    isFree3D,
+    orientation,
+  ]);
 
   const handleExportPng = () => {
     if (isFree3D && scene3dRef.current) {
@@ -2006,6 +2813,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             className="p-1.5 text-[#526273] hover:text-[#141C24] hover:bg-[#EDF2F7] rounded-lg cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRunStylizeTest}
+            disabled={stylizeBusy}
+            title="Tester la passe de stylisation IA Ligne Claire + façades Panoramax sur le cadrage affiché"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#C2592B] hover:bg-[#A64820] disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>IA + Panoramax</span>
           </button>
 
           <button
@@ -2296,16 +3114,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                   type="button"
                   onClick={() => {
                     setOrientation(o);
-                    if (isFree3D && scene3dRef.current) {
-                      scene3dRef.current.flyToOrientation(o);
+                    if (isFree3D) {
+                      setIsFree3D(false);
                     }
                   }}
                   className={`px-2 py-1 text-xs font-semibold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
                     orientation === o && !isFree3D
                       ? 'bg-[#1D5B79] text-white shadow-xs'
-                      : orientation === o && isFree3D
-                        ? 'bg-white dark:bg-[#141C24] text-[#1D5B79] dark:text-white shadow-xs'
-                        : 'text-[#526273] dark:text-[#93A5B8] hover:text-[#141C24]'
+                      : 'text-[#526273] dark:text-[#93A5B8] hover:text-[#141C24]'
                   }`}
                 >
                   {o}
@@ -2319,7 +3135,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 onClick={() => setIsFree3D((v) => !v)}
                 title={
                   isFree3D
-                    ? 'Revenir à la carte navigable'
+                    ? 'Quitter la 3D libre et revenir à la carte isométrique'
                     : 'Explorer le secteur centré en 3D temps réel (orbite 360°)'
                 }
                 className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
@@ -2328,8 +3144,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                     : 'text-[#1D5B79] dark:text-[#7EC4E0] hover:bg-white/80 dark:hover:bg-[#141C24]'
                 }`}
               >
-                <Box className="w-3.5 h-3.5" />
-                <span>3D Libre</span>
+                {isFree3D ? <X className="w-3.5 h-3.5" /> : <Box className="w-3.5 h-3.5" />}
+                <span>{isFree3D ? 'Quitter 3D' : '3D Libre'}</span>
               </button>
               {isFree3D && (
                 <>
@@ -2355,25 +3171,6 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 </>
               )}
             </div>
-          </div>
-
-          <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
-
-          <div className="flex items-center gap-0.5 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg shrink-0">
-            {DA_MODES.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setDaMode(m.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                  daMode === m.id
-                    ? 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs'
-                    : 'text-[#526273] dark:text-[#93A5B8] hover:text-[#141C24]'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
           </div>
 
           <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
@@ -2423,34 +3220,33 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             </button>
             <Sun className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
             <input
+              ref={hourInputRef}
               aria-label="Heure du soleil"
               type="range"
               min={0.0}
               max={23.95}
-              step={0.05}
-              value={hour}
+              step={0.01}
+              defaultValue={hour}
               onChange={(e) => {
+                const nextH = Number(e.target.value);
                 setLiveNowMode(false);
                 setPlayingSun(false);
-                setHour(Number(e.target.value));
+                hourRef.current = nextH;
+                setHour(nextH);
               }}
               className="w-20 sm:w-24 accent-[#D97706] cursor-pointer"
             />
             <span
+              ref={hourLabelRef}
               title={`Hauteur solaire ${solarReadout.elevationDeg.toFixed(1)}° · Azimut ${Math.round(solarReadout.azimuthDeg)}° (${formatCompassDir(solarReadout.azimuthDeg)})`}
-              className="text-[11px] font-mono tabular-nums text-[#526273] dark:text-[#93A5B8] whitespace-nowrap"
-            >
-              {formatHourLabel(hour)} · {Math.max(0, Math.round(solarReadout.elevationDeg))}°
-            </span>
+              className="text-[11px] font-mono tabular-nums text-[#526273] dark:text-[#93A5B8] whitespace-nowrap min-w-[68px]"
+            />
             <span
               title={`${tideReadout.isOfficialShom ? 'Marée officielle SHOM' : 'Marée astronomique'} · ${tideReadout.portLabel} : ${tideReadout.heightM.toFixed(2)} m ZH · ${tideReadout.trend} · Coeff ${tideReadout.coeff}${tideReadout.nextEventLabel ? ` · Prochaine ${tideReadout.nextEventLabel}` : ''}`}
               className="flex items-center gap-1 text-[11px] font-mono tabular-nums text-[#1D5B79] dark:text-[#7EC4E0] bg-[#EDF2F7] dark:bg-[#1E2A36] rounded-lg px-2 py-1 whitespace-nowrap"
             >
               <Waves className="w-3 h-3 shrink-0" />
-              <span>
-                {tideReadout.heightM.toFixed(2)}m{' '}
-                {tideReadout.trend === 'Montante' ? '↗' : tideReadout.trend === 'Descendante' ? '↘' : '·'}
-              </span>
+              <span ref={tideLabelRef} className="min-w-[48px]" />
             </span>
           </div>
 
@@ -2500,6 +3296,166 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           </div>
         </div>
       </div>
+
+      {/* INTERACTIVE BEFORE / AFTER AI + PANORAMAX TEST MODAL */}
+      {stylizeOpen && (
+        <div className="fixed inset-0 z-50 bg-[#0F1722]/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#E2E8F0] dark:border-[#243140]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-[#C2592B] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#141C24] dark:text-[#ECF2F8] truncate">
+                    Test Stylisation IA Ligne Claire + Panoramax
+                  </div>
+                  <div className="text-[11px] text-[#526273] dark:text-[#93A5B8] truncate">
+                    {stylizeResult?.label ||
+                      EXPLORER_PLACES.find((p) => p.id === selectedPlaceId)?.label ||
+                      `${Math.round(focusCoords.e)}E / ${Math.round(focusCoords.n)}N`}
+                    {stylizeResult
+                      ? ` · ${stylizeResult.panoramaxCount} photo(s) Panoramax · ${(stylizeResult.durationMs / 1000).toFixed(1)} s`
+                      : ''}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {stylizeResult && (
+                  <a
+                    href={stylizeResult.afterUrl}
+                    download={`test_ia_panoramax_${selectedPlaceId}.png`}
+                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#EDF2F7] dark:bg-[#1E2A36] text-[#141C24] dark:text-[#ECF2F8] hover:bg-[#E2E8F0] cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Télécharger</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={handleRunStylizeTest}
+                  disabled={stylizeBusy}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[#C2592B] text-white hover:bg-[#A64820] disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${stylizeBusy ? 'animate-spin' : ''}`} />
+                  <span>Relancer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStylizeOpen(false)}
+                  className="p-1.5 text-[#526273] hover:text-[#141C24] dark:hover:text-white rounded-lg cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3">
+              {stylizeError && (
+                <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-3 py-2 rounded-xl text-xs">
+                  {stylizeError}
+                </div>
+              )}
+
+              <div
+                className="relative w-full aspect-square max-h-[62vh] mx-auto rounded-xl overflow-hidden bg-[#E6E0D4] border border-[#D8E0E8] dark:border-[#283544] select-none cursor-ew-resize"
+                onPointerDown={(e) => {
+                  if (!stylizeResult) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                  setStylizeSplit(pct);
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (!stylizeResult || e.buttons === 0) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                  setStylizeSplit(pct);
+                }}
+              >
+                {(stylizeResult?.beforeUrl || stylizeBeforeUrl) && (
+                  <img
+                    src={stylizeResult?.beforeUrl || stylizeBeforeUrl || ''}
+                    alt="Avant (LiDAR HD + BD TOPO)"
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                    draggable={false}
+                  />
+                )}
+
+                {stylizeResult && (
+                  <>
+                    <img
+                      src={stylizeResult.afterUrl}
+                      alt="Après (IA Ligne Claire + Panoramax)"
+                      className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                      style={{ clipPath: `inset(0 0 0 ${stylizeSplit}%)` }}
+                      draggable={false}
+                    />
+                    <div
+                      className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(0,0,0,0.65)] pointer-events-none"
+                      style={{ left: `${stylizeSplit}%` }}
+                    >
+                      <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-7 h-7 rounded-full bg-white text-[#141C24] shadow-md flex items-center justify-center text-[11px] font-bold">
+                        ↔
+                      </div>
+                    </div>
+                    <div className="absolute top-2.5 left-2.5 px-2 py-1 rounded-md bg-[#141C24]/75 text-white text-[11px] font-medium pointer-events-none">
+                      Avant · LiDAR + BD TOPO
+                    </div>
+                    <div className="absolute top-2.5 right-2.5 px-2 py-1 rounded-md bg-[#C2592B]/90 text-white text-[11px] font-medium pointer-events-none">
+                      Après · IA + Panoramax
+                    </div>
+                  </>
+                )}
+
+                {stylizeBusy && (
+                  <div className="absolute inset-0 bg-[#141C24]/45 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-white px-6 text-center">
+                    <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    <div className="text-sm font-semibold">
+                      Collecte Panoramax &amp; stylisation Ligne Claire 2K en cours…
+                    </div>
+                    <div className="text-xs text-white/80">
+                      Alignement pixel 1:1 sur la géométrie LiDAR HD du cadrage actuel (~15–30 s)
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {stylizeResult && (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-medium text-[#526273] dark:text-[#93A5B8]">
+                      Rideau Avant / Après
+                    </span>
+                    <input
+                      aria-label="Curseur Avant / Après"
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round(stylizeSplit)}
+                      onChange={(e) => setStylizeSplit(Number(e.target.value))}
+                      className="w-36 accent-[#C2592B] cursor-pointer"
+                    />
+                  </div>
+                  {stylizeResult.panoramaxThumbs.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-[#526273] dark:text-[#93A5B8]">
+                        Références rue Panoramax :
+                      </span>
+                      {stylizeResult.panoramaxThumbs.map((src, i) => (
+                        <img
+                          key={i}
+                          src={src}
+                          alt={`Façade Panoramax ${i + 1}`}
+                          className="w-12 h-9 object-cover rounded-md border border-[#D8E0E8] dark:border-[#283544]"
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

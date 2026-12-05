@@ -1,4 +1,5 @@
 import type { VectorLayerPackClient } from './ignMultipassSynthesizer';
+import { idbGetTile, idbPutTile } from './tileIndexedDbCache';
 
 export const CANONICAL_HD_SPAN_M = 512;
 export const REGIONAL_SPAN_M = 4096;
@@ -20,20 +21,20 @@ export interface PyramidTileSpec {
 }
 
 /**
- * Exploration territory matching the entire Gironde Ouest / Bordeaux ↔ Médoc / Blaye ↔ Bassin d'Arcachon ↔ Sanguinet map:
- * - Easting:  352 256 .. 434 176 (5 × 16384 m = 20 × 4096 m = 160 × 512 m = 81.92 km, Océan → Est Bordeaux / Garonne)
- * - Northing: 6 381 568 .. 6 463 488 (5 × 16384 m = 20 × 4096 m = 160 × 512 m = 81.92 km, Sanguinet / Cazaux → Blaye / Médoc)
+ * Exploration territory matching the entire Gironde Ouest / Bordeaux ↔ Médoc / Hourtin / Blaye ↔ Bassin d'Arcachon ↔ Sanguinet map:
+ * - Easting:  352 256 .. 434 176 (5 × 16384 m = 20 × 4096 m = 160 × 512 m = 81.92 km, Océan → Est Bordeaux / Garonne / Dordogne)
+ * - Northing: 6 381 568 .. 6 479 872 (6 × 16384 m = 24 × 4096 m = 192 × 512 m = 98.30 km, Sanguinet / Cazaux → Lac d'Hourtin / Pauillac / Blaye)
  * Aligned cleanly to multiples of 16384 m, 4096 m, and 512 m so LOD 0, LOD 1, and LOD 2 register to the sub-pixel!
  */
 export const GIRONDE_BOUNDS = {
   eMin: 352256,
   eMax: 434176,
   nMin: 6381568,
-  nMax: 6463488,
+  nMax: 6479872,
   originE: 393216, // Exact center E
-  originN: 6422528, // Exact center N
+  originN: 6430720, // Exact center N
   spanE: 81920,
-  spanN: 81920,
+  spanN: 98304,
 };
 
 export function makePyramidTile(lod: PyramidLodLevel, ix: number, iy: number): PyramidTileSpec {
@@ -96,10 +97,10 @@ export const EXPLORER_PLACES: ExplorerPlace[] = [
   },
   {
     id: 'gironde-80km',
-    label: 'Toute la zone · Bordeaux ↔ Médoc ↔ Bassin (80 km)',
+    label: 'Toute la zone · Bordeaux ↔ Hourtin ↔ Bassin (82×98 km)',
     centerE: GIRONDE_BOUNDS.originE,
     centerN: GIRONDE_BOUNDS.originN,
-    zoom: 0.0145,
+    zoom: 0.0080,
   },
   {
     id: 'cap-ferret-piquey',
@@ -144,11 +145,18 @@ export const EXPLORER_PLACES: ExplorerPlace[] = [
     zoom: 0.32,
   },
   {
+    id: 'hourtin-carcans',
+    label: "Lac d'Hourtin-Carcans & Médoc Océan",
+    centerE: 377344,
+    centerN: 6459904,
+    zoom: 0.14,
+  },
+  {
     id: 'lacanau-ocean',
     label: 'Lacanau-Océan · Plage & Lac',
     centerE: 369664,
     centerN: 6442496,
-    zoom: 0.30,
+    zoom: 0.24,
   },
   {
     id: 'le-porge',
@@ -215,8 +223,8 @@ export function isInArcachonBathyEnvelope(centerE: number, centerN: number, span
   return (
     centerE + half >= 352000 &&
     centerE - half <= 394000 &&
-    centerN + half >= 6382000 &&
-    centerN - half <= 6442000
+    centerN + half >= 6381500 &&
+    centerN - half <= 6480000
   );
 }
 
@@ -225,78 +233,256 @@ export function isInArcachonBathyEnvelope(centerE: number, centerN: number, span
  * - When VITE_TILE_CDN_BASE is configured (GitHub Pages + Bunny.net CDN), fetches static pre-baked tiles from Bunny.net!
  * - When running locally / on Cloud Run (or if a tile isn't on Bunny yet), seamlessly falls back to live /api/* endpoints.
  */
-export async function fetchTileDsmBuffer(centerE: number, centerN: number, spanM: number, size: number): Promise<ArrayBuffer> {
+export async function fetchTileDsmBuffer(
+  centerE: number,
+  centerN: number,
+  spanM: number,
+  size: number,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const cacheKey = `dsm_v2_${spanM}_${size}_${centerE}_${centerN}`;
+  const cached = await idbGetTile<ArrayBuffer>(cacheKey);
+  if (cached && cached.byteLength > 16) return cached;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
+  const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}&v=2`;
   if (cdn) {
     const cdnUrl = `${cdn}/dsm/${spanM}/${centerE}_${centerN}.bin`;
     try {
-      const r = await fetch(cdnUrl);
-      if (r.ok) return await r.arrayBuffer();
-    } catch {
-      // Fallback to backend API if available
+      const r = await fetch(cdnUrl, { signal });
+      if (r.ok) {
+        const buf = await r.arrayBuffer();
+        void idbPutTile(cacheKey, buf);
+        return buf;
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
     }
   }
-  const r = await fetch(apiUrl);
+  const r = await fetch(apiUrl, { signal });
   if (!r.ok) throw new Error(`Erreur MNT/LiDAR (${r.status})`);
-  return await r.arrayBuffer();
+  const buf = await r.arrayBuffer();
+  void idbPutTile(cacheKey, buf);
+  return buf;
 }
 
-export async function fetchTileVectorsJson(centerE: number, centerN: number, spanM: number): Promise<VectorLayerPackClient> {
+export async function fetchTileVectorsJson(
+  centerE: number,
+  centerN: number,
+  spanM: number,
+  signal?: AbortSignal,
+): Promise<VectorLayerPackClient> {
+  const cacheKey = `vec_v15_${spanM}_${centerE}_${centerN}`;
+  const cached = await idbGetTile<VectorLayerPackClient>(cacheKey);
+  if (cached && Array.isArray(cached.buildings)) return cached;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}`;
+  const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=15`;
   if (cdn) {
     const cdnUrl = `${cdn}/vectors/${centerE}_${centerN}.json`;
     try {
-      const r = await fetch(cdnUrl);
-      if (r.ok) return (await r.json()) as VectorLayerPackClient;
-    } catch {
-      // Fallback to backend API if available
+      const r = await fetch(cdnUrl, { signal });
+      if (r.ok) {
+        const json = (await r.json()) as VectorLayerPackClient;
+        void idbPutTile(cacheKey, json);
+        return json;
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
     }
   }
-  const r = await fetch(apiUrl);
+  const r = await fetch(apiUrl, { signal });
   if (!r.ok) throw new Error(`Erreur vecteurs (${r.status})`);
-  return (await r.json()) as VectorLayerPackClient;
+  const json = (await r.json()) as VectorLayerPackClient;
+  void idbPutTile(cacheKey, json);
+  return json;
 }
 
-export async function fetchTileBathyBuffer(centerE: number, centerN: number, spanM: number, size: number): Promise<ArrayBuffer | null> {
+export interface RegionalAtlasPackClient {
+  waterPolygons: VectorLayerPackClient['waterPolygons'];
+  landCoverPolygons: NonNullable<VectorLayerPackClient['landCoverPolygons']>;
+  regionalRoads: NonNullable<VectorLayerPackClient['regionalRoads']>;
+}
+
+export async function fetchTileRegionalAtlas(
+  centerE: number,
+  centerN: number,
+  spanM: number,
+  signal?: AbortSignal,
+): Promise<RegionalAtlasPackClient> {
+  const empty: RegionalAtlasPackClient = { waterPolygons: [], landCoverPolygons: [], regionalRoads: [] };
+  const cacheKey = `reg_v4_${spanM}_${centerE}_${centerN}`;
+  const cached = await idbGetTile<RegionalAtlasPackClient>(cacheKey);
+  if (cached && Array.isArray(cached.waterPolygons)) return cached;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const cdn = getTileCdnBase();
+  const apiUrl = `/api/ign/hydro-water?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=4`;
+  if (cdn) {
+    const cdnUrl = `${cdn}/hydro/${spanM}/${centerE}_${centerN}.json`;
+    try {
+      const r = await fetch(cdnUrl, { signal });
+      if (r.ok) {
+        const json = (await r.json()) as Partial<RegionalAtlasPackClient>;
+        const res: RegionalAtlasPackClient = {
+          waterPolygons: json.waterPolygons ?? [],
+          landCoverPolygons: json.landCoverPolygons ?? [],
+          regionalRoads: json.regionalRoads ?? [],
+        };
+        void idbPutTile(cacheKey, res);
+        return res;
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
+    }
+  }
+  try {
+    const r = await fetch(apiUrl, { signal });
+    if (!r.ok) return empty;
+    const json = (await r.json()) as Partial<RegionalAtlasPackClient>;
+    const res: RegionalAtlasPackClient = {
+      waterPolygons: json.waterPolygons ?? [],
+      landCoverPolygons: json.landCoverPolygons ?? [],
+      regionalRoads: json.regionalRoads ?? [],
+    };
+    void idbPutTile(cacheKey, res);
+    return res;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return empty;
+  }
+}
+
+export async function fetchTileBathyBuffer(
+  centerE: number,
+  centerN: number,
+  spanM: number,
+  size: number,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer | null> {
   if (!isInArcachonBathyEnvelope(centerE, centerN, spanM)) return null;
+  const cacheKey = `bathy_v1_${spanM}_${size}_${centerE}_${centerN}`;
+  const cached = await idbGetTile<ArrayBuffer>(cacheKey);
+  if (cached && cached.byteLength > 16) return cached;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
   const cdn = getTileCdnBase();
   const apiUrl = `/api/shom/bathy?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
   if (cdn) {
     const cdnUrl = `${cdn}/bathy/${spanM}/${centerE}_${centerN}.bin`;
     try {
-      const r = await fetch(cdnUrl);
-      if (r.ok) return await r.arrayBuffer();
-    } catch {
-      // Fallback
+      const r = await fetch(cdnUrl, { signal });
+      if (r.ok) {
+        const buf = await r.arrayBuffer();
+        if (buf.byteLength > 16) void idbPutTile(cacheKey, buf);
+        return buf;
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
     }
   }
-  try {
-    const r = await fetch(apiUrl);
-    return r.ok ? await r.arrayBuffer() : null;
-  } catch {
-    return null;
+  const half = spanM * 0.5;
+  const inBassinCore =
+    centerE + half >= 358000 &&
+    centerE - half <= 388000 &&
+    centerN + half >= 6392000 &&
+    centerN - half <= 6422000;
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const r = await fetch(apiUrl, { signal });
+      if (r.ok) {
+        const buf = await r.arrayBuffer();
+        if (buf.byteLength > 16 || !inBassinCore || attempt === 1) {
+          if (buf.byteLength > 16) void idbPutTile(cacheKey, buf);
+          return buf;
+        }
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      if (attempt === 1) return null;
+    }
+    await new Promise((res) => setTimeout(res, 450));
   }
+  return null;
 }
 
-export function loadTileOrthoImage(centerE: number, centerN: number, spanM: number, px: number): Promise<HTMLImageElement | null> {
+function decodeBlobToImage(blob: Blob): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const objUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(img.naturalWidth > 32 ? img : null);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(null);
+    };
+    img.src = objUrl;
+  });
+}
+
+export async function loadTileOrthoImage(
+  centerE: number,
+  centerN: number,
+  spanM: number,
+  px: number,
+  signal?: AbortSignal,
+): Promise<HTMLImageElement | null> {
+  const cacheKey = `ortho_v1_${spanM}_${px}_${centerE}_${centerN}`;
+  const cachedBlob = await idbGetTile<Blob>(cacheKey);
+  if (cachedBlob && cachedBlob.size > 1024) {
+    const img = await decodeBlobToImage(cachedBlob);
+    if (img) return img;
+  }
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
   const cdn = getTileCdnBase();
   const apiUrl = `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=${px}`;
-  const loadUrl = (url: string): Promise<HTMLImageElement | null> =>
-    new Promise((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = url;
-    });
+  const fallbackApiUrl =
+    px > 1024 ? `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=1024` : apiUrl;
+
+  const fetchBlob = async (url: string): Promise<Blob | null> => {
+    try {
+      const r = await fetch(url, { signal });
+      if (!r.ok) return null;
+      const blob = await r.blob();
+      return blob.size > 1024 ? blob : null;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      return null;
+    }
+  };
 
   if (cdn) {
-    const cdnUrl = `${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`;
-    return loadUrl(cdnUrl).then((img) => img ?? loadUrl(apiUrl));
+    const cdnBlob = await fetchBlob(`${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`);
+    if (cdnBlob) {
+      const img = await decodeBlobToImage(cdnBlob);
+      if (img) {
+        void idbPutTile(cacheKey, cdnBlob);
+        return img;
+      }
+    }
   }
-  return loadUrl(apiUrl);
+  const firstBlob = await fetchBlob(apiUrl);
+  if (firstBlob) {
+    const img = await decodeBlobToImage(firstBlob);
+    if (img) {
+      void idbPutTile(cacheKey, firstBlob);
+      return img;
+    }
+  }
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  await new Promise((r) => setTimeout(r, 450));
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const fallbackBlob = await fetchBlob(fallbackApiUrl);
+  if (!fallbackBlob) return null;
+  const img = await decodeBlobToImage(fallbackBlob);
+  if (img) void idbPutTile(cacheKey, fallbackBlob);
+  return img;
 }
 
 export async function fetchTidesJson<T>(): Promise<T | null> {

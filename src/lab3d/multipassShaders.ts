@@ -1,13 +1,12 @@
 import * as THREE from 'three';
 
-export type PainterlyDaMode = 'gouache' | 'ligne-claire' | 'aquarelle' | 'pixel';
+export type PainterlyDaMode = 'gouache' | 'ligne-claire' | 'aquarelle';
 export type LabScenarioMode = 'actuel' | 'post-incendie' | 'projet-parc';
 
 export const PAINTERLY_DA_INDEX: Record<PainterlyDaMode, number> = {
   gouache: 0,
   'ligne-claire': 1,
   aquarelle: 2,
-  pixel: 3,
 };
 
 export const LAB_SCENARIO_INDEX: Record<LabScenarioMode, number> = {
@@ -112,10 +111,30 @@ export function createMultipassPainterlyMaterial(
     depthTest: false,
     depthWrite: false,
     vertexShader: /* glsl */ `
+      uniform float uViewportAspect;
+      uniform vec2 uPan;
+      uniform float uZoom;
+      uniform vec2 uTileOffset;
+      uniform float uTileScale;
+      uniform float uTransparentBg;
       varying vec2 vScreenUv;
       void main() {
-        vScreenUv = uv;
-        gl_Position = vec4(position.xy, 0.0, 1.0);
+        if (uTransparentBg > 0.5) {
+          vec2 padUv = (uv - 0.5) * 1.01 + 0.5;
+          vec2 worldUv = (padUv - 0.5) * max(0.01, uTileScale) + uTileOffset;
+          vec2 centered = (worldUv - uPan) * max(0.004, uZoom);
+          vec2 screenOffset = centered;
+          if (uViewportAspect >= 1.0) {
+            screenOffset.x /= uViewportAspect;
+          } else {
+            screenOffset.y *= max(0.2, uViewportAspect);
+          }
+          vScreenUv = screenOffset + 0.5;
+          gl_Position = vec4(screenOffset * 2.0, 0.0, 1.0);
+        } else {
+          vScreenUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
       }
     `,
     fragmentShader: /* glsl */ `
@@ -226,29 +245,58 @@ export function createMultipassPainterlyMaterial(
         return len > 0.05 ? (n / len) : vec3(0.0, 1.0, 0.0);
       }
 
-      // Clean 4-texel-center bathymetry decoder for heightAo.b (eliminates land/wall/tree bilinear bleed!):
+      // Clean 4-texel-center bathymetry & inland water decoder for heightAo.b (eliminates land/wall/tree bilinear bleed!):
       // Encoding in ignMultipassSynthesizer.ts:
-      //   20..78  (0.078..0.306): open Bassin/ocean/intertidal (20 = +4.6m ZH high shore .. 78 = -0.4m ZH deep channel)
-      //   84..114 (0.329..0.447): official DDTM 33 oyster parks (84 = +4.0m ZH .. 114 = -0.2m ZH)
+      //   8..14   : Inland non-tidal water (10 = lakes & clear rivers, 12 = silty Garonne/Dordogne/Estuaire) -> keeps exact painted pigment!
+      //   20..78  : Open Atlantic Ocean & Bassin d'Arcachon (20 = +4.6m ZH high beach .. 78 = -3.4m ZH deep Atlantic)
+      //   84..114 : Official DDTM 33 oyster parks (84 = +4.0m ZH .. 114 = -0.2m ZH)
       //   128 = building walls, 255 = trees, 0 = dry land/roofs
-      // Returns vec3(tidalCoverage [0..1], zZhMeters, oysterCoverage [0..1])
-      vec3 decodeBathyTexel(float bVal) {
+      // Returns vec4(tidalCoverage [0..1], zZhMeters, oysterCoverage [0..1], inlandWaterType [0 = none, 0.5 = lake/river, 1.0 = silty estuary])
+      vec4 decodeBathyTexel(float bVal, vec3 alb) {
         float byteV = bVal * 255.0;
-        if (byteV >= 17.5 && byteV <= 80.5) {
-          float tNorm = clamp((byteV - 20.0) / 58.0, 0.0, 1.0);
-          float zZh = 4.6 - tNorm * 5.0;
-          return vec3(1.0, zZh, 0.0);
+        if (byteV >= 6.5 && byteV <= 15.5) {
+          float isSilty = byteV >= 11.2 ? 1.0 : 0.5;
+          return vec4(0.0, 6.0, 0.0, isSilty);
         }
-        if (byteV >= 81.5 && byteV <= 116.5) {
-          float tNorm = clamp((byteV - 84.0) / 30.0, 0.0, 1.0);
-          float zZh = 4.0 - tNorm * 4.2;
-          return vec3(1.0, zZh, 1.0);
+        // Guard against HTML5 canvas anti-aliasing blending dry land (0) with building walls (128) or trees (255),
+        // which otherwise creates intermediate bytes in [18..116] and paints blue water halos around buildings & trees!
+        // Real coastal water/foreshore canvases always paint marine blue (r=42, b=192 -> b - r > 0.30 && b > 0.52).
+        bool isMarineAlbedo = (alb.b - alb.r) > 0.16 && alb.b > 0.42;
+        if (!isMarineAlbedo) {
+          return vec4(0.0, 6.0, 0.0, 0.0);
         }
-        return vec3(0.0, 6.0, 0.0);
+        bool hasFineG = (alb.b > 0.68 && alb.r < 0.24);
+        if (byteV >= 17.5 && byteV <= 81.0) {
+          float zZh;
+          if (hasFineG) {
+            float gByte = alb.g * 255.0;
+            zZh = gByte <= 200.0
+              ? (4.6 - (gByte / 200.0) * 4.8)
+              : (-0.2 - ((gByte - 200.0) / 55.0) * 5.5);
+          } else {
+            float tNorm = clamp((byteV - 20.0) / 58.0, 0.0, 1.0);
+            zZh = 4.6 - tNorm * 8.0;
+          }
+          return vec4(1.0, zZh, 0.0, 0.0);
+        }
+        if (byteV > 81.0 && byteV <= 116.5) {
+          float zZh;
+          if (hasFineG) {
+            float gByte = alb.g * 255.0;
+            zZh = gByte <= 200.0
+              ? (4.6 - (gByte / 200.0) * 4.8)
+              : (-0.2 - ((gByte - 200.0) / 55.0) * 5.5);
+          } else {
+            float tNorm = clamp((byteV - 84.0) / 30.0, 0.0, 1.0);
+            zZh = 4.0 - tNorm * 4.2;
+          }
+          return vec4(1.0, zZh, 1.0, 0.0);
+        }
+        return vec4(0.0, 6.0, 0.0, 0.0);
       }
 
-      vec3 sampleCleanBathy(vec2 uv) {
-        if (uPackVersion >= 0.5) return vec3(0.0, 6.0, 0.0);
+      vec4 sampleCleanBathy(vec2 uv) {
+        if (uPackVersion >= 0.5) return vec4(0.0, 6.0, 0.0, 0.0);
         vec2 texCoord = uv / max(uTexelSize, vec2(1e-5)) - 0.5;
         vec2 i0 = floor(texCoord);
         vec2 f = clamp(texCoord - i0, vec2(0.0), vec2(1.0));
@@ -258,10 +306,10 @@ export function createMultipassPainterlyMaterial(
         vec2 uv01 = clamp((i0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
         vec2 uv11 = clamp((i0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
 
-        vec3 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b);
-        vec3 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b);
-        vec3 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b);
-        vec3 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b);
+        vec4 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b, texture2D(uAlbedoMap, uv00).rgb);
+        vec4 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b, texture2D(uAlbedoMap, uv10).rgb);
+        vec4 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b, texture2D(uAlbedoMap, uv01).rgb);
+        vec4 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b, texture2D(uAlbedoMap, uv11).rgb);
 
         float w00 = (1.0 - f.x) * (1.0 - f.y);
         float w10 = f.x * (1.0 - f.y);
@@ -269,7 +317,20 @@ export function createMultipassPainterlyMaterial(
         float w11 = f.x * f.y;
 
         float tidalCov = d00.x * w00 + d10.x * w10 + d01.x * w01 + d11.x * w11;
-        if (tidalCov < 0.02) return vec3(0.0, 6.0, 0.0);
+        float inlandCov =
+          step(0.25, d00.w) * w00 +
+          step(0.25, d10.w) * w10 +
+          step(0.25, d01.w) * w01 +
+          step(0.25, d11.w) * w11;
+        float siltyCov =
+          step(0.75, d00.w) * w00 +
+          step(0.75, d10.w) * w10 +
+          step(0.75, d01.w) * w01 +
+          step(0.75, d11.w) * w11;
+        // Pack inlandCov (0..1) and silty flag cleanly: negative => silty estuary, positive => lake/river
+        float inlandPacked = siltyCov > inlandCov * 0.5 ? -inlandCov : inlandCov;
+
+        if (tidalCov < 0.02) return vec4(0.0, 6.0, 0.0, inlandPacked);
 
         float zZhSum =
           d00.y * d00.x * w00 +
@@ -278,7 +339,7 @@ export function createMultipassPainterlyMaterial(
           d11.y * d11.x * w11;
         float zZh = zZhSum / max(tidalCov, 0.0001);
         float oysterCov = (d00.z * w00 + d10.z * w10 + d01.z * w01 + d11.z * w11) / max(tidalCov, 0.0001);
-        return vec3(tidalCov, zZh, clamp(oysterCov, 0.0, 1.0));
+        return vec4(tidalCov, zZh, clamp(oysterCov, 0.0, 1.0), inlandPacked);
       }
 
       // Rotated-octave multi-directional wind capillary height for physically to-scale aerial water normals
@@ -312,8 +373,8 @@ export function createMultipassPainterlyMaterial(
         float hitDist = maxUvDist;
         float prevDist = nearEnd;
 
-        for (int k = 1; k <= 32; k++) {
-          float t1 = float(k) / 32.0;
+        for (int k = 1; k <= 18; k++) {
+          float t1 = float(k) / 18.0;
           float d1 = nearEnd + (maxUvDist - nearEnd) * (t1 * t1 * 0.44 + t1 * 0.56);
           float stepLen = max(minStepUv, d1 - prevDist);
           float distUv = max(nearEnd, prevDist + stepLen * (0.5 + staggerFrac));
@@ -344,7 +405,7 @@ export function createMultipassPainterlyMaterial(
         return vec2(maxOcc, hitDist);
       }
 
-      // Matt DesLauriers Physical Solar-Disc Cone Soft Shadows:
+      // Matt DesLauriers Physical Solar-Disc Cone Soft Shadows (3-ray x 18-step GPU-optimized penumbra):
       // Returns vec2(shadowVisibility [0..1], normalizedHitDistance [0..1])
       vec2 computeSoftCastShadow(vec2 uv, float baseH, float surfMask, float isSubmergedWater, bool isLigneClaire) {
         if (uShadowStrength < 0.01) return vec2(1.0, 0.0);
@@ -355,7 +416,7 @@ export function createMultipassPainterlyMaterial(
         bool isWaterSurf = (uPackVersion < 0.5 && isSubmergedWater > 0.5);
 
         float grazingT = smoothstep(0.58, 0.08, uSunDir.y);
-        float reachCap = uTransparentBg > 0.5 ? 0.088 : 0.45;
+        float reachCap = uTransparentBg > 0.5 ? 0.044 : 0.45;
         float maxUvDist = clamp(1.0 / slope, 0.020, reachCap);
 
         float refTexel = uTransparentBg > 0.5 ? max(uTexelSize.x, 1.0 / 1536.0) : uTexelSize.x;
@@ -365,13 +426,13 @@ export function createMultipassPainterlyMaterial(
         float strengthMul = isTree ? 0.38 : (isWaterSurf ? 0.62 : 0.88);
         float effStrength = clamp(uShadowStrength * strengthMul, 0.0, 0.88);
 
-        float contactStep = refTexel * 1.15;
+        float contactStep = refTexel * 1.25;
         float nearStart = refTexel * startTexels;
-        float nearEnd = min(maxUvDist, nearStart + contactStep * 10.0);
+        float nearEnd = min(maxUvDist, nearStart + contactStep * 8.0);
         float contactOcc = 0.0;
         float contactDist = nearEnd;
 
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 8; i++) {
           float distUv = nearStart + float(i) * contactStep;
           if (distUv > maxUvDist) break;
           vec2 sUv = uv + uSunDir2D * distUv;
@@ -403,33 +464,25 @@ export function createMultipassPainterlyMaterial(
         float farFadeFloor = mix(0.84, 0.56, grazingT);
         float fadeEnd = max(0.06, maxUvDist * 0.95);
 
-        vec2 r0 = traceConeRay(uv, normalize(uSunDir2D - perp2D * sunAng), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, -0.28, contactStep);
-        vec2 r1 = traceConeRay(uv, normalize(uSunDir2D - perp2D * (sunAng * 0.48)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, -0.14, contactStep);
-        vec2 r2 = traceConeRay(uv, uSunDir2D, baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.0, contactStep);
-        vec2 r3 = traceConeRay(uv, normalize(uSunDir2D + perp2D * (sunAng * 0.48)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.14, contactStep);
-        vec2 r4 = traceConeRay(uv, normalize(uSunDir2D + perp2D * sunAng), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.28, contactStep);
+        vec2 r0 = traceConeRay(uv, normalize(uSunDir2D - perp2D * (sunAng * 0.72)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, -0.22, contactStep);
+        vec2 r1 = traceConeRay(uv, uSunDir2D, baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.0, contactStep);
+        vec2 r2 = traceConeRay(uv, normalize(uSunDir2D + perp2D * (sunAng * 0.72)), baseH, slope, nearEnd, maxUvDist, extraBias, penVertRatio, 0.22, contactStep);
 
         float mFade0 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r0.y) : 1.0;
         float mFade1 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r1.y) : 1.0;
         float mFade2 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r2.y) : 1.0;
-        float mFade3 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r3.y) : 1.0;
-        float mFade4 = uTransparentBg > 0.5 ? smoothstep(maxUvDist, maxUvDist * 0.50, r4.y) : 1.0;
 
         float a0 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r0.y)) * mFade0;
         float a1 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r1.y)) * mFade1;
         float a2 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r2.y)) * mFade2;
-        float a3 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r3.y)) * mFade3;
-        float a4 = mix(1.0, farFadeFloor, smoothstep(0.012, fadeEnd, r4.y)) * mFade4;
 
         float farOcc =
-          r0.x * a0 * 0.13 +
-          r1.x * a1 * 0.22 +
-          r2.x * a2 * 0.30 +
-          r3.x * a3 * 0.22 +
-          r4.x * a4 * 0.13;
+          r0.x * a0 * 0.26 +
+          r1.x * a1 * 0.48 +
+          r2.x * a2 * 0.26;
 
-        float wSum = r0.x * 0.13 + r1.x * 0.22 + r2.x * 0.30 + r3.x * 0.22 + r4.x * 0.13 + 0.0001;
-        float avgDist = (r0.x * r0.y * 0.13 + r1.x * r1.y * 0.22 + r2.x * r2.y * 0.30 + r3.x * r3.y * 0.22 + r4.x * r4.y * 0.13) / wSum;
+        float wSum = r0.x * 0.26 + r1.x * 0.48 + r2.x * 0.26 + 0.0001;
+        float avgDist = (r0.x * r0.y * 0.26 + r1.x * r1.y * 0.48 + r2.x * r2.y * 0.26) / wSum;
 
         float occ = max(contactOcc, farOcc);
         float finalDist = contactOcc >= farOcc ? contactDist : avgDist;
@@ -477,7 +530,7 @@ export function createMultipassPainterlyMaterial(
         } else {
           centered.y /= max(0.2, uViewportAspect);
         }
-        vec2 worldUv = centered / max(0.008, uZoom) + uPan;
+        vec2 worldUv = centered / max(0.004, uZoom) + uPan;
         float tScale = max(0.01, uTileScale);
         vec2 mapUv = (worldUv - uTileOffset) / tScale + 0.5;
 
@@ -541,135 +594,229 @@ export function createMultipassPainterlyMaterial(
         vec2 refTexelVec = uTransparentBg > 0.5 ? max(uTexelSize, vec2(1.0 / 1536.0)) : uTexelSize;
         float onTileOuterEdge = 0.0;
         if (uTransparentBg > 0.5 && uPackVersion < 0.5) {
-          vec2 bOff = refTexelVec * 2.4;
-          float eR = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
-          float eL = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
-          float eU = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
-          float eD = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
-          onTileOuterEdge = clamp(eR + eL + eU + eD, 0.0, 1.0);
-          if (onTileOuterEdge > 0.5 && rawAo < 0.90) {
-            rawAo = max(rawAo, 0.94);
+          vec2 bOff = refTexelVec * 2.6;
+          vec2 dOff = refTexelVec * 1.9;
+          float eR  = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eL  = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(bOff.x, 0.0), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eU  = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eD  = step(texture2D(uHeightAoMap, clamp(sampleUv - vec2(0.0, bOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eUR = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(dOff.x, dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eUL = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(-dOff.x, dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eDR = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(dOff.x, -dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          float eDL = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(-dOff.x, -dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
+          onTileOuterEdge = clamp(eR + eL + eU + eD + eUR + eUL + eDR + eDL, 0.0, 1.0);
+          if (onTileOuterEdge > 0.5 && rawAo < 0.92) {
+            rawAo = max(rawAo, 0.95);
           }
         }
         float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
         float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
 
-        // Wide/Regional Zoom-Out 4-tap Safe Anti-Aliasing
-        if (regionalT > 0.04 && uDaMode < 2.5) {
-          vec2 aaOff = refTexelVec * mix(0.65, 1.85, regionalT);
-          vec3 s1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(aaOff.x, aaOff.y), vec2(0.002), vec2(0.998))).rgb;
-          vec3 s2 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(-aaOff.x, aaOff.y), vec2(0.002), vec2(0.998))).rgb;
-          vec3 s3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(aaOff.x, -aaOff.y), vec2(0.002), vec2(0.998))).rgb;
-          vec3 s4 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(-aaOff.x, -aaOff.y), vec2(0.002), vec2(0.998))).rgb;
-          float w1 = step(0.03, length(s1));
-          float w2 = step(0.03, length(s2));
-          float w3 = step(0.03, length(s3));
-          float w4 = step(0.03, length(s4));
-          float wSum = 1.0 + w1 + w2 + w3 + w4;
-          vec3 aaCol = (albSrgb + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / wSum;
-          albSrgb = mix(albSrgb, aaCol, regionalT * 0.72);
-        }
-
-        // Zoom-Adaptive Sub-Texel Edge-Aware Sharpening
-        if (zoomT > 0.02 && uDaMode < 2.5) {
-          vec2 sOff = uTexelSize * mix(0.55, 0.36, zoomT);
+        // All-Zoom Crisp Edge-Aware Sharpening (keeps real IGN BD ORTHO razor-sharp at wide zoom-out AND close-up!)
+        if (uDaMode < 2.5) {
+          float sharpAmt = mix(0.28, 0.46, max(zoomT, regionalT * 0.90));
+          vec2 sOff = uTexelSize * mix(0.58, 0.38, zoomT);
           vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
           vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
           vec3 aN3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
           vec3 aN4 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
           vec3 avgA = (aN1 + aN2 + aN3 + aN4) * 0.25;
-          vec3 detail = clamp(albSrgb - avgA, vec3(-0.15), vec3(0.15));
-          albSrgb = clamp(albSrgb + detail * (zoomT * 0.45), 0.0, 1.0);
+          vec3 detail = clamp(albSrgb - avgA, vec3(-0.13), vec3(0.13));
+          albSrgb = clamp(albSrgb + detail * sharpAmt, 0.0, 1.0);
         }
 
-        // 2. REAL SHOM / IGN LITTO3D BATHYMETRIC TIDAL WATER & FORESHORE UNCOVERING
-        vec3 bathyInfo = sampleCleanBathy(sampleUv);
+        // 2. REAL SHOM / IGN LITTO3D BATHYMETRIC TIDAL WATER & HIGH-DETAIL FORESHORE UNCOVERING
+        vec4 bathyInfo = sampleCleanBathy(sampleUv);
         float tidalCov = bathyInfo.x;
         float zZh = bathyInfo.y;
         float oysterCov = bathyInfo.z;
+        float inlandCov = abs(bathyInfo.w);
+        float isSiltyEstuary = bathyInfo.w < -0.05 ? 1.0 : 0.0;
+        // Eliminate faint 1-px diagonal tile border hairline when tidal foreshore touches the outer diamond clip
+        if (tidalCov > 0.08 && onTileOuterEdge > 0.5) {
+          tidalCov = 1.0;
+        }
         float waterDepth = uTideHeightM - zZh; // > 0 = submerged, <= 0 = uncovered at this exact date & hour!
 
         float isSubmergedTidal = 0.0;
         float isUncoveredWet = 0.0;
         float wetFactor = 0.0;
         float shoreFoam = 0.0;
+        float puddleMask = 0.0;
+        vec2 foreshoreSlopePerturb = vec2(0.0);
 
         if (tidalCov > 0.08) {
-          // Smooth organic micro-shoreline modulation (+/- 0.05 m) so waterline follows natural sand ripples
-          float shoreMicro = (noise2(mosaicUv * 95.0) - 0.5) * 0.07 + (noise2(mosaicUv * 260.0) - 0.5) * 0.03;
-          float effDepth = waterDepth + shoreMicro;
+          // Zoom-adaptive micro-detail scale (1:1 world-continuous mosaicUv -> zero tile seams at any zoom!)
+          float detailVis = smoothstep(0.14, 1.25, uZoom);
+          float ultraVis  = smoothstep(0.55, 2.40, uZoom);
 
-          // Build authentic uncovered seabed/foreshore pigment (sandbanks, estuarine vasieres, eelgrass & DDTM 33 oyster parks)
-          float bedMacro = fbm(mosaicUv * 14.0);
-          float bedFine  = fbm(mosaicUv * 72.0);
-          float sandMask = smoothstep(1.95, 2.75, zZh + (bedMacro - 0.5) * 0.55);
+          // Sample subtle local zZh gradient so ripples, swash ridges & drainage rivulets follow real coastal topography
+          vec2 bStep = uTexelSize * 2.5;
+          vec4 bRx = sampleCleanBathy(clamp(sampleUv + vec2(bStep.x, 0.0), vec2(0.002), vec2(0.998)));
+          vec4 bLx = sampleCleanBathy(clamp(sampleUv - vec2(bStep.x, 0.0), vec2(0.002), vec2(0.998)));
+          vec4 bUy = sampleCleanBathy(clamp(sampleUv + vec2(0.0, bStep.y), vec2(0.002), vec2(0.998)));
+          vec4 bDy = sampleCleanBathy(clamp(sampleUv - vec2(0.0, bStep.y), vec2(0.002), vec2(0.998)));
+          float zSmooth = (
+            zZh * 2.0 +
+            mix(zZh, bRx.y, step(0.5, bRx.x)) +
+            mix(zZh, bLx.y, step(0.5, bLx.x)) +
+            mix(zZh, bUy.y, step(0.5, bUy.x)) +
+            mix(zZh, bDy.y, step(0.5, bDy.x))
+          ) / 6.0;
+          float gzX = mix(zZh, bRx.y, step(0.5, bRx.x)) - mix(zZh, bLx.y, step(0.5, bLx.x));
+          float gzY = mix(zZh, bUy.y, step(0.5, bUy.x)) - mix(zZh, bDy.y, step(0.5, bDy.x));
+          float gradMag = length(vec2(gzX, gzY));
+          vec2 shoreDir = gradMag > 0.004 ? normalize(vec2(gzX, gzY)) : vec2(0.7071, 0.7071);
+          vec2 shoreTan = vec2(-shoreDir.y, shoreDir.x);
 
-          // Golden Aquitaine foreshore sand (dry upper sandbank -> damp warm ochre sand near tide edge)
-          vec3 drySand = mix(vec3(0.84, 0.77, 0.62), vec3(0.79, 0.71, 0.56), bedFine);
-          vec3 wetSand = mix(vec3(0.61, 0.54, 0.42), vec3(0.55, 0.49, 0.38), bedFine);
+          // Multi-scale organic foreshore relief & grain (macro bars ~25 m, meso ripples ~3 m, fine sand/shell ~0.35 m)
+          float bedMacro   = fbm(mosaicUv * 12.0);
+          float bedMeso    = fbm(mosaicUv * 54.0 + vec2(3.1, -1.7));
+          float bedFine    = noise2(mosaicUv * 210.0) * 0.58 + noise2(mosaicUv * 460.0) * 0.42;
+          float microGrain = (noise2(mosaicUv * 1150.0) * 0.55 + noise2(mosaicUv * 2350.0) * 0.45) - 0.5;
 
-          // Bassin d'Arcachon estuarine mudflats (vasieres) + natural olive-sage eelgrass beds (herbiers de zosteres)
-          vec3 mudBase = mix(vec3(0.47, 0.46, 0.40), vec3(0.39, 0.41, 0.36), bedFine);
-          float zostereNoise = fbm(mosaicUv * 26.0 + vec2(4.2, -3.1));
-          float zostereMask = smoothstep(0.52, 0.72, zostereNoise) * (1.0 - sandMask) * smoothstep(2.35, 1.15, zZh);
-          vec3 mudCol = mix(mudBase, vec3(0.29, 0.37, 0.26), zostereMask * 0.62);
+          // Anisotropic wave-carved tidal sand ripples (rides de marée ~1.8..3.8 m spacing, warped gently along contours)
+          vec2 rCoord = vec2(dot(mosaicUv, shoreDir), dot(mosaicUv, shoreTan));
+          float rippleWarp = (bedMeso - 0.5) * 1.45 + (bedMacro - 0.5) * 0.9;
+          float ripplePhase = rCoord.x * 220.0 + rippleWarp * 9.5 + zSmooth * 18.0;
+          float sandRipple  = sin(ripplePhase) * 0.5 + 0.5;
+          float rippleDeriv = cos(ripplePhase);
+          float rippleFine  = sin(rCoord.x * 580.0 + bedFine * 5.0) * 0.5 + 0.5;
 
-          // Subtle wet tidal drainage rivulets across exposed mudflats
-          float rivulet = smoothstep(0.68, 0.84, abs(noise2(mosaicUv * 58.0) - 0.5) * 2.0);
-          mudCol = mix(mudCol, vec3(0.34, 0.41, 0.40), rivulet * (1.0 - sandMask) * 0.25);
-
+          // Organic shoreline micro-relief (+/- 5 cm) so waterline follows natural sand ripples & micro-hollows
+          float shoreMicro = (bedMeso - 0.5) * 0.075 + (bedFine - 0.5) * 0.032 + (sandRipple - 0.5) * 0.022 * detailVis;
+          float effDepth = (uTideHeightM - zSmooth) + shoreMicro;
           float dryHeight = max(0.0, -effDepth);
-          wetFactor = (1.0 - smoothstep(0.0, 0.42, dryHeight)) * tidalCov;
-          vec3 sandCol = mix(drySand, wetSand, smoothstep(0.42, 0.0, dryHeight));
+
+          // Smooth sand vs estuarine silt/mudflat transition (wide organic transition -> zero hard brown blocks!)
+          float sandMask = smoothstep(1.55, 2.95, zSmooth + (bedMacro - 0.5) * 0.65 + (bedMeso - 0.5) * 0.24);
+
+          // 2a. RICH AQUITAINE BEACH & SANDBANK PALETTE (matches crisp pale upper beach & deepens gracefully to wet foreshore)
+          float upperWarmth = smoothstep(2.9, 4.25, zSmooth + (bedMacro - 0.5) * 0.35);
+          vec3 paleBeachSand = mix(vec3(0.90, 0.85, 0.72), vec3(0.84, 0.77, 0.62), bedMeso);
+          vec3 goldBankSand  = mix(vec3(0.84, 0.76, 0.59), vec3(0.77, 0.68, 0.51), bedMeso);
+          vec3 drySand = mix(goldBankSand, paleBeachSand, upperWarmth);
+          // Wind-blown sand undulations & fine quartz/shell micro-grain at close zoom
+          drySand += vec3(0.032, 0.028, 0.020) * (bedFine - 0.5) * (0.55 + 0.45 * detailVis);
+          drySand += vec3(0.048, 0.044, 0.036) * microGrain * ultraVis;
+          // Sun-catching sand-ripple highlights & warm ochre troughs
+          drySand *= 1.0 + (sandRipple - 0.5) * 0.065 * detailVis + (rippleFine - 0.5) * 0.028 * ultraVis;
+
+          // Subtle organic high-tide wrack line (laisse de haute mer: dried zostera & shell strandline around +3.85..+4.18 m ZH)
+          float wrackBand = smoothstep(3.75, 3.96, zSmooth + (bedMeso - 0.5) * 0.14) *
+                            (1.0 - smoothstep(4.02, 4.26, zSmooth + (bedMeso - 0.5) * 0.14));
+          float wrackTufts = smoothstep(0.54, 0.82, noise2(rCoord * vec2(190.0, 520.0) + bedFine * 2.5));
+          drySand = mix(drySand, vec3(0.56, 0.50, 0.39), wrackBand * wrackTufts * (0.28 + 0.38 * detailVis));
+
+          // Saturated wet-sand & damp mid-foreshore tones (rich amber-bronze -> satin ochre -> dry gold)
+          vec3 satWetSand  = mix(vec3(0.54, 0.46, 0.34), vec3(0.47, 0.40, 0.30), bedMeso);
+          vec3 dampMidSand = mix(vec3(0.71, 0.63, 0.48), vec3(0.64, 0.55, 0.41), bedFine);
+          // Fine parallel tide-recession swash ridges along the damp slope
+          float swashBands = smoothstep(0.72, 0.94, sin(dryHeight * 34.0 + bedMeso * 5.2) * 0.5 + 0.5) *
+                             smoothstep(0.65, 0.08, dryHeight) * detailVis;
+          vec3 wetSand = mix(dampMidSand, satWetSand, smoothstep(0.58, 0.04, dryHeight));
+          wetSand = mix(wetSand, satWetSand * 0.88, swashBands * 0.35);
+          wetSand += vec3(0.035, 0.030, 0.024) * microGrain * ultraVis;
+
+          float wetBlend = smoothstep(0.85, 0.02, dryHeight);
+          vec3 sandCol = mix(drySand, wetSand, wetBlend);
+
+          // 2b. FINE ESTUARINE MUDFLATS (SLIKKE / VASIÈRES), DENDRITIC RUNNELS & FIBROUS EELGRASS (ZOSTÈRES)
+          vec3 siltLight = mix(vec3(0.61, 0.56, 0.45), vec3(0.53, 0.50, 0.41), bedMeso);
+          vec3 siltDark  = mix(vec3(0.42, 0.41, 0.34), vec3(0.35, 0.36, 0.31), bedFine);
+          vec3 mudCol = mix(siltDark, siltLight, smoothstep(0.25, 0.85, bedMacro * 0.6 + bedMeso * 0.4));
+          // Fine fibrous silt ripples & micro-texture
+          mudCol *= 1.0 + (sandRipple - 0.5) * 0.045 * detailVis + microGrain * 0.045 * ultraVis;
+
+          // Delicate wispy eelgrass beds (herbiers de zostères) - fine organic tufts instead of coarse blobs!
+          float zosMacro = fbm(mosaicUv * 22.0 + vec2(4.2, -3.1));
+          float zosFibers = noise2(mosaicUv * 185.0 + vec2(bedMeso * 3.0)) * 0.6 + noise2(mosaicUv * 430.0) * 0.4;
+          float zostereMask = smoothstep(0.48, 0.72, zosMacro) * smoothstep(0.32, 0.74, zosFibers) *
+                              (1.0 - sandMask * 0.88) * smoothstep(2.60, 1.05, zSmooth);
+          vec3 zostereCol = mix(vec3(0.27, 0.36, 0.25), vec3(0.36, 0.44, 0.29), bedFine);
+          mudCol = mix(mudCol, zostereCol, zostereMask * (0.48 + 0.24 * detailVis));
+
+          // Fine branching tidal drainage veinlets / esteys trickling downhill across exposed mudflats
+          float rillField1 = abs(fbm(mosaicUv * 42.0 + vec2(bedMacro * 1.4, -bedMacro * 1.1)) - 0.5) * 2.0;
+          float rillField2 = abs(noise2(mosaicUv * 135.0 + vec2(bedMeso * 2.2)) - 0.5) * 2.0;
+          float rillMask = (1.0 - smoothstep(0.0, 0.075, rillField1)) * 0.75 +
+                           (1.0 - smoothstep(0.0, 0.095, rillField2)) * 0.45 * detailVis;
+          rillMask = clamp(rillMask, 0.0, 1.0) * (1.0 - sandMask * 0.65) * smoothstep(1.35, 0.05, dryHeight);
+          mudCol = mix(mudCol, vec3(0.29, 0.44, 0.46), rillMask * 0.58);
+
           vec3 foreshoreCol = mix(mudCol, sandCol, sandMask);
 
-          // Official DDTM 33 Oyster Parks (parcs a huitres): to-scale parallel rows of oyster tables & pignots!
+          // 2c. GLISTENING RESIDUAL TIDAL PUDDLES (FLAQUES D'ESTRAN) trapped in wet foreshore hollows
+          float hollowNoise = fbm(mosaicUv * 68.0 + vec2(-2.4, 5.1));
+          float hollowFine  = noise2(mosaicUv * 190.0);
+          puddleMask = smoothstep(0.64, 0.76, hollowNoise * 0.75 + hollowFine * 0.25) *
+                       smoothstep(0.55, 0.04, dryHeight) *
+                       (1.0 - smoothstep(0.0, 0.06, effDepth)) *
+                       (0.35 + 0.65 * detailVis);
+          puddleMask = max(puddleMask, rillMask * 0.85);
+          vec3 puddleCol = mix(foreshoreCol * vec3(0.76, 0.86, 0.90), vec3(0.36, 0.58, 0.62), 0.42);
+          foreshoreCol = mix(foreshoreCol, puddleCol, puddleMask * 0.72);
+
+          // Wet-sheen factor (strongest right along water's edge, inside puddles & drainage rills)
+          wetFactor = clamp(max(smoothstep(0.62, 0.0, dryHeight) * 0.92, puddleMask), 0.0, 1.0) * tidalCov;
+
+          // Subtle directional micro-normal tilt for sunlit sand ripples & drainage grooves
+          float rippleReliefAmp = (0.09 * sandMask + 0.045 * (1.0 - sandMask)) * detailVis * (1.0 - puddleMask * 0.85);
+          foreshoreSlopePerturb = shoreDir * (rippleDeriv * rippleReliefAmp) + shoreTan * ((bedFine - 0.5) * 0.035 * ultraVis);
+
+          // 2d. OFFICIAL DDTM 33 OYSTER PARKS (parcs à huîtres): crisp to-scale iron tables, aisles & wooden pignots
           if (oysterCov > 0.10) {
-            float rowVis = smoothstep(0.22, 1.35, uZoom);
-            // Rotated slightly to match Bassin oyster concessions (~2.4 m parallel table rows)
+            float rowVis = smoothstep(0.18, 1.15, uZoom);
+            // Aligned with Bassin oyster concessions (~2.4 m parallel iron rack rows & access bays)
             vec2 oUv = vec2(mosaicUv.x * 0.94 + mosaicUv.y * 0.34, -mosaicUv.x * 0.34 + mosaicUv.y * 0.94);
-            float rowWave = sin(oUv.y * 1250.0);
-            float bayBreak = smoothstep(0.06, 0.14, abs(fract(oUv.x * 18.0) - 0.5));
-            float tableRow = smoothstep(-0.15, 0.35, rowWave) * bayBreak;
-            float bagDetail = noise2(oUv * vec2(1800.0, 620.0));
+            float rowWave = sin(oUv.y * 1280.0);
+            float bayBreak = smoothstep(0.05, 0.13, abs(fract(oUv.x * 20.0) - 0.5));
+            float tableRow = smoothstep(-0.12, 0.32, rowWave) * bayBreak;
+            float bagDetail = noise2(oUv * vec2(1900.0, 680.0));
 
-            vec3 oysterRack = mix(vec3(0.24, 0.25, 0.22), vec3(0.33, 0.31, 0.26), bagDetail);
-            vec3 oysterAisle = mix(vec3(0.42, 0.45, 0.42), vec3(0.36, 0.42, 0.43), bedFine);
-            vec3 parkMacro = mix(vec3(0.32, 0.34, 0.30), vec3(0.40, 0.42, 0.37), bedFine);
+            vec3 oysterRack = mix(vec3(0.23, 0.25, 0.22), vec3(0.34, 0.32, 0.27), bagDetail);
+            vec3 oysterAisle = mix(vec3(0.45, 0.48, 0.44), vec3(0.34, 0.44, 0.46), clamp(wetFactor + 0.2, 0.0, 1.0));
+            vec3 parkMacro = mix(vec3(0.34, 0.36, 0.32), vec3(0.42, 0.44, 0.39), bedFine);
             vec3 parkDetail = mix(oysterAisle, oysterRack, tableRow);
-            vec3 parkCol = mix(parkMacro, parkDetail, rowVis * 0.85);
+            vec3 parkCol = mix(parkMacro, parkDetail, rowVis * 0.88);
 
-            // Subtle wooden boundary stakes (pignots) along parcel fringes
-            float pignot = smoothstep(0.22, 0.55, oysterCov) * (1.0 - smoothstep(0.55, 0.85, oysterCov));
-            parkCol = mix(parkCol, vec3(0.36, 0.28, 0.20), pignot * 0.35);
+            // Crisp wooden boundary stakes (pignots) along parcel fringes
+            float pignot = smoothstep(0.24, 0.55, oysterCov) * (1.0 - smoothstep(0.55, 0.86, oysterCov));
+            parkCol = mix(parkCol, vec3(0.38, 0.29, 0.20), pignot * 0.40);
 
-            foreshoreCol = mix(foreshoreCol, parkCol, clamp(oysterCov * 0.94, 0.0, 1.0));
+            foreshoreCol = mix(foreshoreCol, parkCol, clamp(oysterCov * 0.92, 0.0, 1.0));
           }
 
-          // Physically grounded Bassin d'Arcachon bathymetric water color (Lambert-Beer absorption over seabed!)
+          // 2e. PHYSICALLY GROUNDED WATER BODY & ANIMATED RISING/RECEDING SWASH SHORELINE
+          // Gentle lapping swash motion along the very edge (0..22 cm depth)
+          float swashWave = sin(effDepth * 24.0 - uTime * 1.1 + bedMeso * 4.5) * 0.5 + 0.5;
           float dPos = max(0.0, effDepth);
-          // Shallow translucent aqua-jade (0..0.8 m) -> mid coastal cerulean-teal (0.8..2.6 m) -> deep channel marine blue (>2.6 m)
-          vec3 shallowWaterCol = vec3(0.37, 0.62, 0.65);
-          vec3 midWaterCol     = vec3(0.22, 0.48, 0.59);
-          vec3 deepWaterCol    = vec3(0.13, 0.33, 0.47);
-          vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.15, 1.65, dPos));
-          waterBody = mix(waterBody, deepWaterCol, smoothstep(1.55, 4.40, dPos));
 
-          // Subtle natural turbidity/current tonal variation across wide Bassin expanses
+          // Translucent Bassin jade-turquoise shallows -> coastal cerulean-teal -> deep Atlantic marine blue
+          vec3 shallowWaterCol = vec3(0.40, 0.67, 0.67);
+          vec3 midWaterCol     = vec3(0.19, 0.49, 0.61);
+          vec3 deepWaterCol    = vec3(0.09, 0.25, 0.44);
+          vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.18, 1.55, dPos));
+          waterBody = mix(waterBody, deepWaterCol, smoothstep(1.45, 3.85, dPos));
           waterBody *= 0.96 + 0.08 * bedMacro;
 
-          // Optical water clarity: seabed (sandbanks & oyster tables!) shines softly through the first 0.55 m of shallow water!
-          float waterOpacity = 1.0 - exp(-dPos * 3.8);
-          vec3 submergedCol = mix(foreshoreCol * vec3(0.84, 0.95, 1.00), waterBody, clamp(waterOpacity * 0.92 + 0.08, 0.0, 1.0));
+          // Lambert-Beer crystal-clear shallow water: submerged sand ripples & channels remain legible down to ~0.75 m!
+          float waterOpacity = 1.0 - exp(-dPos * 2.95);
+          vec3 submergedCol = mix(foreshoreCol * vec3(0.84, 0.96, 1.00), waterBody, clamp(waterOpacity * 0.94 + 0.06, 0.0, 1.0));
 
-          // Smooth 6 cm waterline transition between uncovered foreshore and shallow water
-          float subMask = smoothstep(-0.04, 0.08, effDepth);
+          // Ultra-smooth glassy waterline transition (tight & crisp at close zoom, silky anti-aliased at regional zoom!)
+          float edgeBand = mix(0.12, 0.045, detailVis);
+          float subMask = smoothstep(-edgeBand * 0.6, edgeBand, effDepth);
           vec3 tidalSurfaceCol = mix(foreshoreCol, submergedCol, subMask);
 
-          // Delicate natural shoreline foam meniscus right at the moving waterline (0..15 cm depth)
-          float foamNoise = noise2(mosaicUv * 240.0 + vec2(uTime * 0.14, -uTime * 0.09));
-          shoreFoam = smoothstep(0.0, 0.035, effDepth) * (1.0 - smoothstep(0.04, 0.17, effDepth)) * smoothstep(0.32, 0.72, foamNoise) * tidalCov;
-          tidalSurfaceCol = mix(tidalSurfaceCol, vec3(0.91, 0.94, 0.94), shoreFoam * 0.46);
+          // Delicate double-laced foamy swash meniscus (fine, to-scale foam bubbles hugging the moving waterline!)
+          float foamCell = noise2(mosaicUv * 360.0 + vec2(uTime * 0.14, -uTime * 0.09)) * 0.6 +
+                           noise2(mosaicUv * 820.0 + vec2(-uTime * 0.08, uTime * 0.11)) * 0.4;
+          float primaryEdge = smoothstep(-0.015, 0.025, effDepth) * (1.0 - smoothstep(0.03, mix(0.16, 0.09, detailVis), effDepth));
+          float secondSwash = smoothstep(0.06, 0.12, effDepth) * (1.0 - smoothstep(0.12, 0.24, effDepth)) *
+                              smoothstep(0.55, 0.92, swashWave) * 0.55;
+          shoreFoam = clamp(primaryEdge + secondSwash, 0.0, 1.0) * smoothstep(0.32, 0.70, foamCell) * tidalCov;
+          tidalSurfaceCol = mix(tidalSurfaceCol, vec3(0.95, 0.97, 0.97), shoreFoam * 0.56);
 
           // Blend cleanly into dry land albedo along the 1-texel shoreline mask
           albSrgb = mix(albSrgb, tidalSurfaceCol, tidalCov);
@@ -677,9 +824,22 @@ export function createMultipassPainterlyMaterial(
           isUncoveredWet = (1.0 - subMask) * tidalCov;
         }
 
-        float isFallbackWater = (1.0 - tidalCov) * smoothstep(0.06, 0.16, albSrgb.b - albSrgb.r) * smoothstep(0.32, 0.55, albSrgb.b);
-        float isWater = clamp(max(isSubmergedTidal, isFallbackWater), 0.0, 1.0);
-        float isAnyTidal = max(tidalCov, isFallbackWater);
+        // Subtle natural silt-current tonal variation on Garonne/Dordogne/Estuaire & calm depth sheen on Médoc lakes
+        if (inlandCov > 0.05) {
+          float riverFlow = fbm(mosaicUv * 22.0 + vec2(1.7, -2.3));
+          float siltFine = noise2(mosaicUv * 85.0);
+          if (isSiltyEstuary > 0.5) {
+            // Subtle swirling golden-silt currents along the Garonne & Gironde estuary
+            albSrgb *= 0.94 + 0.12 * riverFlow + 0.03 * (siltFine - 0.5);
+          } else {
+            // Gentle calm deep-freshwater tonal variation on lakes & rivers
+            albSrgb *= 0.96 + 0.08 * riverFlow;
+          }
+        }
+
+        float isFallbackWater = (1.0 - tidalCov) * (1.0 - inlandCov) * smoothstep(0.06, 0.16, albSrgb.b - albSrgb.r) * smoothstep(0.32, 0.55, albSrgb.b);
+        float isWater = clamp(max(max(isSubmergedTidal, inlandCov), isFallbackWater), 0.0, 1.0);
+        float isAnyTidal = max(max(tidalCov, inlandCov), isFallbackWater);
         float isGreen = (1.0 - isAnyTidal) * smoothstep(0.02, 0.10, albSrgb.g - max(albSrgb.r * 0.94, albSrgb.b));
         float isRoofRed = (1.0 - isAnyTidal) * smoothstep(0.12, 0.26, albSrgb.r - albSrgb.b) * smoothstep(0.06, 0.18, albSrgb.r - albSrgb.g);
         float albLuma = dot(albSrgb, vec3(0.299, 0.587, 0.114));
@@ -769,7 +929,11 @@ export function createMultipassPainterlyMaterial(
         // 3. Physical Linear-Space Lighting (Exact 44.8 deg N Solar Astronomy + Crisp Cast Shadows)
         vec3 albLin = srgbToLinear(baseSrgb);
         vec3 sunDirN = normalize(uSunDir);
-        float ndlRaw = dot(N, sunDirN);
+        // Sculpt micro-normal relief on exposed sand ripples & foreshore bars so raking sun catches every sand wave!
+        vec3 Nlit = isUncoveredWet > 0.04
+          ? normalize(N + vec3(foreshoreSlopePerturb.x, 0.0, foreshoreSlopePerturb.y) * isUncoveredWet)
+          : N;
+        float ndlRaw = dot(Nlit, sunDirN);
         float ndlCrisp = clamp(ndlRaw, 0.0, 1.0);
         float ndlWrap  = clamp((ndlRaw + 0.24) / 1.24, 0.0, 1.0);
 
@@ -777,7 +941,7 @@ export function createMultipassPainterlyMaterial(
         float shadowDistNorm = 0.0;
         if (uPackVersion >= 1.5) {
           vec3 cyclesSunDir = normalize(uBakedSunDir);
-          float cyclesNdl = max(0.0, dot(N, cyclesSunDir));
+          float cyclesNdl = max(0.0, dot(Nlit, cyclesSunDir));
           float cyclesVis = cyclesNdl > 0.08 ? clamp(haoRaw.b / cyclesNdl, 0.0, 1.0) : 1.0;
           float cyclesCastShadow = mix(1.0, cyclesVis, clamp(uShadowStrength * 0.94, 0.0, 0.94));
           float sunAlign = smoothstep(0.82, 0.985, dot(sunDirN, cyclesSunDir));
@@ -797,7 +961,7 @@ export function createMultipassPainterlyMaterial(
         vec3 skyLin    = srgbToLinear(uSkyColor);
         vec3 shadowLin = srgbToLinear(uShadowTint);
 
-        float hemiUp = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+        float hemiUp = clamp(Nlit.y * 0.5 + 0.5, 0.0, 1.0);
         vec3 hemiAmb = mix(shadowLin * 0.92, skyLin * 0.94, hemiUp) * (uAmbientPower * 0.76 * aoVal);
         vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.46 : 1.52));
 
@@ -842,17 +1006,23 @@ export function createMultipassPainterlyMaterial(
           float waveLight = (dot(Nw, sunDirN) - dot(vec3(0.0, 1.0, 0.0), sunDirN)) * 0.45;
 
           vec3 skyRefl = mix(skyLin * 0.78, mix(skyLin, sunLin, 0.25), smoothstep(0.15, 0.75, sunDirN.y));
-          vec3 waterOptics = mix(litLin * (1.0 + waveLight * 0.28), skyRefl * (0.68 + 0.32 * castShadow), fresnel * (1.0 - shoreFoam * 0.8));
-          waterOptics += sunLin * (glint * castShadow * (1.0 - shoreFoam));
+          // Silty Garonne/Estuaire reflects sky more softly so its rich golden-ochre sediment stays unmistakably warm & readable!
+          float reflMul = mix(1.0, 0.42, isSiltyEstuary);
+          float glintMul = mix(1.0, 0.58, isSiltyEstuary);
+          vec3 waterOptics = mix(litLin * (1.0 + waveLight * 0.28), skyRefl * (0.68 + 0.32 * castShadow), fresnel * reflMul * (1.0 - shoreFoam * 0.8));
+          waterOptics += sunLin * (glint * glintMul * castShadow * (1.0 - shoreFoam));
           litLin = mix(litLin, waterOptics, isWater);
         }
 
-        // Glistening wet-foreshore sheen on freshly uncovered wet sand & mudflats (dryHeight < 0.42 m)
+        // Glistening mirror-wet foreshore sheen & sky reflections inside trapped tidal puddles and drainage rills
         if (isUncoveredWet > 0.04 && wetFactor > 0.04) {
           vec3 Hwet = normalize(sunDirN + viewDir);
-          float wetSpec = pow(clamp(dot(N, Hwet), 0.0, 1.0), 42.0) * smoothstep(0.12, 0.55, sunDirN.y) * 0.16;
-          float wetFresnel = 0.08 * pow(1.0 - clamp(dot(N, viewDir), 0.0, 1.0), 3.0);
-          litLin += (skyLin * wetFresnel + sunLin * wetSpec * castShadow) * wetFactor * isUncoveredWet;
+          float specTight = mix(38.0, 110.0, puddleMask);
+          float wetSpec = pow(clamp(dot(Nlit, Hwet), 0.0, 1.0), specTight) * smoothstep(0.10, 0.55, sunDirN.y) * mix(0.16, 0.34, puddleMask);
+          float wetFresnel = mix(0.10, 0.28, puddleMask) * pow(1.0 - clamp(dot(Nlit, viewDir), 0.0, 1.0), 2.8);
+          vec3 wetSkyRefl = mix(skyLin * 0.82, mix(skyLin, sunLin, 0.22), smoothstep(0.15, 0.75, sunDirN.y));
+          litLin = mix(litLin, mix(litLin, wetSkyRefl, wetFresnel), wetFactor * isUncoveredWet * (0.55 + 0.45 * puddleMask));
+          litLin += sunLin * wetSpec * castShadow * wetFactor * isUncoveredWet;
         }
 
         // Balanced editorial tone-mapping back to sRGB
@@ -887,7 +1057,7 @@ export function createMultipassPainterlyMaterial(
           float vegInk = treeSilhouette * silInkW * effOutline;
           finalCol = mix(finalCol, inkCol, clamp(archInk, 0.0, 0.65));
           finalCol = mix(finalCol, treeInk, clamp(vegInk, 0.0, 0.38));
-        } else if (uDaMode < 2.5) {
+        } else {
           finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.11, 0.05, zoomT) * uPainterlyStrength;
           vec2 pOff = uTexelSize * mix(1.3, 0.55, zoomT);
           vec3 aR = texture2D(uAlbedoMap, clamp(sampleUv + vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
@@ -898,10 +1068,6 @@ export function createMultipassPainterlyMaterial(
           finalCol = mix(finalCol, finalCol * vec3(0.76, 0.80, 0.90), pool * mix(0.42, 0.24, zoomT));
           finalCol = mix(finalCol, vec3(0.96, 0.94, 0.88), mix(0.12, 0.05, zoomT));
           finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
-        } else {
-          float dith = bayer4(gl_FragCoord.xy * 0.5) - 0.5;
-          finalCol = mix(finalCol, inkCol, crispEdge * 0.34 * effOutline);
-          finalCol = floor(clamp(finalCol, 0.0, 1.0) * 12.0 + 0.5 + dith * 0.42) / 12.0;
         }
 
         // 6. Clean Atmospheric Aerial Perspective

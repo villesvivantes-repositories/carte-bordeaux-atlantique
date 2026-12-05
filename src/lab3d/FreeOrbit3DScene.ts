@@ -18,6 +18,7 @@ import {
   type VectorLayerPackClient,
 } from './ignMultipassSynthesizer';
 import { simplifyFootprintRing, solveArchitecturalRoof } from './architecturalRoofSolver';
+import type { BridgeSpan3D } from './bordeauxBridgeBuilder';
 
 export type CameraProjectionMode = 'persp' | 'ortho';
 export type Navigation3DMode = 'orbit' | 'pan';
@@ -61,6 +62,8 @@ export interface FreeOrbitSceneInit {
   initialProjection: CameraProjectionMode;
   initialNavMode?: Navigation3DMode;
   lighting: FreeOrbitLightingParams;
+  /** Called whenever the user pans across the world so new 512 m tiles can stream in seamlessly */
+  onTargetMoved?: (offsetX: number, offsetZ: number) => void;
 }
 
 const ORIENT_AZ_RAD: Record<MapOrientation, number> = {
@@ -841,11 +844,35 @@ export class FreeOrbit3DScene {
   private cleanupEvents: Array<() => void> = [];
 
   private disposables: Array<{ dispose: () => void }> = [];
+  private currentTrackList: Array<{ dispose: () => void }> = this.disposables;
+  private currentOutlineList: THREE.LineBasicMaterial[] = this.outlineMats;
+  private tileRecords = new Map<
+    string,
+    {
+      group: THREE.Group;
+      disposables: Array<{ dispose: () => void }>;
+      outlineMats: THREE.LineBasicMaterial[];
+      ox: number;
+      oz: number;
+      half: number;
+      sample: (lx: number, lz: number) => number;
+    }
+  >();
+  private sharedMinMnt = 0;
+  private reliefScale = 1.35;
+  private maxAniso = 1;
+  private groundTexSz = 1024;
+  private lastSunDir = new THREE.Vector3(0.45, 0.78, 0.42);
+  private lastLightingParams: FreeOrbitLightingParams | null = null;
+  private onTargetMoved?: (offsetX: number, offsetZ: number) => void;
+  private lastNotifiedCell = '';
+
   private resizeObserver: ResizeObserver;
   private sampleTerrainY: (x: number, z: number) => number = () => 0;
 
   constructor(init: FreeOrbitSceneInit) {
     this.container = init.container;
+    this.onTargetMoved = init.onTargetMoved;
     const tileInputs: FreeOrbitTileInput[] =
       init.tiles && init.tiles.length > 0
         ? init.tiles
@@ -864,6 +891,8 @@ export class FreeOrbit3DScene {
       Math.min(...tileInputs.map((t) => t.dsm.minMnt));
     const sharedMaxMnt = Math.max(...tileInputs.map((t) => t.dsm.maxMnt));
 
+    this.sharedMinMnt = sharedMinMnt;
+    this.reliefScale = init.reliefScale;
     this.spanM = init.mosaicSpanM ?? init.dsm.spanM;
     this.centerY = Math.max(0, (sharedMaxMnt - sharedMinMnt) * 0.35 * init.reliefScale);
     this.projectionMode = init.initialProjection;
@@ -961,66 +990,16 @@ export class FreeOrbit3DScene {
     this.scene.add(this.sunLight.target);
     this.sunLight.target.position.set(0, this.centerY, 0);
 
-    const maxAniso = this.isSoftwareGl ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    const groundTexSz = this.isSoftwareGl ? 1024 : tileInputs.length > 4 ? 1024 : 2048;
-    const terrainSamplers: Array<{
-      ox: number;
-      oz: number;
-      half: number;
-      sample: (lx: number, lz: number) => number;
-    }> = [];
+    this.maxAniso = this.isSoftwareGl ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    this.groundTexSz = this.isSoftwareGl ? 1024 : tileInputs.length > 4 ? 1024 : 2048;
 
     for (const ti of tileInputs) {
-      const grp = new THREE.Group();
-      grp.position.set(ti.offsetX, 0, ti.offsetZ);
-      this.scene.add(grp);
-      this.activeRoot = grp;
-
-      const sampler = this.buildTerrain(
-        ti.dsm,
-        ti.vectors,
-        ti.orthoImg,
-        init.reliefScale,
-        maxAniso,
-        sharedMinMnt,
-        groundTexSz,
-        tileInputs.length === 1,
-      );
-      terrainSamplers.push({
-        ox: ti.offsetX,
-        oz: ti.offsetZ,
-        half: ti.dsm.spanM * 0.5,
-        sample: sampler,
-      });
-
-      const entities = extractSceneEntitiesFor3D({
-        dsm: ti.dsm,
-        vectors: ti.vectors,
-        reliefScale: init.reliefScale,
-        orthoImg: ti.orthoImg,
-        globalMinMnt: sharedMinMnt,
-      });
-      this.buildBuildings(entities.buildings, maxAniso);
-      this.buildPools(entities.pools, maxAniso);
-      this.buildWalls(entities.walls);
-      this.buildTrees(entities.trees);
+      this.mountTile(ti, tileInputs.length === 1);
     }
 
-    this.activeRoot = this.scene;
-    this.sampleTerrainY = (wx: number, wz: number) => {
-      for (const s of terrainSamplers) {
-        const lx = wx - s.ox;
-        const lz = wz - s.oz;
-        if (Math.abs(lx) <= s.half && Math.abs(lz) <= s.half) {
-          return s.sample(lx, lz);
-        }
-      }
-      return terrainSamplers[0]?.sample(wx - terrainSamplers[0].ox, wz - terrainSamplers[0].oz) ?? 0;
-    };
-
-    // Shared archival ground apron beneath all tiles
+    // Shared archival ground apron beneath all tiles (moves smoothly with camera target!)
     const skirtBot = -Math.max(4.5, this.spanM * 0.015);
-    const apronGeo = this.track(new THREE.PlaneGeometry(this.spanM * 14, this.spanM * 14));
+    const apronGeo = this.track(new THREE.PlaneGeometry(this.spanM * 18, this.spanM * 18));
     apronGeo.rotateX(-Math.PI / 2);
     const apronMat = this.track(new THREE.MeshBasicMaterial({ color: '#ddd7cb' }));
     const apron = new THREE.Mesh(apronGeo, apronMat);
@@ -1037,8 +1016,123 @@ export class FreeOrbit3DScene {
   }
 
   private track<T extends { dispose: () => void }>(obj: T): T {
-    this.disposables.push(obj);
+    this.currentTrackList.push(obj);
     return obj;
+  }
+
+  private rebuildGlobalTerrainSampler() {
+    const records = Array.from(this.tileRecords.values());
+    this.sampleTerrainY = (wx: number, wz: number) => {
+      for (const s of records) {
+        const lx = wx - s.ox;
+        const lz = wz - s.oz;
+        if (Math.abs(lx) <= s.half && Math.abs(lz) <= s.half) {
+          return s.sample(lx, lz);
+        }
+      }
+      return records[0]?.sample(wx - records[0].ox, wz - records[0].oz) ?? 0;
+    };
+  }
+
+  private mountTile(ti: FreeOrbitTileInput, includeSkirt: boolean) {
+    if (this.tileRecords.has(ti.id)) return;
+    const grp = new THREE.Group();
+    grp.position.set(ti.offsetX, 0, ti.offsetZ);
+    this.scene.add(grp);
+
+    const tileDisposables: Array<{ dispose: () => void }> = [];
+    const tileOutlines: THREE.LineBasicMaterial[] = [];
+    this.activeRoot = grp;
+    this.currentTrackList = tileDisposables;
+    this.currentOutlineList = tileOutlines;
+
+    const sampler = this.buildTerrain(
+      ti.dsm,
+      ti.vectors,
+      ti.orthoImg,
+      this.reliefScale,
+      this.maxAniso,
+      this.sharedMinMnt,
+      this.groundTexSz,
+      includeSkirt,
+    );
+
+    // CRITICAL: set local terrain sampler BEFORE building foundations so walls anchor cleanly to ground!
+    this.sampleTerrainY = sampler;
+
+    const entities = extractSceneEntitiesFor3D({
+      dsm: ti.dsm,
+      vectors: ti.vectors,
+      reliefScale: this.reliefScale,
+      orthoImg: ti.orthoImg,
+      globalMinMnt: this.sharedMinMnt,
+    });
+    this.buildBuildings(entities.buildings, this.maxAniso);
+    this.buildBridges(entities.bridges);
+    this.buildPools(entities.pools, this.maxAniso);
+    this.buildWalls(entities.walls);
+    this.buildTrees(entities.trees);
+
+    if (this.lastLightingParams) {
+      const op =
+        this.lastLightingParams.daMode === 'ligne-claire'
+          ? 0.36
+          : this.lastLightingParams.daMode === 'aquarelle'
+            ? 0.18
+            : 0.24;
+      for (const m of tileOutlines) m.opacity = op;
+    }
+
+    this.activeRoot = this.scene;
+    this.currentTrackList = this.disposables;
+    this.currentOutlineList = this.outlineMats;
+
+    this.tileRecords.set(ti.id, {
+      group: grp,
+      disposables: tileDisposables,
+      outlineMats: tileOutlines,
+      ox: ti.offsetX,
+      oz: ti.offsetZ,
+      half: ti.dsm.spanM * 0.5,
+      sample: sampler,
+    });
+    this.rebuildGlobalTerrainSampler();
+  }
+
+  public hasTile(id: string): boolean {
+    return this.tileRecords.has(id);
+  }
+
+  public addTile(ti: FreeOrbitTileInput) {
+    if (this.disposed || this.tileRecords.has(ti.id)) return;
+    this.mountTile(ti, false);
+    this.requestRender();
+  }
+
+  public pruneTilesOutside(keepIds: Set<string>) {
+    if (this.disposed) return;
+    let removed = false;
+    for (const [id, rec] of this.tileRecords.entries()) {
+      if (keepIds.has(id)) continue;
+      this.scene.remove(rec.group);
+      for (const d of rec.disposables) {
+        try {
+          d.dispose();
+        } catch {
+          // ignore
+        }
+      }
+      this.tileRecords.delete(id);
+      removed = true;
+    }
+    if (removed) {
+      this.rebuildGlobalTerrainSampler();
+      this.requestRender();
+    }
+  }
+
+  public getTargetOffset(): { x: number; z: number } {
+    return { x: this.controls.target.x, z: this.controls.target.z };
   }
 
   private computeCameraPosForOrientation(orientation: MapOrientation): THREE.Vector3 {
@@ -1173,9 +1267,9 @@ export class FreeOrbit3DScene {
     const roofSlateTones = ['#5d6b7d', '#677689', '#536073'];
 
     const colTmp = new THREE.Color();
-    // Warm subtle terracotta-cream ridge mortar (NOT blinding stark white bars!)
-    const colRidgeTerra = new THREE.Color('#e8ccb4');
-    const colRidgeSlate = new THREE.Color('#7f8c9c');
+    // Refined warm terracotta ridge tile (harmonizes with roof slopes instead of bright white sticks!)
+    const colRidgeTerra = new THREE.Color('#cf8762');
+    const colRidgeSlate = new THREE.Color('#738294');
     const colSoffit = new THREE.Color('#cabca8');
     const colCoping = new THREE.Color('#efe7d8');
     const colInnerWall = new THREE.Color('#c8beb0');
@@ -1268,11 +1362,35 @@ export class FreeOrbit3DScene {
         const ridgeCol = isSlate ? colRidgeSlate : colRidgeTerra;
         const roofBucket = isSlate ? roofSlate : roofTerra;
 
-        // Shared event-driven Straight-Skeleton solver (identical geometry to 4K isometric views!)
-        const solved = solveArchitecturalRoof(b.ring, eaveY, b.ridgeH);
+        // Shared LiDAR-fitted architectural roof solver (identical geometry to 4K isometric views!)
+        const solved = solveArchitecturalRoof(b.ring, eaveY, b.ridgeH, b.roofFit);
         const eaveRing = solved.eaveRing;
         const obb = solved.obb;
         const en = eaveRing.length;
+
+        // Solid gable / shed upper end-walls (pignons) rising cleanly from eaveY up to the roof slopes
+        for (const gw of solved.gableWalls) {
+          if (gw.pts.length < 3) continue;
+          const p0 = gw.pts[0];
+          const edgeBase = Math.max(0.5, Math.hypot(gw.pts[1][0] - p0[0], gw.pts[1][2] - p0[2]));
+          const uxW = (gw.pts[1][0] - p0[0]) / edgeBase;
+          const uzW = (gw.pts[1][2] - p0[2]) / edgeBase;
+          const uvW = (pt: [number, number, number]): [number, number] => [
+            ((pt[0] - p0[0]) * uxW + (pt[2] - p0[2]) * uzW) / bayWidthM,
+            (pt[1] - eaveY) / 3.0,
+          ];
+          for (let k = 1; k + 1 < gw.pts.length; k++) {
+            wallBucket.addTri(
+              gw.pts[0],
+              gw.pts[k + 1],
+              gw.pts[k],
+              uvW(gw.pts[0]),
+              uvW(gw.pts[k + 1]),
+              uvW(gw.pts[k]),
+              colTmp,
+            );
+          }
+        }
 
         // Subtle zinc gutter & eave hairline around overhanging perimeter
         for (let i = 0; i < en; i++) {
@@ -1288,13 +1406,18 @@ export class FreeOrbit3DScene {
           pushInk(eaveRing[i][0], eaveY + 0.01, eaveRing[i][1], eaveRing[j][0], eaveY + 0.01, eaveRing[j][1]);
         }
 
-        // Underside overhang soffit skirt
-        const rawOver = offsetPolygonCcw(b.ring, Math.min(0.42, Math.max(0.20, Math.min(obb.lenU, obb.lenV) * 0.05)));
-        for (let i = 0; i < n; i++) {
-          const j = (i + 1) % n;
+        // Underside overhang soffit skirt using simplified ring (eliminates white needle spikes on acute BD TOPO kinks!)
+        const cleanBase = simplifyFootprintRing(b.ring);
+        const cbn = cleanBase.length;
+        const rawOver = offsetPolygonCcw(
+          cleanBase,
+          Math.min(0.32, Math.max(0.12, Math.min(obb.lenU, obb.lenV) * 0.04)),
+        );
+        for (let i = 0; i < cbn; i++) {
+          const j = (i + 1) % cbn;
           trimStone.addQuad(
-            [b.ring[i][0], eaveY - 0.04, b.ring[i][1]],
-            [b.ring[j][0], eaveY - 0.04, b.ring[j][1]],
+            [cleanBase[i][0], eaveY - 0.04, cleanBase[i][1]],
+            [cleanBase[j][0], eaveY - 0.04, cleanBase[j][1]],
             [rawOver[j][0], eaveY - 0.04, rawOver[j][1]],
             [rawOver[i][0], eaveY - 0.04, rawOver[i][1]],
             [0, 0],
@@ -1305,17 +1428,16 @@ export class FreeOrbit3DScene {
           );
         }
 
-        // Solid ceiling cap under irregular/complex footprints so odd alcoves or wing notches never appear hollow!
+        // Solid ceiling cap under irregular/complex footprints tinted to match roof slope (never hollow grey holes!)
         if (n > 4) {
-          const capRing = simplifyFootprintRing(b.ring);
-          const capPts = capRing.map(([x, z]) => new THREE.Vector2(x, -z));
+          const capPts = cleanBase.map(([x, z]) => new THREE.Vector2(x, -z));
           const capTris = THREE.ShapeUtils.triangulateShape(capPts, []);
-          const capCol = new THREE.Color('#8e96a0');
+          const capCol = roofCol.clone().multiplyScalar(0.84);
           const capY = eaveY - 0.02;
           for (const [ia, ib, ic] of capTris) {
-            const a = capRing[ia];
-            const bPt = capRing[ib];
-            const c = capRing[ic];
+            const a = cleanBase[ia];
+            const bPt = cleanBase[ib];
+            const c = cleanBase[ic];
             const ny = (bPt[1] - a[1]) * (c[0] - a[0]) - (bPt[0] - a[0]) * (c[1] - a[1]);
             const p1 = ny >= 0 ? bPt : c;
             const p2 = ny >= 0 ? c : bPt;
@@ -1382,14 +1504,15 @@ export class FreeOrbit3DScene {
           }
         }
 
-        // Authentic 3D roof trim: muted terracotta-cream faîtage & arêtiers + metallic zinc noues!
+        // Authentic 3D roof trim: refined terracotta/slate faîtage & subtle arêtiers + metallic zinc noues
         for (const e of solved.edges) {
+          const eLen = Math.hypot(e.p1[0] - e.p0[0], e.p1[2] - e.p0[2]);
           if (e.kind === 'ridge') {
-            trimStone.addBeam(e.p0, e.p1, 0.085, 0.03, 0.075, ridgeCol);
+            trimStone.addBeam(e.p0, e.p1, 0.058, 0.025, 0.055, ridgeCol);
           } else if (e.kind === 'valley') {
-            trimZinc.addBeam(e.p0, e.p1, 0.065, 0.02, 0.03, colZinc);
-          } else {
-            trimStone.addBeam(e.p0, e.p1, 0.06, 0.03, 0.052, ridgeCol);
+            trimZinc.addBeam(e.p0, e.p1, 0.055, 0.02, 0.028, colZinc);
+          } else if (eLen >= 0.85) {
+            trimStone.addBeam(e.p0, e.p1, 0.036, 0.02, 0.034, ridgeCol);
           }
         }
 
@@ -1554,7 +1677,7 @@ export class FreeOrbit3DScene {
           opacity: 0.34,
         }),
       );
-      this.outlineMats.push(inkMat);
+      this.currentOutlineList.push(inkMat);
       this.activeRoot.add(new THREE.LineSegments(inkGeo, inkMat));
     }
   }
@@ -1612,6 +1735,159 @@ export class FreeOrbit3DScene {
       mesh.receiveShadow = !this.isSoftwareGl;
       this.activeRoot.add(mesh);
     }
+  }
+
+  private buildBridges(bridges: BridgeSpan3D[]) {
+    if (!bridges || bridges.length === 0) return;
+    const deckBuilder = new TriBuilder();
+    const structBuilder = new TriBuilder();
+    const cableBuilder = new TriBuilder();
+
+    const colAsphalt = new THREE.Color('#666f79');
+    const colAsphaltStone = new THREE.Color('#8c8880');
+    const colConcrete = new THREE.Color('#d6d2c9');
+    const colStone = new THREE.Color('#e2cfa9');
+    const colBrickPierre = new THREE.Color('#cf9872');
+    const colSteel = new THREE.Color('#8e9aa6');
+    const colChabanWhite = new THREE.Color('#f2f4f7');
+    const colChabanTeal = new THREE.Color('#28a498');
+    const colCable = new THREE.Color('#475360');
+    const colGuard = new THREE.Color('#4a5460');
+
+    for (const br of bridges) {
+      const sts = br.stations;
+      if (sts.length < 2) continue;
+      const hw = br.widthM * 0.5;
+      const thick = br.deckThickM;
+      const isStone = br.style === 'pierre' || br.style === 'stone_arch';
+      const flankCol =
+        br.style === 'pierre'
+          ? colBrickPierre
+          : isStone
+            ? colStone
+            : br.style === 'aquitaine'
+              ? colSteel
+              : br.style === 'chaban'
+                ? colChabanWhite
+                : colConcrete;
+      const roadCol = isStone ? colAsphaltStone : colAsphalt;
+
+      // 1. Elevated 3D roadway deck, side fascia, soffit underside & parapets
+      for (let i = 0; i < sts.length - 1; i++) {
+        const a = sts[i];
+        const b = sts[i + 1];
+        const aLT: [number, number, number] = [a.x - a.nx * hw, a.deckY, a.z - a.nz * hw];
+        const aRT: [number, number, number] = [a.x + a.nx * hw, a.deckY, a.z + a.nz * hw];
+        const bRT: [number, number, number] = [b.x + b.nx * hw, b.deckY, b.z + b.nz * hw];
+        const bLT: [number, number, number] = [b.x - b.nx * hw, b.deckY, b.z - b.nz * hw];
+
+        const aLB: [number, number, number] = [a.x - a.nx * hw, a.deckY - thick, a.z - a.nz * hw];
+        const aRB: [number, number, number] = [a.x + a.nx * hw, a.deckY - thick, a.z + a.nz * hw];
+        const bRB: [number, number, number] = [b.x + b.nx * hw, b.deckY - thick, b.z + b.nz * hw];
+        const bLB: [number, number, number] = [b.x - b.nx * hw, b.deckY - thick, b.z - b.nz * hw];
+
+        // Top deck surface
+        deckBuilder.addQuad(aLT, bLT, bRT, aRT, [0, 0], [0, 1], [1, 1], [1, 0], roadCol);
+        // Underside soffit
+        structBuilder.addQuad(aLB, aRB, bRB, bLB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+        // Left & right girder flanks
+        structBuilder.addQuad(aLB, bLB, bLT, aLT, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+        structBuilder.addQuad(aRT, bRT, bRB, aRB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+
+        // Guardrails / stone parapets along both edges
+        for (const s of [-1, 1]) {
+          structBuilder.addBeam(
+            [a.x + a.nx * s * hw, a.deckY + 0.55, a.z + a.nz * s * hw],
+            [b.x + b.nx * s * hw, b.deckY + 0.55, b.z + b.nz * s * hw],
+            isStone ? 0.42 : 0.24,
+            0.55,
+            0.48,
+            isStone ? colStone : colGuard,
+          );
+        }
+      }
+
+      // 2. Bridge Piers descending into the Garonne / ground
+      for (const p of br.piers) {
+        structBuilder.addOrientedBox(
+          p.x,
+          p.z,
+          p.botY,
+          p.topY,
+          p.thickM * 0.5,
+          p.halfW,
+          p.tx,
+          p.tz,
+          isStone ? colStone : colConcrete,
+        );
+      }
+
+      // 3. Monumental Pylons (Pont d'Aquitaine H-frames & Pont Chaban-Delmas vertical-lift towers)
+      for (const py of br.pylons) {
+        if (py.kind === 'aquitaine_h') {
+          for (const s of [-1, 1]) {
+            structBuilder.addOrientedBox(
+              py.x + py.nx * s * py.halfW,
+              py.z + py.nz * s * py.halfW,
+              py.botY,
+              py.topY,
+              1.6,
+              1.6,
+              py.tx,
+              py.tz,
+              colSteel,
+            );
+          }
+          for (const frac of [0.64, 0.82, 0.97]) {
+            const by = py.botY + (py.topY - py.botY) * frac;
+            structBuilder.addBeam(
+              [py.x - py.nx * py.halfW, by, py.z - py.nz * py.halfW],
+              [py.x + py.nx * py.halfW, by, py.z + py.nz * py.halfW],
+              1.3,
+              1.1,
+              1.1,
+              colSteel,
+            );
+          }
+        } else if (py.kind === 'chaban_twin') {
+          for (const s of [-1, 1]) {
+            const lx = py.x + py.nx * s * py.halfW;
+            const lz = py.z + py.nz * s * py.halfW;
+            structBuilder.addOrientedBox(lx, lz, py.botY, py.topY, 2.2, 2.2, py.tx, py.tz, colChabanWhite);
+            structBuilder.addOrientedBox(lx, lz, py.topY - 9.0, py.topY - 5.5, 2.45, 2.45, py.tx, py.tz, colChabanTeal);
+          }
+        }
+      }
+
+      // 4. Suspension main cables & vertical hangers
+      for (const cab of br.cables) {
+        for (let k = 0; k < cab.pts.length - 1; k++) {
+          cableBuilder.addBeam(
+            cab.pts[k],
+            cab.pts[k + 1],
+            cab.radiusM * 1.15,
+            cab.radiusM,
+            cab.radiusM,
+            colCable,
+          );
+        }
+      }
+    }
+
+    const mountBucket = (b: TriBuilder, castShadow: boolean) => {
+      const geo = b.toGeometry();
+      if (!geo) return;
+      this.track(geo);
+      const mat = this.track(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = castShadow && !this.isSoftwareGl;
+      mesh.receiveShadow = !this.isSoftwareGl;
+      this.activeRoot.add(mesh);
+    };
+
+    mountBucket(deckBuilder, true);
+    mountBucket(structBuilder, true);
+    mountBucket(cableBuilder, false);
   }
 
   private buildPools(pools: Scene3DPool[], maxAniso: number) {
@@ -1982,11 +2258,16 @@ export class FreeOrbit3DScene {
   }
 
   public updateLighting(params: FreeOrbitLightingParams) {
+    this.lastLightingParams = params;
+    this.lastSunDir.copy(params.sunDir);
     const sunDist = this.spanM * 1.55;
+    const tx = this.controls.target.x;
+    const tz = this.controls.target.z;
+    this.sunLight.target.position.set(tx, this.centerY, tz);
     this.sunLight.position.set(
-      params.sunDir.x * sunDist,
+      tx + params.sunDir.x * sunDist,
       Math.max(12, params.sunDir.y * sunDist),
-      params.sunDir.z * sunDist,
+      tz + params.sunDir.z * sunDist,
     );
     this.sunLight.color.copy(params.sunColor);
     this.sunLight.intensity = params.sunPower * (1.05 + params.shadowStrength * 0.55);
@@ -1997,8 +2278,14 @@ export class FreeOrbit3DScene {
     this.hemiLight.groundColor.copy(params.shadowTint).lerp(new THREE.Color('#8e96b2'), 0.25);
     this.hemiLight.intensity = 0.58 + params.ambientPower * 0.72 + (1 - params.shadowStrength) * 0.35;
 
+    const lineOp = params.daMode === 'ligne-claire' ? 0.36 : params.daMode === 'aquarelle' ? 0.18 : 0.24;
     for (const mat of this.outlineMats) {
-      mat.opacity = params.daMode === 'ligne-claire' ? 0.36 : params.daMode === 'aquarelle' ? 0.18 : 0.24;
+      mat.opacity = lineOp;
+    }
+    for (const rec of this.tileRecords.values()) {
+      for (const mat of rec.outlineMats) {
+        mat.opacity = lineOp;
+      }
     }
 
     const bgCol = params.mistColor.clone();
@@ -2065,8 +2352,11 @@ export class FreeOrbit3DScene {
   }
 
   public flyToOrientation(orientation: MapOrientation) {
-    const targetPos = this.computeCameraPosForOrientation(orientation);
-    const targetLook = new THREE.Vector3(0, this.centerY, 0);
+    const curX = this.controls.target.x;
+    const curZ = this.controls.target.z;
+    const relPos = this.computeCameraPosForOrientation(orientation);
+    const targetPos = new THREE.Vector3(curX + relPos.x, relPos.y, curZ + relPos.z);
+    const targetLook = new THREE.Vector3(curX, this.centerY, curZ);
 
     if (this.isSoftwareGl) {
       this.activeCamera.position.copy(targetPos);
@@ -2137,9 +2427,10 @@ export class FreeOrbit3DScene {
   }
 
   private clampTargetBounds() {
-    const limitXZ = this.spanM * 0.65;
+    // Allow free exploration across the entire Gironde territory (dynamic 512 m tiles stream around target!)
+    const limitXZ = 48000;
     const minY = -2;
-    const maxY = Math.max(30, this.spanM * 0.3);
+    const maxY = Math.max(45, this.spanM * 0.3);
     const tx = this.controls.target.x;
     const ty = this.controls.target.y;
     const tz = this.controls.target.z;
@@ -2154,6 +2445,27 @@ export class FreeOrbit3DScene {
       this.activeCamera.position.x += dx;
       this.activeCamera.position.y += dy;
       this.activeCamera.position.z += dz;
+    }
+
+    // Keep shadow frustum and background apron centered under the explored sector
+    const sunDist = this.spanM * 1.55;
+    this.sunLight.target.position.set(cx, this.centerY, cz);
+    this.sunLight.position.set(
+      cx + this.lastSunDir.x * sunDist,
+      Math.max(12, this.lastSunDir.y * sunDist),
+      cz + this.lastSunDir.z * sunDist,
+    );
+    if (this.apronMesh) {
+      this.apronMesh.position.x = cx;
+      this.apronMesh.position.z = cz;
+    }
+
+    if (this.onTargetMoved) {
+      const cellKey = `${Math.round(cx / 160)},${Math.round(cz / 160)}`;
+      if (cellKey !== this.lastNotifiedCell) {
+        this.lastNotifiedCell = cellKey;
+        this.onTargetMoved(cx, cz);
+      }
     }
   }
 
@@ -2363,6 +2675,16 @@ export class FreeOrbit3DScene {
     for (const off of this.cleanupEvents) off();
     this.cleanupEvents = [];
     this.controls.dispose();
+    for (const rec of this.tileRecords.values()) {
+      for (const d of rec.disposables) {
+        try {
+          d.dispose();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.tileRecords.clear();
     for (const d of this.disposables) {
       try {
         d.dispose();

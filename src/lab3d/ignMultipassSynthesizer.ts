@@ -1,13 +1,46 @@
 import type { MapOrientation } from '../shared/types';
 import type { MultipassOrientationBitmaps } from './multipassZipLoader';
-import { solveArchitecturalRoof } from './architecturalRoofSolver';
+import { solveArchitecturalRoof, type RoofFitHint } from './architecturalRoofSolver';
+import { fitLidarRoof } from './lidarRoofFitter';
 import { mergeAndDetectPools } from './poolDetector';
+import { extractBridges3D, type BridgeSpan3D } from './bordeauxBridgeBuilder';
+
+export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+export type AnyCanvas2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+export type AnyOrthoImage = HTMLImageElement | ImageBitmap;
+
+function createWorkCanvas(w: number, h: number): AnyCanvas {
+  if (typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  return new OffscreenCanvas(w, h);
+}
+
+function get2dCtx(c: AnyCanvas): AnyCanvas2D {
+  return c.getContext('2d') as AnyCanvas2D;
+}
+
+function getImageWidth(img: AnyOrthoImage | null | undefined): number {
+  if (!img) return 0;
+  return 'naturalWidth' in img ? img.naturalWidth : img.width;
+}
+
+function getImageHeight(img: AnyOrthoImage | null | undefined): number {
+  if (!img) return 0;
+  return 'naturalHeight' in img ? img.naturalHeight : img.height;
+}
 
 export interface VectorLayerPackClient {
+  centerE?: number;
+  centerN?: number;
   buildings: Array<{
     ring: Array<[number, number]>;
     heightM: number;
     roofType: 'terracotta' | 'slate' | 'flat';
+    roofShape?: 'mansard' | 'hipped' | 'gabled' | 'flat' | 'dome';
     wallMat?: 'pierre' | 'brique' | 'bois' | 'enduit' | 'beton';
     era?: 'ancien' | 'entre_deux_guerres' | 'moderne' | 'contemporain';
     floors?: number;
@@ -22,7 +55,30 @@ export interface VectorLayerPackClient {
   }>;
   waterPolygons: Array<{
     ring: Array<[number, number]>;
-    kind: 'bassin' | 'marsh' | 'pond';
+    holes?: Array<Array<[number, number]>>;
+    kind: 'bassin' | 'estuary' | 'lake' | 'river' | 'pond' | 'marsh';
+  }>;
+  landCoverPolygons?: Array<{
+    ring: Array<[number, number]>;
+    holes?: Array<Array<[number, number]>>;
+    kind:
+      | 'urban_dense'
+      | 'urban_suburban'
+      | 'industrial'
+      | 'park'
+      | 'farmland'
+      | 'vineyard'
+      | 'pasture'
+      | 'forest_pine'
+      | 'forest_leafy'
+      | 'forest_mixed'
+      | 'heath'
+      | 'sand_dune'
+      | 'marsh';
+  }>;
+  regionalRoads?: Array<{
+    points: Array<[number, number]>;
+    kind: 'motorway' | 'trunk' | 'primary' | 'secondary';
   }>;
   waterways: Array<{
     points: Array<[number, number]>;
@@ -31,6 +87,9 @@ export interface VectorLayerPackClient {
   roads: Array<{
     points: Array<[number, number]>;
     kind: 'primary' | 'secondary' | 'street' | 'forest_track' | 'cycle_path' | 'stream';
+    isBridge?: boolean;
+    widthM?: number;
+    name?: string;
   }>;
   parcels?: Array<{
     ring: Array<[number, number]>;
@@ -309,8 +368,12 @@ export function offsetPolygonCcw(ring: Array<[number, number]>, deltaM: number):
       out.push([ring[i][0] + nCurr[0] * deltaM, ring[i][1] + nCurr[1] * deltaM]);
     } else {
       const denom = bx * nCurr[0] + bz * nCurr[1];
-      const miter = Math.min(2.1, 1.0 / Math.max(0.38, denom));
-      out.push([ring[i][0] + bx * miter * deltaM, ring[i][1] + bz * miter * deltaM]);
+      if (denom < 0.48) {
+        out.push([ring[i][0] + nCurr[0] * deltaM, ring[i][1] + nCurr[1] * deltaM]);
+      } else {
+        const miter = Math.min(1.55, 1.0 / denom);
+        out.push([ring[i][0] + bx * miter * deltaM, ring[i][1] + bz * miter * deltaM]);
+      }
     }
   }
   return out;
@@ -323,25 +386,27 @@ export function offsetPolygonCcw(ring: Array<[number, number]>, deltaM: number):
  * - Lifts dark baked aerial shadows cleanly into warm sunlit botanical/mineral tones
  * - Synthesizes crisp scale-matched tactile micro-brushwork (directional lawn blades, limestone gravel stipple, brushed earth)
  */
-export function buildPainterlyOrthoCanvas(orthoImg: HTMLImageElement, targetSz: number): HTMLCanvasElement {
+export function buildPainterlyOrthoCanvas(
+  orthoImg: AnyOrthoImage,
+  targetSz: number,
+  spanM = 512,
+): AnyCanvas {
   const sz = Math.max(512, Math.min(2048, targetSz));
-  const c = document.createElement('canvas');
-  c.width = sz;
-  c.height = sz;
-  const ctx = c.getContext('2d')!;
+  const c = createWorkCanvas(sz, sz);
+  const ctx = get2dCtx(c);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // Draw at FULL crisp native resolution (NO blur filter!)
+  // Draw at FULL crisp native resolution
   ctx.drawImage(orthoImg, 0, 0, sz, sz);
 
   const imgData = ctx.getImageData(0, 0, sz, sz);
   const src = new Uint8ClampedArray(imgData.data);
   const d = imgData.data;
 
-  // Fast 256-entry trig LUT for ~40ms 2048x2048 processing
-  const sinLut = new Float32Array(256);
-  for (let k = 0; k < 256; k++) sinLut[k] = Math.sin((k / 256) * Math.PI * 2);
+  const isRegional = spanM >= 2048;
+  const unsharpGain = isRegional ? 0.72 : 0.38;
+  const grainGain = isRegional ? 0.0 : 0.42;
 
   const rowStride = sz * 4;
   for (let y = 0; y < sz; y++) {
@@ -356,82 +421,90 @@ export function buildPainterlyOrthoCanvas(orthoImg: HTMLImageElement, targetSz: 
       const iU = yUp + x * 4;
       const iD = yDn + x * 4;
 
-      // Subtle edge-preserving crisp unsharp contrast (keeps garden paths, beds & borders sharp at miniature scale!)
       const avgR = (src[iL] + src[iR] + src[iU] + src[iD]) * 0.25;
       const avgG = (src[iL + 1] + src[iR + 1] + src[iU + 1] + src[iD + 1]) * 0.25;
       const avgB = (src[iL + 2] + src[iR + 2] + src[iU + 2] + src[iD + 2]) * 0.25;
 
-      let r = src[i] + (src[i] - avgR) * 0.38;
-      let g = src[i + 1] + (src[i + 1] - avgG) * 0.38;
-      let b = src[i + 2] + (src[i + 2] - avgB) * 0.38;
+      // Crisp halo-free unsharp mask (NO blurring on regional ortho so streets, roofs, beaches & marinas stay razor-sharp!)
+      const dR = Math.max(-28, Math.min(28, (src[i] - avgR) * unsharpGain));
+      const dG = Math.max(-28, Math.min(28, (src[i + 1] - avgG) * unsharpGain));
+      const dB = Math.max(-28, Math.min(28, (src[i + 2] - avgB) * unsharpGain));
+      let r = src[i] + dR;
+      let g = src[i + 1] + dG;
+      let b = src[i + 2] + dB;
 
       const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 
-      // 1) Smoothly lift harsh dark aerial shadows (baked tree/building shadows in raw photo) into luminous sunlit ground
+      // 1) Gently lift murky dark aerial shadows (baked pine/building shadows) while preserving crisp contrast
       if (luma < 0.34) {
         const lift = Math.min(1, (0.34 - luma) / 0.30);
-        const liftW = lift * lift * 0.72;
-        r = r * (1 - liftW) + 128 * liftW;
-        g = g * (1 - liftW) + 150 * liftW;
-        b = b * (1 - liftW) + 88 * liftW;
+        const liftW = lift * lift * (isRegional ? 0.44 : 0.72);
+        r = r * (1 - liftW) + 114 * liftW;
+        g = g * (1 - liftW) + 138 * liftW;
+        b = b * (1 - liftW) + 84 * liftW;
       }
 
-      // Fast deterministic crisp micro-grain hash [0..1]
-      const h1 = ((((x * 374761393) ^ (y * 668265263)) * 1274126177) >>> 24) / 255 - 0.5;
-      const h2 = (((((x >> 1) * 1597334677) ^ ((y >> 1) * 3812015801)) * 668265263) >>> 24) / 255 - 0.5;
+      // Gentle clarity & Ligne Claire vibrancy boost on regional orthophoto so towns, pine forests & dunes read crisply
+      if (isRegional) {
+        const mean = (r + g + b) / 3;
+        const satBoost = 1.14;
+        r = mean + (r - mean) * satBoost;
+        g = mean + (g - mean) * satBoost;
+        b = mean + (b - mean) * satBoost;
+      }
 
-      // 2) Material-aware editorial gouache harmonization + scale-matched fine tactile brushwork!
+      // Aperiodic fine micro-grain ONLY at HD zoomed-in scale (ZERO periodic sine waves -> ZERO checkerboard/damier!)
+      const h1 = grainGain > 0 ? (((((x * 374761393) ^ (y * 668265263)) * 1274126177) >>> 24) / 255 - 0.5) * grainGain : 0;
+
+      // 2) Material-aware editorial harmonization (preserves crisp real aerial photo on regional tiles!)
       const isPoolBlue = b > r + 24 && b > g - 6 && luma > 0.28;
+      const isUrbanRoof = isRegional && r > g + 8 && r > b + 16 && luma > 0.24 && luma < 0.74;
       let texDeltaR = 0;
       let texDeltaG = 0;
       let texDeltaB = 0;
 
       if (isPoolBlue) {
-        // Vivid crisp Mediterranean swimming pools & coastal water
-        r = r * 0.70 + 54 * 0.30;
-        g = g * 0.74 + 162 * 0.26;
-        b = b * 0.78 + 184 * 0.22;
-        const rip = sinLut[(x * 3 + y * 9) & 255] * 4.5;
-        texDeltaR = rip * 0.6;
-        texDeltaG = rip;
-        texDeltaB = rip * 1.1;
+        r = r * 0.72 + 54 * 0.28;
+        g = g * 0.76 + 162 * 0.24;
+        b = b * 0.80 + 184 * 0.20;
+      } else if (isUrbanRoof) {
+        // Gently warm real terracotta rooftops in the satellite photo so towns glow cohesively with zoomed-in Ligne Claire!
+        const w = 0.20;
+        r = r * (1 - w) + 214 * w;
+        g = g * (1 - w) + 124 * w;
+        b = b * (1 - w) + 92 * w;
       } else if (g >= r - 4 && g >= b + 4) {
-        // Lawns, gardens, meadows -> luminous botanical gouache + fine directional painted grass-blade strokes!
-        r = r * 0.76 + 132 * 0.24;
-        g = g * 0.76 + 166 * 0.24;
-        b = b * 0.74 + 78 * 0.26;
-        // Long diagonal Matt-DesLauriers grass strokes + fine 1px blade stipple
-        const stroke =
-          sinLut[(x * 2 + y * 5) & 255] * 3.8 +
-          sinLut[(x * 5 - y * 2) & 255] * 2.4;
-        const blades = h1 * 12.0 + h2 * 7.5;
-        texDeltaR = stroke * 0.8 + blades * 0.75;
-        texDeltaG = stroke * 1.05 + blades * 1.05;
-        texDeltaB = stroke * 0.45 + blades * 0.45;
+        // Forests, meadows, lawns -> luminous botanical green
+        const w = isRegional ? 0.10 : 0.24;
+        r = r * (1 - w) + 122 * w;
+        g = g * (1 - w) + 160 * w;
+        b = b * (1 - w) + 76 * w;
+        texDeltaR = h1 * 9.0;
+        texDeltaG = h1 * 12.5;
+        texDeltaB = h1 * 5.5;
       } else if (r > b + 16) {
-        // Warm earth, ochre fields, sandy Landes paths -> sunlit terracotta-sand + fine brushed furrow texture!
-        r = r * 0.78 + 206 * 0.22;
-        g = g * 0.78 + 180 * 0.22;
-        b = b * 0.78 + 128 * 0.22;
-        const furrow = sinLut[(x * 4 + y * 1) & 255] * 4.2;
-        const sandGrain = h1 * 11.0 + h2 * 6.0;
-        texDeltaR = furrow + sandGrain;
-        texDeltaG = furrow * 0.9 + sandGrain * 0.9;
-        texDeltaB = furrow * 0.65 + sandGrain * 0.75;
+        // Warm earth, ochre fields, sandy Landes paths -> sunlit sand/ochre
+        const w = isRegional ? 0.08 : 0.22;
+        r = r * (1 - w) + 210 * w;
+        g = g * (1 - w) + 188 * w;
+        b = b * (1 - w) + 138 * w;
+        texDeltaR = h1 * 10.5;
+        texDeltaG = h1 * 9.5;
+        texDeltaB = h1 * 7.5;
       } else {
-        // Gravel courtyards, limestone drives, terraces -> warm cream stone + crisp fine gravel/mineral pebble stipple!
-        r = r * 0.76 + 216 * 0.24;
-        g = g * 0.76 + 206 * 0.24;
-        b = b * 0.76 + 186 * 0.24;
-        const pebble = h1 * 14.5 + h2 * 6.5;
-        texDeltaR = pebble;
-        texDeltaG = pebble * 0.96;
-        texDeltaB = pebble * 0.90;
+        // Limestone, gravel, urban stone -> crisp warm stone
+        const w = isRegional ? 0.08 : 0.24;
+        r = r * (1 - w) + 218 * w;
+        g = g * (1 - w) + 210 * w;
+        b = b * (1 - w) + 192 * w;
+        texDeltaR = h1 * 12.0;
+        texDeltaG = h1 * 11.5;
+        texDeltaB = h1 * 10.5;
       }
 
-      d[i] = Math.max(22, Math.min(248, Math.round(r + texDeltaR)));
-      d[i + 1] = Math.max(26, Math.min(248, Math.round(g + texDeltaG)));
-      d[i + 2] = Math.max(22, Math.min(244, Math.round(b + texDeltaB)));
+      d[i] = Math.max(20, Math.min(250, Math.round(r + texDeltaR)));
+      d[i + 1] = Math.max(24, Math.min(250, Math.round(g + texDeltaG)));
+      d[i + 2] = Math.max(20, Math.min(246, Math.round(b + texDeltaB)));
     }
   }
   ctx.putImageData(imgData, 0, 0);
@@ -465,7 +538,7 @@ interface CoastalEnvField {
 function buildCoastalEnvironmentField(
   dsm: DecodedDsmPack,
   vectors: VectorLayerPackClient,
-  orthoImg?: HTMLImageElement | null,
+  orthoImg?: AnyOrthoImage | null,
   gridN = 256,
   bathy?: DecodedBathyPack | null,
 ): CoastalEnvField {
@@ -480,11 +553,9 @@ function buildCoastalEnvironmentField(
 
   // 1. Sample orthophoto onto gridN × gridN
   let orthoRgba: Uint8ClampedArray | null = null;
-  if (orthoImg && orthoImg.naturalWidth > 32 && orthoImg.naturalHeight > 32) {
-    const oc = document.createElement('canvas');
-    oc.width = gridN;
-    oc.height = gridN;
-    const octx = oc.getContext('2d');
+  if (orthoImg && getImageWidth(orthoImg) > 32 && getImageHeight(orthoImg) > 32) {
+    const oc = createWorkCanvas(gridN, gridN);
+    const octx = get2dCtx(oc);
     if (octx) {
       octx.drawImage(orthoImg, 0, 0, gridN, gridN);
       orthoRgba = octx.getImageData(0, 0, gridN, gridN).data;
@@ -492,10 +563,8 @@ function buildCoastalEnvironmentField(
   }
 
   // 2. Rasterize vector hints (R = official water, G = buildings/roads/forests that are definitively land)
-  const vc = document.createElement('canvas');
-  vc.width = gridN;
-  vc.height = gridN;
-  const vctx = vc.getContext('2d')!;
+  const vc = createWorkCanvas(gridN, gridN);
+  const vctx = get2dCtx(vc);
   vctx.fillStyle = '#000';
   vctx.fillRect(0, 0, gridN, gridN);
   const toG = (x: number, z: number): [number, number] => [
@@ -540,7 +609,7 @@ function buildCoastalEnvironmentField(
     vctx.stroke();
   }
 
-  // Official water polygons (R channel — overrides forest/marsh edges cleanly)
+  // Official water polygons (R channel — overrides forest/marsh edges cleanly, carving out river islands via evenodd!)
   vctx.fillStyle = 'rgb(255,0,0)';
   for (const wp of vectors.waterPolygons) {
     if (wp.ring.length < 3 || wp.kind === 'marsh') continue;
@@ -551,7 +620,18 @@ function buildCoastalEnvironmentField(
       else vctx.lineTo(gx, gy);
     });
     vctx.closePath();
-    vctx.fill();
+    if (wp.holes) {
+      for (const hole of wp.holes) {
+        if (hole.length < 3) continue;
+        hole.forEach(([x, z], i) => {
+          const [gx, gy] = toG(x, z);
+          if (i === 0) vctx.moveTo(gx, gy);
+          else vctx.lineTo(gx, gy);
+        });
+        vctx.closePath();
+      }
+    }
+    vctx.fill('evenodd');
   }
 
   // Official DDTM 33 Cadastre Ostréicole polygons (B channel -> real parcs à huîtres!)
@@ -630,10 +710,41 @@ function buildCoastalEnvironmentField(
   let bareSandCount = 0;
   let vecLandCount = 0;
 
+  // Strict geographic envelope for the elevation-based coastal ocean/Bassin heuristic:
+  // ONLY true Atlantic Oceanfront (west of Aquitaine dune shoreline) & Bassin d'Arcachon tidal basin!
+  // Inland Gironde polders (Marais de Blanquefort, Presqu'île d'Ambès, Palus de la Garonne/Dordogne) sit at +0.5..+3 m IGN69
+  // behind dikes and MUST NEVER be flooded by flatSea/BFS; inland rivers & lakes come 100% from official IGN BD TOPO polygons!
+  const dsmCenterE = dsm.centerE ?? NaN;
+  const dsmCenterN = dsm.centerN ?? NaN;
+  const hasRealCoords = Number.isFinite(dsmCenterE) && dsmCenterE > 100000 && Number.isFinite(dsmCenterN) && dsmCenterN > 6000000;
+  const isInCoastalSeaZone = (wE: number, wN: number): boolean => {
+    if (!hasRealCoords) return true;
+    const tN = Math.max(0, Math.min(1, (wN - 6381568) / 98304));
+    const atlanticCoastMaxE = 365500 + tN * 8400; // Sanguinet beach ~362k .. Hourtin beach ~371k (+buffer)
+    if (wE <= atlanticCoastMaxE) return true;
+    // Bassin d'Arcachon & eastern salt marshes (Biganos / Audenge / Lanton / Andernos / Arès / Lège)
+    if (wE <= 386800 && wN >= 6394500 && wN <= 6421500) return true;
+    return false;
+  };
+  let tileHasCoastalZone = !hasRealCoords;
+  if (hasRealCoords) {
+    const corners: Array<[number, number]> = [
+      [dsmCenterE - halfM, dsmCenterN - halfM],
+      [dsmCenterE + halfM, dsmCenterN - halfM],
+      [dsmCenterE - halfM, dsmCenterN + halfM],
+      [dsmCenterE + halfM, dsmCenterN + halfM],
+      [dsmCenterE, dsmCenterN],
+    ];
+    tileHasCoastalZone = corners.some(([e, n]) => isInCoastalSeaZone(e, n));
+  }
+
   for (let iz = 0; iz < gridN; iz++) {
     const row = iz * gridN;
+    const worldN = hasRealCoords ? dsmCenterN + halfM - (iz + 0.5) * cellM : 6410000;
     for (let ix = 0; ix < gridN; ix++) {
       const idx = row + ix;
+      const worldE = hasRealCoords ? dsmCenterE - halfM + (ix + 0.5) * cellM : 370000;
+      const allowSeaHeuristic = tileHasCoastalZone && isInCoastalSeaZone(worldE, worldN);
       const mnt = mntSmooth[idx];
       const vi = idx * 4;
       const isVecWater = vecData[vi] > 128;
@@ -662,50 +773,70 @@ function buildCoastalEnvironmentField(
       const minC = Math.min(r, g, b);
       const sat = maxC - minC;
 
-      // Golden / pale Atlantic beach & bare dune sand
+      // Solid pure-white IGN BD ORTHO offshore nodata (e.g. northwest Atlantic Ocean > 5 km off Hourtin/Soulac!)
+      // MUST NEVER be misclassified as bare dune sand!
+      const isOrthoWhiteNoData =
+        orthoRgba !== null && r >= 244 && g >= 244 && b >= 244 && sat <= 6;
+
+      // Golden / pale Atlantic beach & bare dune sand (including bright sunlit crests AND cool shadowed dune sand slopes!)
       const isBareSand =
         orthoRgba !== null &&
-        r > 124 &&
-        g > 104 &&
-        b > 72 &&
-        r - b >= 14 &&
-        r >= g + 2 &&
-        g >= b + 5;
+        !isOrthoWhiteNoData &&
+        ((r > 122 && g > 104 && b > 72 && r - b >= 12 && r >= g + 1 && g >= b + 4) ||
+          (luma > 138 && sat < 26 && r >= g - 3 && g <= r + 4));
 
       // White breaking surf foam right at sea level
       const isSurfFoam =
-        orthoRgba !== null && mnt <= 2.6 && luma > 174 && sat < 30 && !isVecLand;
+        allowSeaHeuristic &&
+        orthoRgba !== null &&
+        !isOrthoWhiteNoData &&
+        mnt <= 2.6 &&
+        luma > 174 &&
+        sat < 30 &&
+        !isVecLand;
 
       // Vivid inland green grass / meadow / sunlit pine canopy (must sit above sea level so emerald ocean shoals never read as grass)
       const isBrightMeadow =
         orthoRgba !== null && mnt > 1.8 && g > r + 14 && g > b + 16 && luma > 84;
 
-      if (isBareSand && !isVecWater) {
+      if (isBareSand && !isVecWater && allowSeaHeuristic) {
         beachMask[idx] = 1;
         bareSandCount++;
       }
 
-      // Real SHOM Litto3D/HOMONIM intertidal & channel extent: any non-land pixel below High Water (+4.35 m ZH)
-      // and physically below +3.2 m IGN69 (strictly preventing ocean/tidal water on top of coastal dunes!)
+      if (!allowSeaHeuristic) {
+        // Strictly inland Gironde (Bordeaux, Blanquefort, Ambès, Médoc, Lac de Lacanau/Hourtin/Cazaux):
+        // NEVER flood low-lying polders; all inland rivers & lakes render crisply from BD TOPO vector polygons in Section 4b!
+        continue;
+      }
+
+      // Real SHOM Litto3D/HOMONIM intertidal & channel extent: any non-land pixel below High Water (+4.40 m ZH)
+      // and physically below +3.4 m IGN69 (includes Atlantic beach wet foreshore sand so ocean tide visibly shifts!)
       const isRealIntertidal =
         bathyZh !== null &&
         !isVecLand &&
         !isBrightMeadow &&
-        mnt <= 3.2 &&
-        (isOysterPark || zZh <= 4.25);
+        mnt <= 3.4 &&
+        (isOysterPark || zZh <= 4.38);
 
-      if (isVecWater || isRealIntertidal) {
+      // Pure offshore Atlantic Ocean where IGN BD ORTHO returns solid white nodata & MNT sits at 0 m
+      const isOffshoreNoDataSea = !isVecLand && isOrthoWhiteNoData && mnt <= 3.0;
+
+      if (isVecWater || isRealIntertidal || isOffshoreNoDataSea) {
         oceanMask[idx] = 1;
         queue[qTail++] = idx;
-      } else if (!isVecLand && !isBareSand && !isBrightMeadow) {
+      } else if (!isVecLand && !isBrightMeadow) {
         // Confirmed flat sea level (Atlantic or Bassin tidal water)
-        const flatSea = mnt <= 1.05;
-        // Open seawater / surf foam that may sit on coarse IGN ocean TIN triangles up to ~4.2 m
+        const flatSea = mnt <= 1.05 && !isBareSand;
+        // Open seawater / surf foam / wet lower Atlantic foreshore up to +2.8 m IGN69
+        const isLowerOceanBeach = isBareSand && mnt <= 2.35;
         const looksSeaOrSurf =
-          mnt <= 4.2 &&
-          (isSurfFoam ||
-            orthoRgba === null ||
-            (r < 152 && g < 162 && (b >= r - 18 || (b >= 42 && g - r < 24))));
+          isLowerOceanBeach ||
+          (!isBareSand &&
+            mnt <= 4.2 &&
+            (isSurfFoam ||
+              orthoRgba === null ||
+              (r < 152 && g < 162 && (b >= r - 18 || (b >= 42 && g - r < 24)))));
         if (looksSeaOrSurf) {
           floodableSea[idx] = 1;
         }
@@ -719,6 +850,7 @@ function buildCoastalEnvironmentField(
 
   // On pure offshore ocean tiles (no buildings/roads/forests and almost no sand) where IGN TIN sits at 1-4 m, seed perimeter
   if (
+    tileHasCoastalZone &&
     vecLandCount < total * 0.004 &&
     bareSandCount < total * 0.02 &&
     dsm.minMnt <= 2.5 &&
@@ -772,10 +904,8 @@ function buildCoastalEnvironmentField(
     if (oceanMask[i]) oceanPxCount++;
   }
 
-  // Treat as stylized ocean/bassin tile even when only a small lake/shore corner crosses the tile border
-  const hasVecWaterPoly = vectors.waterPolygons.some((w) => w.kind !== 'marsh');
-  const hasOcean =
-    oceanPxCount >= Math.round(total * 0.0015) || (hasVecWaterPoly && oceanPxCount >= 12);
+  // Treat as stylized ocean/bassin tile ONLY when genuine coastal Atlantic/Bassin water is present
+  const hasOcean = tileHasCoastalZone && oceanPxCount >= Math.round(total * 0.0015);
   if (!hasOcean) {
     oceanMask.fill(0);
   } else {
@@ -880,8 +1010,8 @@ function buildCoastalEnvironmentField(
       oceanMask.set(tmp);
     }
 
-    // Fast 2-pass Chamfer Euclidean distance transform for narrow, clean shoreline gradient (0..32 m)
-    const MAX_D = 36;
+    // Fast 2-pass Chamfer Euclidean distance transform for realistic nearshore ocean slope (0..380 m)
+    const MAX_D = Math.max(240, cellM * 5.0);
     const diagM = cellM * 1.4142;
     for (let i = 0; i < total; i++) {
       shoreDistM[i] = oceanMask[i] ? MAX_D : 0;
@@ -964,20 +1094,19 @@ function buildStylizedOceanCanvases(
   env: CoastalEnvField,
   dsm: DecodedDsmPack,
   smoothMnt?: Float32Array,
+  smoothN = 256,
   minMntRef = 0,
   reliefScale = 1,
   maxElevSpan = 40,
   shadowTerrainMul = 1,
-): { albCanvas: HTMLCanvasElement; haoCanvas: HTMLCanvasElement; nrmCanvas: HTMLCanvasElement } {
+): { albCanvas: AnyCanvas; haoCanvas: AnyCanvas; nrmCanvas: AnyCanvas } {
   const n = env.gridN;
-  const albCanvas = document.createElement('canvas');
-  const haoCanvas = document.createElement('canvas');
-  const nrmCanvas = document.createElement('canvas');
-  albCanvas.width = haoCanvas.width = nrmCanvas.width = n;
-  albCanvas.height = haoCanvas.height = nrmCanvas.height = n;
-  const aCtx = albCanvas.getContext('2d')!;
-  const hCtx = haoCanvas.getContext('2d')!;
-  const nCtx = nrmCanvas.getContext('2d')!;
+  const albCanvas = createWorkCanvas(n, n);
+  const haoCanvas = createWorkCanvas(n, n);
+  const nrmCanvas = createWorkCanvas(n, n);
+  const aCtx = get2dCtx(albCanvas);
+  const hCtx = get2dCtx(haoCanvas);
+  const nCtx = get2dCtx(nrmCanvas);
   const aImg = aCtx.createImageData(n, n);
   const hImg = hCtx.createImageData(n, n);
   const nImg = nCtx.createImageData(n, n);
@@ -985,68 +1114,122 @@ function buildStylizedOceanCanvases(
   const hD = hImg.data;
   const nD = nImg.data;
 
-  void dsm.spanM;
-  const bathyZh = env.bathyZh;
+  const spanM = dsm.spanM;
+  const halfM = spanM * 0.5;
+  const cellM = spanM / n;
 
-  for (let i = 0; i < n * n; i++) {
-    if (!env.oceanMask[i]) continue;
-    const sd = env.shoreDistM[i];
-    const isOyster = env.oysterMask[i] === 1;
-
-    // Determine physical topo-bathymetric elevation zZh (meters above Zéro Hydrographique)
-    let zZh: number;
-    if (bathyZh) {
-      zZh = bathyZh[i];
-    } else {
-      // Outside Arcachon bathymetry envelope: smooth fallback sloping from +3.4 m at shoreline to -0.4 m offshore
-      const shoreFactor = Math.max(0, Math.min(1, 1 - sd / 34.0));
-      zZh = -0.4 + shoreFactor * shoreFactor * 3.8;
+  // Light 3×3 Gaussian smoothing of zZh before quantization eliminates blocky diagonal stair-steps on Banc d'Arguin & Pilat!
+  let bathyZh = env.bathyZh;
+  if (bathyZh) {
+    const sm = new Float32Array(n * n);
+    sm.set(bathyZh);
+    for (let iz = 1; iz < n - 1; iz++) {
+      const row = iz * n;
+      for (let ix = 1; ix < n - 1; ix++) {
+        const k = row + ix;
+        sm[k] =
+          (bathyZh[k] * 4 +
+            bathyZh[k - 1] +
+            bathyZh[k + 1] +
+            bathyZh[k - n] +
+            bathyZh[k + n] +
+            0.5 * (bathyZh[k - n - 1] + bathyZh[k - n + 1] + bathyZh[k + n - 1] + bathyZh[k + n + 1])) /
+          10;
+      }
     }
+    bathyZh = sm;
+  }
 
-    // Calm cerulean base water color (#4f95b8) with silky upper-foreshore alpha feather into dry upper beach
-    const r = 79;
-    const g = 149;
-    const b = 184;
-    let alpha = 255;
-    if (bathyZh) {
-      if (zZh > 3.95) {
-        const f = Math.max(0, Math.min(1, (4.45 - zZh) / 0.5));
+  for (let iz = 0; iz < n; iz++) {
+    const wz = -halfM + (iz + 0.5) * cellM;
+    const row = iz * n;
+    for (let ix = 0; ix < n; ix++) {
+      const i = row + ix;
+      if (!env.oceanMask[i]) continue;
+      const wx = -halfM + (ix + 0.5) * cellM;
+      const sd = env.shoreDistM[i];
+      const isOyster = env.oysterMask[i] === 1;
+
+      // Determine physical topo-bathymetric elevation zZh (meters above Zéro Hydrographique)
+      // Range encoded in heightAo.b [20..78] spans +4.6 m ZH (high spring beach) down to -3.4 m ZH (deep Atlantic ocean)!
+      let zZh: number;
+      if (bathyZh) {
+        zZh = bathyZh[i];
+      } else {
+        // Fallback when outside SHOM raster: blend real IGN LiDAR HD MNT (+1.98 m ZH datum) on intertidal foreshore
+        // with smooth Aquitaine beach-to-ocean offshore slope so water levels never abruptly plunge to -3.4 m at a tile edge!
+        const mntHere = sampleGrid(dsm.mnt, dsm.size, spanM, wx, wz);
+        const shelfSpan = Math.max(220, cellM * 4.2);
+        const shoreFactor = Math.max(0, Math.min(1, 1 - sd / shelfSpan));
+        const slopeEst = -3.4 + shoreFactor * shoreFactor * 7.4;
+        if (Number.isFinite(mntHere) && mntHere > 0.15 && mntHere < 4.0) {
+          zZh = Math.max(slopeEst, Math.min(4.6, mntHere + 1.98));
+        } else {
+          zZh = slopeEst;
+        }
+      }
+
+      // Encode ultra-fine piecewise intertidal Z_ZH into albedo.g (2.4 cm resolution over +4.60 m .. -0.20 m ZH!)
+      // while keeping unmistakable marine-blue signature (r=42, b=192 -> b-r = +0.59) so walls/trees never trigger water decoding!
+      let gEnc: number;
+      if (zZh >= -0.2) {
+        const tHi = Math.max(0, Math.min(1, (4.6 - zZh) / 4.8));
+        gEnc = Math.round(tHi * 200);
+      } else {
+        const tLo = Math.max(0, Math.min(1, (-0.2 - zZh) / 5.5));
+        gEnc = 200 + Math.round(tLo * 55);
+      }
+      const r = 42;
+      const g = Math.max(0, Math.min(255, gEnc));
+      const b = 192;
+      let alpha = 255;
+      if (bathyZh) {
+        if (zZh > 4.10) {
+          const f = Math.max(0, Math.min(1, (4.55 - zZh) / 0.45));
+          alpha = Math.round(f * f * (3 - 2 * f) * 255);
+        }
+      } else if (sd < Math.max(6.0, cellM)) {
+        const f = sd / Math.max(6.0, cellM);
         alpha = Math.round(f * f * (3 - 2 * f) * 255);
       }
-    } else if (sd < 5.0) {
-      const f = sd / 5.0;
-      alpha = Math.round(f * f * (3 - 2 * f) * 255);
+
+      const p = i * 4;
+      aD[p] = r;
+      aD[p + 1] = g;
+      aD[p + 2] = b;
+      aD[p + 3] = alpha;
+
+      // Encode actual local surface elevation + exact Z_ZH bathymetry (inverted so high shore is close to 20, deep ocean is 78!)
+      const mntSmoothHere = smoothMnt
+        ? n === smoothN
+          ? smoothMnt[i]
+          : sampleGrid(smoothMnt, smoothN, spanM, wx, wz)
+        : minMntRef;
+      const ym = Math.max(0, mntSmoothHere - minMntRef) * reliefScale;
+      const hByte = Math.max(2, Math.min(255, Math.round(((ym * shadowTerrainMul) / maxElevSpan) * 255)));
+
+      // Real DDTM 33 oyster tables only sit in the intertidal zone (> -0.6 m ZH), never in deep shipping channels like Passe Sud!
+      const isActiveOyster = isOyster && zZh > -0.6;
+      let depthB: number;
+      if (isActiveOyster) {
+        const tNorm = Math.max(0, Math.min(1, (4.0 - zZh) / 4.2));
+        depthB = 84 + Math.round(tNorm * 30); // [84..114]: 84 = +4.0m ZH, 114 = -0.2m ZH
+      } else {
+        const tNorm = Math.max(0, Math.min(1, (4.6 - zZh) / 8.0));
+        depthB = 20 + Math.round(tNorm * 58); // [20..78]: 20 = +4.6m ZH, 78 = -3.4m ZH deep Atlantic ocean
+      }
+
+      hD[p] = hByte;
+      hD[p + 1] = 250;
+      hD[p + 2] = depthB;
+      hD[p + 3] = alpha > 24 ? 255 : 0;
+
+      // Flat calm water normal (+Y upward)
+      nD[p] = 128;
+      nD[p + 1] = 255;
+      nD[p + 2] = 128;
+      nD[p + 3] = alpha;
     }
-
-    const p = i * 4;
-    aD[p] = r;
-    aD[p + 1] = g;
-    aD[p + 2] = b;
-    aD[p + 3] = alpha;
-
-    // Encode actual local surface elevation + exact Z_ZH bathymetry (inverted so high shore is close to 20, deep is 78!)
-    const ym = smoothMnt ? Math.max(0, smoothMnt[i] - minMntRef) * reliefScale : 0;
-    const hByte = Math.max(2, Math.min(255, Math.round(((ym * shadowTerrainMul) / maxElevSpan) * 255)));
-
-    let depthB: number;
-    if (isOyster) {
-      const tNorm = Math.max(0, Math.min(1, (4.0 - zZh) / 4.2));
-      depthB = 84 + Math.round(tNorm * 30); // [84..114]: 84 = +4.0m ZH, 114 = -0.2m ZH
-    } else {
-      const tNorm = Math.max(0, Math.min(1, (4.6 - zZh) / 5.0));
-      depthB = 20 + Math.round(tNorm * 58); // [20..78]: 20 = +4.6m ZH, 78 = -0.4m ZH deep channel
-    }
-
-    hD[p] = hByte;
-    hD[p + 1] = 250;
-    hD[p + 2] = depthB;
-    hD[p + 3] = alpha > 24 ? 255 : 0;
-
-    // Flat calm water normal (+Y upward)
-    nD[p] = 128;
-    nD[p + 1] = 255;
-    nD[p + 2] = 128;
-    nD[p + 3] = alpha;
   }
 
   aCtx.putImageData(aImg, 0, 0);
@@ -1063,13 +1246,25 @@ function buildStylizedOceanCanvases(
  * - True 1:1 building scale + nested-building cleanup + exact front-to-back building depth sorting
  * - True IGN LiDAR HD CHM (mns - mnt) canopy reconstruction with natural hand-painted Pin maritime & Feuillus crowns
  */
+interface SharedTilePrepCache {
+  smoothMnt: Float32Array;
+  terrainAlb: AnyCanvas;
+  terrainNrm: AnyCanvas;
+  terrainHao: AnyCanvas;
+  coastalEnv: CoastalEnvField;
+  paintedOrtho: AnyCanvas | null;
+  oceanPasses: { albCanvas: AnyCanvas; haoCanvas: AnyCanvas; nrmCanvas: AnyCanvas } | null;
+}
+
+const SHARED_TILE_PREP_CACHE = new WeakMap<DecodedDsmPack, Map<string, SharedTilePrepCache>>();
+
 export function synthesizeIgnVectorMultipass(params: {
   dsm: DecodedDsmPack;
   vectors: VectorLayerPackClient;
   orientation: MapOrientation;
   reliefScale: number;
   canvasSize?: number;
-  orthoImg?: HTMLImageElement | null;
+  orthoImg?: AnyOrthoImage | null;
   bathy?: DecodedBathyPack | null;
   globalMinMnt?: number;
   globalMaxElevSpan?: number;
@@ -1110,7 +1305,104 @@ export function synthesizeIgnVectorMultipass(params: {
 
   const depthOf = (x: number, z: number) => x * fx + z * fz;
   const smoothN = 256;
-  const smoothMnt = buildSmoothMntGrid(dsm.mnt, dsm.size, smoothN);
+  const orthoW = getImageWidth(orthoImg);
+  const orthoH = getImageHeight(orthoImg);
+  const hasOrtho = Boolean(orthoImg && orthoW > 32 && orthoH > 32);
+  const coastalGridN = spanM <= 600 && px >= 1536 ? 512 : 384;
+  const orthoTargetSz = hasOrtho && orthoImg
+    ? px >= 1280
+      ? Math.min(2048, Math.max(1024, orthoW))
+      : Math.min(1024, orthoW)
+    : 0;
+  // In multi-tile mosaics, encode pure above-ground heights (buildings & trees) in heightAo.r while terrain relief
+  // is shaded continuously across tile seams by terrainNrm! Eliminates razor-sharp tile-clipped shadows on the 106 m Dune du Pilat.
+  const shadowTerrainMul = clipPadM > 0 ? 0.0 : 1.0;
+
+  let prepMap = SHARED_TILE_PREP_CACHE.get(dsm);
+  if (!prepMap) {
+    prepMap = new Map();
+    SHARED_TILE_PREP_CACHE.set(dsm, prepMap);
+  }
+  const prepKey = `${coastalGridN}|${orthoTargetSz}|${reliefScale}|${minMntRef}|${maxElevSpan}|${shadowTerrainMul}|${bathy?.hasBathy ? 1 : 0}|${hasOrtho ? 1 : 0}`;
+  let sharedPrep = prepMap.get(prepKey);
+  if (!sharedPrep) {
+    const smMnt = buildSmoothMntGrid(dsm.mnt, dsm.size, smoothN);
+    const tAlb = createWorkCanvas(smoothN, smoothN);
+    const tNrm = createWorkCanvas(smoothN, smoothN);
+    const tHao = createWorkCanvas(smoothN, smoothN);
+    const taCtx = get2dCtx(tAlb);
+    const tnCtx = get2dCtx(tNrm);
+    const thCtx = get2dCtx(tHao);
+    const aImg = taCtx.createImageData(smoothN, smoothN);
+    const nImg = tnCtx.createImageData(smoothN, smoothN);
+    const hImg = thCtx.createImageData(smoothN, smoothN);
+    const aD = aImg.data;
+    const nD = nImg.data;
+    const hD = hImg.data;
+    const elevRange = clipPadM > 0 ? Math.max(24, maxElevSpan) : Math.max(6, (dsm.maxMnt - dsm.minMnt) * reliefScale);
+    const cellM = spanM / (smoothN - 1);
+    // Refined, subtle topographic relief gain so the crisp orthophoto stays clean while Dune du Pilat & valleys read gracefully
+    const normalGain = spanM >= 12000 ? 2.6 : spanM >= 2048 ? 1.8 : 1.45;
+    const tapR = spanM >= 12000 ? 3 : 2;
+    for (let iz = 0; iz < smoothN; iz++) {
+      const zUp = Math.max(0, iz - tapR);
+      const zDn = Math.min(smoothN - 1, iz + tapR);
+      const dzM = Math.max(cellM, (zDn - zUp) * cellM);
+      const row = iz * smoothN;
+      // Soften normal slightly in the outer 2 pixels of multi-tile mosaics so tile borders never show a crease
+      const edgeDistZ = Math.min(iz, smoothN - 1 - iz);
+      for (let ix = 0; ix < smoothN; ix++) {
+        const xL = Math.max(0, ix - tapR);
+        const xR = Math.min(smoothN - 1, ix + tapR);
+        const dxM = Math.max(cellM, (xR - xL) * cellM);
+        const edgeDist = Math.min(edgeDistZ, ix, smoothN - 1 - ix);
+        const edgeFade = spanM >= 2048 && edgeDist < 3 ? 0.55 + (edgeDist / 3) * 0.45 : 1.0;
+        const ym = Math.max(0, smMnt[row + ix] - minMntRef) * reliefScale;
+        const hL = smMnt[row + xL] * reliefScale;
+        const hR = smMnt[row + xR] * reliefScale;
+        const hU = smMnt[zUp * smoothN + ix] * reliefScale;
+        const hDn = smMnt[zDn * smoothN + ix] * reliefScale;
+        const nxRaw = -((hR - hL) / dxM) * normalGain * edgeFade;
+        const nzRaw = -((hDn - hU) / dzM) * normalGain * edgeFade;
+        const nLen = Math.hypot(nxRaw, 1.0, nzRaw) || 1;
+        const elevT = Math.min(1, ym / elevRange);
+        const p = (row + ix) * 4;
+        aD[p] = Math.round(134 + elevT * 24);
+        aD[p + 1] = Math.round(166 + elevT * 18);
+        aD[p + 2] = Math.round(78 + elevT * 14);
+        aD[p + 3] = 255;
+        nD[p] = Math.round(((nxRaw / nLen) * 0.5 + 0.5) * 255);
+        nD[p + 1] = Math.round(((1.0 / nLen) * 0.5 + 0.5) * 255);
+        nD[p + 2] = Math.round(((nzRaw / nLen) * 0.5 + 0.5) * 255);
+        nD[p + 3] = 255;
+        hD[p] = Math.max(2, Math.min(255, Math.round(((ym * shadowTerrainMul) / maxElevSpan) * 255)));
+        hD[p + 1] = 244;
+        hD[p + 2] = 0;
+        hD[p + 3] = 255;
+      }
+    }
+    taCtx.putImageData(aImg, 0, 0);
+    tnCtx.putImageData(nImg, 0, 0);
+    thCtx.putImageData(hImg, 0, 0);
+
+    const cEnv = buildCoastalEnvironmentField(dsm, vectors, orthoImg, coastalGridN, bathy);
+    const pOrtho = hasOrtho && orthoImg ? buildPainterlyOrthoCanvas(orthoImg, orthoTargetSz, spanM) : null;
+    const oPasses = cEnv.hasOcean
+      ? buildStylizedOceanCanvases(cEnv, dsm, smMnt, smoothN, minMntRef, reliefScale, maxElevSpan, shadowTerrainMul)
+      : null;
+
+    sharedPrep = {
+      smoothMnt: smMnt,
+      terrainAlb: tAlb,
+      terrainNrm: tNrm,
+      terrainHao: tHao,
+      coastalEnv: cEnv,
+      paintedOrtho: pOrtho,
+      oceanPasses: oPasses,
+    };
+    prepMap.set(prepKey, sharedPrep);
+  }
+  const smoothMnt = sharedPrep.smoothMnt;
   const sampleMntY = (x: number, z: number) => {
     const smoothH = sampleGrid(smoothMnt, smoothN, spanM, x, z);
     if (clipPadM <= 0) {
@@ -1125,27 +1417,28 @@ export function synthesizeIgnVectorMultipass(params: {
   };
   // In multi-tile mosaics, damp macro MNT slope in heightAo.r so distant hills/dunes never cast tile-wide shadows
   // that clip sharply at tile borders, while keeping buildings & trees at 100% true 1:1 height above local ground!
-  const shadowTerrainMul = clipPadM > 0 ? 0.25 : 1.0;
   const encodeShadowHByte = (groundY: number, aboveGroundM: number, minByte = 2) =>
     Math.max(
       minByte,
       Math.min(255, Math.round(((groundY * shadowTerrainMul + aboveGroundM) / maxElevSpan) * 255)),
     );
 
-  const mkCanvas = () => {
-    const c = document.createElement('canvas');
-    c.width = px;
-    c.height = px;
-    return c;
-  };
+  // Half-resolution normal & height/AO passes for 2K/4K tiles halve VRAM & GPU upload cost with full 2K/4K albedo crispness!
+  const auxPx = px >= 2048 ? Math.round(px * 0.5) : px;
+  const auxScale = auxPx / px;
 
-  const albedoCanvas = mkCanvas();
-  const normalCanvas = mkCanvas();
-  const heightAoCanvas = mkCanvas();
+  const albedoCanvas = createWorkCanvas(px, px);
+  const normalCanvas = createWorkCanvas(auxPx, auxPx);
+  const heightAoCanvas = createWorkCanvas(auxPx, auxPx);
 
-  const aCtx = albedoCanvas.getContext('2d')!;
-  const nCtx = normalCanvas.getContext('2d')!;
-  const hCtx = heightAoCanvas.getContext('2d')!;
+  const aCtx = get2dCtx(albedoCanvas);
+  const nCtx = get2dCtx(normalCanvas);
+  const hCtx = get2dCtx(heightAoCanvas);
+
+  if (auxScale !== 1) {
+    nCtx.scale(auxScale, auxScale);
+    hCtx.scale(auxScale, auxScale);
+  }
 
   const INK = '#241e1b';
   const INK_SOFT = 'rgba(36, 30, 27, 0.52)';
@@ -1160,12 +1453,13 @@ export function synthesizeIgnVectorMultipass(params: {
   aCtx.fillRect(0, 0, px, px);
   nCtx.fillStyle = 'rgb(128,255,128)';
   nCtx.fillRect(0, 0, px, px);
-  // Outside tile diamond: AO = 0 (clean exact empty-pixel mask for zero-seam multi-tile compositing!)
-  hCtx.fillStyle = 'rgb(0,0,0)';
+  // Outside tile diamond: AO = 0 in ISO (clean empty-pixel mask); in PLAN multi-tile mode, shader clips strictly at [0.0296..0.9704],
+  // so filling the outer 15m gutter with valid ground height/AO (rgb(2,244,0)) lets +18m buffer buildings cast continuous shadows across seams!
+  hCtx.fillStyle = isPlan && clipPadM > 0 ? 'rgb(2,244,0)' : 'rgb(0,0,0)';
   hCtx.fillRect(0, 0, px, px);
 
   // Follow the real 3D MNT profile along all 4 sides (16 segments/side) so hills & dunes align seamlessly across tiles!
-  const clipDiamond = (ctx: CanvasRenderingContext2D, padOverride = clipPadM) => {
+  const clipDiamond = (ctx: AnyCanvas2D, padOverride = clipPadM) => {
     const edge = halfM + padOverride;
     const segs = clipPadM > 0 ? 16 : 1;
     ctx.beginPath();
@@ -1189,8 +1483,8 @@ export function synthesizeIgnVectorMultipass(params: {
   // Subdivided 3D-aligned triangle mesh projector with EXACT 1:1 world-to-UV registration inside [-halfM..+halfM]!
   // Any outer padding strip (+padM) edge-clamps the outermost 0.5 px of `src` so orthophotos & vectors NEVER stretch or shift!
   const projectTexturedMesh = (
-    dst: CanvasRenderingContext2D,
-    src: HTMLCanvasElement,
+    dst: AnyCanvas2D,
+    src: AnyCanvas,
     padM: number,
     clipPadForPass: number,
     subdiv: number,
@@ -1286,6 +1580,7 @@ export function synthesizeIgnVectorMultipass(params: {
         const p01 = r1[ix];
         const p11 = r1[ix + 1];
 
+        const ds = dst.canvas.width / px;
         // Triangle 1: (p00, p10, p01)
         dst.save();
         expandTri(p00, p10, p01, 0.75);
@@ -1294,7 +1589,14 @@ export function synthesizeIgnVectorMultipass(params: {
         const b1 = (p10[1] - p00[1]) / du;
         const c1 = (p01[0] - p00[0]) / dv;
         const d1 = (p01[1] - p00[1]) / dv;
-        dst.setTransform(a1, b1, c1, d1, p00[0] - a1 * u0 - c1 * v0, p00[1] - b1 * u0 - d1 * v0);
+        dst.setTransform(
+          a1 * ds,
+          b1 * ds,
+          c1 * ds,
+          d1 * ds,
+          (p00[0] - a1 * u0 - c1 * v0) * ds,
+          (p00[1] - b1 * u0 - d1 * v0) * ds,
+        );
         dst.drawImage(src, 0, 0);
         dst.restore();
 
@@ -1306,7 +1608,14 @@ export function synthesizeIgnVectorMultipass(params: {
         const b2 = (p11[1] - p01[1]) / du;
         const c2 = (p11[0] - p10[0]) / dv;
         const d2 = (p11[1] - p10[1]) / dv;
-        dst.setTransform(a2, b2, c2, d2, p11[0] - a2 * u1 - c2 * v1, p11[1] - b2 * u1 - d2 * v1);
+        dst.setTransform(
+          a2 * ds,
+          b2 * ds,
+          c2 * ds,
+          d2 * ds,
+          (p11[0] - a2 * u1 - c2 * v1) * ds,
+          (p11[1] - b2 * u1 - d2 * v1) * ds,
+        );
         dst.drawImage(src, 0, 0);
         dst.restore();
       }
@@ -1314,97 +1623,24 @@ export function synthesizeIgnVectorMultipass(params: {
     dst.restore();
   };
 
-  // For multi-tile mode, albedo/normal extend +2.0 m BEYOND the tight heightAo mask clip so bilinear filtering NEVER touches #000!
+  // For multi-tile mode, albedo/normal extend +4.5 m BEYOND the tight heightAo mask clip, and terrainSubdiv=16
+  // matches clipDiamond segs=16 EXACTLY so steep 106 m dunes never expose dotted 1-px chord gaps along tile seams!
   const terrainMaskPadM = clipPadM > 0 ? Math.max(1.4, clipPadM) : 0;
-  const terrainColorPadM = clipPadM > 0 ? terrainMaskPadM + 2.0 : 0;
-  const terrainSubdiv = isPlan ? 1 : clipPadM > 0 ? 12 : 1;
+  const terrainColorPadM = clipPadM > 0 ? terrainMaskPadM + 4.5 : 0;
+  const terrainSubdiv = isPlan ? 1 : clipPadM > 0 ? 16 : 1;
 
-  // 1. SILKY SMOOTH CONTINUOUS MNT TERRAIN BASE (256x256 Gaussian-smoothed height & normal textures — ZERO square tiles!)
-  const drawTerrainSmooth = () => {
-    const tAlb = document.createElement('canvas');
-    const tNrm = document.createElement('canvas');
-    const tHao = document.createElement('canvas');
-    tAlb.width = tNrm.width = tHao.width = smoothN;
-    tAlb.height = tNrm.height = tHao.height = smoothN;
-    const taCtx = tAlb.getContext('2d')!;
-    const tnCtx = tNrm.getContext('2d')!;
-    const thCtx = tHao.getContext('2d')!;
-
-    const aImg = taCtx.createImageData(smoothN, smoothN);
-    const nImg = tnCtx.createImageData(smoothN, smoothN);
-    const hImg = thCtx.createImageData(smoothN, smoothN);
-    const aD = aImg.data;
-    const nD = nImg.data;
-    const hD = hImg.data;
-
-    // Shared elevation tonal range across tiles so adjacent tiles never shift base green shade
-    const elevRange = clipPadM > 0 ? Math.max(24, maxElevSpan) : Math.max(6, (dsm.maxMnt - dsm.minMnt) * reliefScale);
-    const cellM = spanM / (smoothN - 1);
-    const normalGain = 1.45; // Sculptural smooth relief without harsh contrast
-
-    for (let iz = 0; iz < smoothN; iz++) {
-      const zUp = Math.max(0, iz - 2);
-      const zDn = Math.min(smoothN - 1, iz + 2);
-      const dzM = Math.max(cellM, (zDn - zUp) * cellM);
-      const row = iz * smoothN;
-      for (let ix = 0; ix < smoothN; ix++) {
-        const xL = Math.max(0, ix - 2);
-        const xR = Math.min(smoothN - 1, ix + 2);
-        const dxM = Math.max(cellM, (xR - xL) * cellM);
-
-        const ym = Math.max(0, smoothMnt[row + ix] - minMntRef) * reliefScale;
-        const hL = smoothMnt[row + xL] * reliefScale;
-        const hR = smoothMnt[row + xR] * reliefScale;
-        const hU = smoothMnt[zUp * smoothN + ix] * reliefScale;
-        const hDn = smoothMnt[zDn * smoothN + ix] * reliefScale;
-
-        const nxRaw = -((hR - hL) / dxM) * normalGain;
-        const nzRaw = -((hDn - hU) / dzM) * normalGain;
-        const nLen = Math.hypot(nxRaw, 1.0, nzRaw) || 1;
-
-        const elevT = Math.min(1, ym / elevRange);
-        const p = (row + ix) * 4;
-        aD[p] = Math.round(134 + elevT * 24);
-        aD[p + 1] = Math.round(166 + elevT * 18);
-        aD[p + 2] = Math.round(78 + elevT * 14);
-        aD[p + 3] = 255;
-
-        nD[p] = Math.round(((nxRaw / nLen) * 0.5 + 0.5) * 255);
-        nD[p + 1] = Math.round(((1.0 / nLen) * 0.5 + 0.5) * 255);
-        nD[p + 2] = Math.round(((nzRaw / nLen) * 0.5 + 0.5) * 255);
-        nD[p + 3] = 255;
-
-        const hByte = encodeShadowHByte(ym, 0, 2);
-        hD[p] = hByte;
-        hD[p + 1] = 244;
-        hD[p + 2] = 0;
-        hD[p + 3] = 255;
-      }
-    }
-
-    taCtx.putImageData(aImg, 0, 0);
-    tnCtx.putImageData(nImg, 0, 0);
-    thCtx.putImageData(hImg, 0, 0);
-
-    projectTexturedMesh(aCtx, tAlb, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
-    projectTexturedMesh(nCtx, tNrm, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
-    projectTexturedMesh(hCtx, tHao, terrainColorPadM, terrainMaskPadM, terrainSubdiv, 1.0);
-  };
-
-  drawTerrainSmooth();
+  // 1. SILKY SMOOTH CONTINUOUS MNT TERRAIN BASE (cached orientation-independently across SE/NE/SO/NO/PLAN!)
+  projectTexturedMesh(aCtx, sharedPrep.terrainAlb, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
+  projectTexturedMesh(nCtx, sharedPrep.terrainNrm, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
+  projectTexturedMesh(hCtx, sharedPrep.terrainHao, terrainColorPadM, terrainMaskPadM, terrainSubdiv, 1.0);
 
   // 1b. CRISP FULL-RESOLUTION MATT DESLAURIERS PAINTERLY IGN BD ORTHO GROUND PROJECTION
-  // Projects up to 2048x2048 (12.5 cm/px!) tactile painted aerial ground directly onto the 3D-aligned isometric terrain!
-  const hasOrtho = Boolean(orthoImg && orthoImg.naturalWidth > 32 && orthoImg.naturalHeight > 32);
-  const coastalEnv = buildCoastalEnvironmentField(dsm, vectors, orthoImg, smoothN, bathy);
-  if (hasOrtho && orthoImg) {
-    const orthoTargetSz =
-      px >= 2048 ? Math.min(2048, Math.max(1024, orthoImg.naturalWidth)) : Math.min(1024, orthoImg.naturalWidth);
-    const paintedOrtho = buildPainterlyOrthoCanvas(orthoImg, orthoTargetSz);
-    projectTexturedMesh(aCtx, paintedOrtho, terrainColorPadM, terrainColorPadM, terrainSubdiv, 0.96);
+  const coastalEnv = sharedPrep.coastalEnv;
+  if (sharedPrep.paintedOrtho) {
+    projectTexturedMesh(aCtx, sharedPrep.paintedOrtho, terrainColorPadM, terrainColorPadM, terrainSubdiv, 0.96);
   }
 
-  const traceGroundRing = (ctx: CanvasRenderingContext2D, ring: Array<[number, number]>) => {
+  const traceGroundRing = (ctx: AnyCanvas2D, ring: Array<[number, number]>) => {
     ctx.beginPath();
     for (let i = 0; i < ring.length; i++) {
       const [x, z] = ring[i];
@@ -1415,7 +1651,7 @@ export function synthesizeIgnVectorMultipass(params: {
     ctx.closePath();
   };
 
-  const traceGroundLine = (ctx: CanvasRenderingContext2D, pts: Array<[number, number]>) => {
+  const traceGroundLine = (ctx: AnyCanvas2D, pts: Array<[number, number]>) => {
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
       const [x, z] = pts[i];
@@ -1427,10 +1663,8 @@ export function synthesizeIgnVectorMultipass(params: {
 
   // Full DSM-resolution exclusion + species lookup mask (exact match to dsm.size!)
   const maskN = dsm.size;
-  const maskCanvas = document.createElement('canvas');
-  maskCanvas.width = maskN;
-  maskCanvas.height = maskN;
-  const mCtx = maskCanvas.getContext('2d')!;
+  const maskCanvas = createWorkCanvas(maskN, maskN);
+  const mCtx = get2dCtx(maskCanvas);
   mCtx.fillStyle = '#000';
   mCtx.fillRect(0, 0, maskN, maskN);
   const toM = (x: number, z: number): [number, number] => [
@@ -1494,6 +1728,26 @@ export function synthesizeIgnVectorMultipass(params: {
         }
       }
 
+      // Skip unbuilt Cadastre parcels buried under bare coastal dune sand, beaches, or tidal water
+      // (e.g. old private forest lots swallowed by the migrating Dune du Pilat!)
+      if (!hasBldg && coastalEnv.hasOcean) {
+        const cN = coastalEnv.gridN;
+        const isSandOrSeaPt = (qx: number, qz: number) => {
+          const ix = Math.max(0, Math.min(cN - 1, Math.floor(((qx + halfM) / spanM) * cN)));
+          const iz = Math.max(0, Math.min(cN - 1, Math.floor(((qz + halfM) / spanM) * cN)));
+          const ci = iz * cN + ix;
+          return coastalEnv.beachMask[ci] === 1 || coastalEnv.oceanMask[ci] === 1;
+        };
+        let sandHits = isSandOrSeaPt(pcx, pcz) ? 2 : 0;
+        let sampleCount = 2;
+        const stride = Math.max(1, Math.floor(p.ring.length / 6));
+        for (let k = 0; k < p.ring.length; k += stride) {
+          sampleCount++;
+          if (isSandOrSeaPt(p.ring[k][0], p.ring[k][1])) sandHits++;
+        }
+        if (sandHits >= sampleCount * 0.45) continue;
+      }
+
       traceGroundRing(aCtx, p.ring);
       const isEarthField = !hasBldg && areaApprox > 1200 && s > 0.56;
       if (hasBldg && areaApprox < 1100) {
@@ -1553,20 +1807,23 @@ export function synthesizeIgnVectorMultipass(params: {
     }
   }
 
-  // 3. BD FORÊT v2: subtle woodland floor glaze + species encoding
+  // 3. BD FORÊT v2: subtle woodland floor glaze (skipped on coastal ortho tiles so outdated polygons never tint migrating dune sand!) + species encoding
+  const skipCoastalForestGlaze = hasOrtho && coastalEnv.hasOcean;
   for (const fz of vectors.forestZones) {
     if (fz.ring.length < 3) continue;
-    aCtx.save();
-    aCtx.globalAlpha = hasOrtho ? 0.14 : 1.0;
-    aCtx.fillStyle =
-      fz.species === 'pin_maritime'
-        ? '#5b783c'
-        : fz.species === 'feuillus'
-          ? '#65883e'
-          : '#60803d';
-    traceGroundRing(aCtx, fz.ring);
-    aCtx.fill();
-    aCtx.restore();
+    if (!skipCoastalForestGlaze) {
+      aCtx.save();
+      aCtx.globalAlpha = hasOrtho ? 0.14 : 1.0;
+      aCtx.fillStyle =
+        fz.species === 'pin_maritime'
+          ? '#5b783c'
+          : fz.species === 'feuillus'
+            ? '#65883e'
+            : '#60803d';
+      traceGroundRing(aCtx, fz.ring);
+      aCtx.fill();
+      aCtx.restore();
+    }
 
     mCtx.fillStyle =
       fz.species === 'pin_maritime'
@@ -1584,46 +1841,330 @@ export function synthesizeIgnVectorMultipass(params: {
     mCtx.fill();
   }
 
-  // 4. STYLIZED ATLANTIC OCEAN & COASTAL BATHYMETRY OVERLAY (encoded with water mask B=44 for live shader, tides & boats!)
-  if (coastalEnv.hasOcean) {
-    const oceanPasses = buildStylizedOceanCanvases(
-      coastalEnv,
-      dsm,
-      smoothMnt,
-      minMntRef,
-      reliefScale,
-      maxElevSpan,
-      shadowTerrainMul,
-    );
-    projectTexturedMesh(aCtx, oceanPasses.albCanvas, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
-    projectTexturedMesh(nCtx, oceanPasses.nrmCanvas, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
-    projectTexturedMesh(hCtx, oceanPasses.haoCanvas, terrainColorPadM, terrainMaskPadM, terrainSubdiv, 1.0);
+  // 3b. REGIONAL LAND COVER FALLBACK (ONLY when orthophoto is unavailable — never covers real sharp IGN BD ORTHO!)
+  if (!hasOrtho && spanM >= 2048 && vectors.landCoverPolygons && vectors.landCoverPolygons.length > 0) {
+    const lcOrder: Record<NonNullable<VectorLayerPackClient['landCoverPolygons']>[number]['kind'], number> = {
+      farmland: 0,
+      pasture: 1,
+      vineyard: 2,
+      heath: 3,
+      marsh: 4,
+      sand_dune: 5,
+      forest_mixed: 6,
+      forest_leafy: 7,
+      forest_pine: 8,
+      park: 9,
+      industrial: 10,
+      urban_suburban: 11,
+      urban_dense: 12,
+    };
+    const isLod0Lc = spanM >= 12000;
+    const lcStyle: Record<
+      NonNullable<VectorLayerPackClient['landCoverPolygons']>[number]['kind'],
+      { fill: string; alpha: number; stroke?: string; strokeMul?: number }
+    > = {
+      farmland: { fill: '#d6d49e', alpha: isLod0Lc ? 0.80 : 0.66, stroke: 'rgba(128, 124, 76, 0.30)' },
+      pasture: { fill: '#beca88', alpha: isLod0Lc ? 0.78 : 0.64, stroke: 'rgba(104, 118, 66, 0.28)' },
+      vineyard: { fill: '#aab85a', alpha: isLod0Lc ? 0.82 : 0.70, stroke: 'rgba(84, 102, 42, 0.40)' },
+      heath: { fill: '#8fa368', alpha: isLod0Lc ? 0.80 : 0.68 },
+      marsh: { fill: '#86a27b', alpha: isLod0Lc ? 0.80 : 0.68 },
+      sand_dune: { fill: '#f6eed0', alpha: isLod0Lc ? 0.90 : 0.78, stroke: 'rgba(182, 162, 110, 0.45)' },
+      forest_mixed: { fill: '#4e7743', alpha: isLod0Lc ? 0.84 : 0.72, stroke: 'rgba(34, 58, 28, 0.34)' },
+      forest_leafy: { fill: '#5c8449', alpha: isLod0Lc ? 0.84 : 0.72, stroke: 'rgba(42, 68, 34, 0.34)' },
+      forest_pine: { fill: '#436b3e', alpha: isLod0Lc ? 0.86 : 0.76, stroke: 'rgba(26, 48, 24, 0.38)' },
+      park: { fill: '#82ae62', alpha: isLod0Lc ? 0.82 : 0.72 },
+      industrial: { fill: '#aeb8c4', alpha: isLod0Lc ? 0.88 : 0.78, stroke: 'rgba(66, 78, 92, 0.60)', strokeMul: 1.15 },
+      urban_suburban: { fill: '#cf6c5c', alpha: isLod0Lc ? 0.88 : 0.78, stroke: 'rgba(108, 38, 28, 0.68)', strokeMul: 1.25 },
+      urban_dense: { fill: '#bd442b', alpha: isLod0Lc ? 0.94 : 0.86, stroke: 'rgba(72, 22, 14, 0.84)', strokeMul: 1.45 },
+    };
+
+    // Build crisp procedural Ligne Claire architectural micro-patterns for urban, industrial & vineyard zones
+    const makePattern = (
+      w: number,
+      h: number,
+      draw: (pCtx: AnyCanvas2D) => void,
+    ): CanvasPattern | null => {
+      const pc = createWorkCanvas(w, h);
+      const pCtx = get2dCtx(pc);
+      if (!pCtx) return null;
+      draw(pCtx);
+      return aCtx.createPattern(pc, 'repeat');
+    };
+
+    const denseUrbanPat = makePattern(12, 12, (p) => {
+      // Fine pale-stone historic street grid + deep terracotta roof blocks
+      p.fillStyle = 'rgba(248, 232, 212, 0.28)';
+      p.fillRect(0, 5, 12, 1);
+      p.fillRect(5, 0, 1, 12);
+      p.fillStyle = 'rgba(132, 34, 18, 0.30)';
+      p.fillRect(1, 1, 3, 3);
+      p.fillRect(7, 7, 4, 3);
+      p.fillStyle = 'rgba(235, 132, 92, 0.24)';
+      p.fillRect(7, 1, 3, 3);
+      p.fillRect(1, 7, 3, 4);
+    });
+
+    const suburbanPat = makePattern(14, 14, (p) => {
+      // Delicate Ligne Claire suburban roof-tile stipple + warm cream street ticks
+      p.fillStyle = 'rgba(248, 236, 222, 0.30)';
+      p.fillRect(0, 6, 14, 1);
+      p.fillRect(6, 0, 1, 14);
+      p.fillStyle = 'rgba(166, 56, 40, 0.34)';
+      p.fillRect(2, 2, 2.5, 2.5);
+      p.fillRect(9, 9, 2.5, 2.5);
+      p.fillRect(9, 2, 2, 2);
+      p.fillRect(2, 9, 2, 2);
+    });
+
+    const industrialPat = makePattern(10, 10, (p) => {
+      // Crisp fine diagonal technical hatching for logistics/airport/industrial zones
+      p.strokeStyle = 'rgba(72, 84, 98, 0.24)';
+      p.lineWidth = 1;
+      p.beginPath();
+      p.moveTo(0, 10);
+      p.lineTo(10, 0);
+      p.moveTo(-5, 5);
+      p.lineTo(5, -5);
+      p.moveTo(5, 15);
+      p.lineTo(15, 5);
+      p.stroke();
+    });
+
+    const vineyardPat = makePattern(10, 6, (p) => {
+      // Subtle horizontal Bordeaux vine-row hairlines
+      p.strokeStyle = 'rgba(84, 102, 42, 0.22)';
+      p.lineWidth = 0.8;
+      p.beginPath();
+      p.moveTo(0, 2);
+      p.lineTo(10, 2);
+      p.moveTo(0, 5);
+      p.lineTo(10, 5);
+      p.stroke();
+    });
+
+    const sortedLc = [...vectors.landCoverPolygons].sort((a, b) => lcOrder[a.kind] - lcOrder[b.kind]);
+    const lcLineW = Math.max(0.75, px / 1150);
+    aCtx.save();
+    for (const lc of sortedLc) {
+      if (lc.ring.length < 3) continue;
+      const st = lcStyle[lc.kind];
+      aCtx.beginPath();
+      for (let i = 0; i < lc.ring.length; i++) {
+        const [x, z] = lc.ring[i];
+        const [pxW, pyW] = proj(x, sampleMntY(x, z), z);
+        if (i === 0) aCtx.moveTo(pxW, pyW);
+        else aCtx.lineTo(pxW, pyW);
+      }
+      aCtx.closePath();
+      if (lc.holes) {
+        for (const hole of lc.holes) {
+          if (hole.length < 3) continue;
+          for (let i = 0; i < hole.length; i++) {
+            const [x, z] = hole[i];
+            const [pxW, pyW] = proj(x, sampleMntY(x, z), z);
+            if (i === 0) aCtx.moveTo(pxW, pyW);
+            else aCtx.lineTo(pxW, pyW);
+          }
+          aCtx.closePath();
+        }
+      }
+      aCtx.globalAlpha = hasOrtho ? st.alpha : 0.96;
+      aCtx.fillStyle = st.fill;
+      aCtx.fill('evenodd');
+
+      // Overlay crisp cartographic micro-pattern on built-up & vineyard classes so cities pop unmistakably
+      const pat =
+        lc.kind === 'urban_dense'
+          ? denseUrbanPat
+          : lc.kind === 'urban_suburban'
+            ? suburbanPat
+            : lc.kind === 'industrial'
+              ? industrialPat
+              : lc.kind === 'vineyard'
+                ? vineyardPat
+                : null;
+      if (pat) {
+        aCtx.globalAlpha = 1.0;
+        aCtx.fillStyle = pat;
+        aCtx.fill('evenodd');
+      }
+
+      if (st.stroke) {
+        aCtx.globalAlpha = 1.0;
+        aCtx.strokeStyle = st.stroke;
+        aCtx.lineWidth = lcLineW * (st.strokeMul ?? 1.0);
+        aCtx.stroke();
+      }
+    }
+    aCtx.restore();
   }
 
-  // 4b. WATER SURFACES & WATERWAYS (official IGN BD TOPO lakes, Bassin, crastes — NEVER stroke WFS tile-border clip edges!)
+  // 3c. CRISP TOPOGRAPHIC CONTOUR LINES (COURBES DE NIVEAU) ON REGIONAL TILES (LOD 0 = 20 m, LOD 1 = 10 m)
+  if (spanM >= 2048) {
+    const contourStepM = spanM >= 12000 ? 20 : 10;
+    const majorEvery = 3; // Index contour every 60 m (LOD 0) or 30 m (LOD 1)
+    const cGrid = 128;
+    const cCellM = spanM / (cGrid - 1);
+    const hGrid = new Float32Array(cGrid * cGrid);
+    const cN = coastalEnv.gridN;
+    for (let iz = 0; iz < cGrid; iz++) {
+      const wz = -halfM + iz * cCellM;
+      const cz = Math.min(cN - 1, Math.floor((iz / (cGrid - 1)) * (cN - 1)));
+      const row = iz * cGrid;
+      for (let ix = 0; ix < cGrid; ix++) {
+        const wx = -halfM + ix * cCellM;
+        const cx = Math.min(cN - 1, Math.floor((ix / (cGrid - 1)) * (cN - 1)));
+        const hVal = sampleGrid(smoothMnt, smoothN, spanM, wx, wz);
+        hGrid[row + ix] = coastalEnv.oceanMask[cz * cN + cx] ? -10 : hVal;
+      }
+    }
+
+    const minorSegs: Array<[number, number, number, number]> = [];
+    const majorSegs: Array<[number, number, number, number]> = [];
+    for (let iz = 0; iz < cGrid - 1; iz++) {
+      const z0 = -halfM + iz * cCellM;
+      const z1 = z0 + cCellM;
+      const r0 = iz * cGrid;
+      const r1 = (iz + 1) * cGrid;
+      for (let ix = 0; ix < cGrid - 1; ix++) {
+        const h00 = hGrid[r0 + ix];
+        const h10 = hGrid[r0 + ix + 1];
+        const h01 = hGrid[r1 + ix];
+        const h11 = hGrid[r1 + ix + 1];
+        const hMin = Math.min(h00, h10, h01, h11);
+        if (hMin < 2.5) continue;
+        const hMax = Math.max(h00, h10, h01, h11);
+        const kStart = Math.ceil(hMin / contourStepM);
+        const kEnd = Math.floor(hMax / contourStepM);
+        if (kEnd < kStart) continue;
+        const x0 = -halfM + ix * cCellM;
+        const x1 = x0 + cCellM;
+        for (let k = kStart; k <= kEnd; k++) {
+          const lvl = k * contourStepM;
+          if (lvl < 5) continue;
+          const pts: Array<[number, number]> = [];
+          const checkEdge = (ax: number, az: number, ha: number, bx: number, bz: number, hb: number) => {
+            if ((ha < lvl && hb >= lvl) || (hb < lvl && ha >= lvl)) {
+              const t = (lvl - ha) / (hb - ha);
+              const pxW = ax + (bx - ax) * t;
+              const pzW = az + (bz - az) * t;
+              pts.push(proj(pxW, Math.max(0, lvl - minMntRef) * reliefScale, pzW));
+            }
+          };
+          checkEdge(x0, z0, h00, x1, z0, h10);
+          checkEdge(x1, z0, h10, x1, z1, h11);
+          checkEdge(x1, z1, h11, x0, z1, h01);
+          checkEdge(x0, z1, h01, x0, z0, h00);
+          if (pts.length >= 2) {
+            const target = k % majorEvery === 0 ? majorSegs : minorSegs;
+            target.push([pts[0][0], pts[0][1], pts[1][0], pts[1][1]]);
+          }
+        }
+      }
+    }
+
+    aCtx.save();
+    aCtx.lineCap = 'round';
+    if (minorSegs.length > 0) {
+      aCtx.strokeStyle = 'rgba(64, 48, 28, 0.14)';
+      aCtx.lineWidth = Math.max(0.6, px / 1700);
+      aCtx.beginPath();
+      for (const [x0, y0, x1, y1] of minorSegs) {
+        aCtx.moveTo(x0, y0);
+        aCtx.lineTo(x1, y1);
+      }
+      aCtx.stroke();
+    }
+    if (majorSegs.length > 0) {
+      aCtx.strokeStyle = 'rgba(54, 38, 22, 0.26)';
+      aCtx.lineWidth = Math.max(0.95, px / 1150);
+      aCtx.beginPath();
+      for (const [x0, y0, x1, y1] of majorSegs) {
+        aCtx.moveTo(x0, y0);
+        aCtx.lineTo(x1, y1);
+      }
+      aCtx.stroke();
+    }
+    aCtx.restore();
+  }
+
+  // 4. STYLIZED ATLANTIC OCEAN & COASTAL BATHYMETRY OVERLAY (reused orientation-independently from sharedPrep!)
+  if (sharedPrep.oceanPasses) {
+    projectTexturedMesh(aCtx, sharedPrep.oceanPasses.albCanvas, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
+    projectTexturedMesh(nCtx, sharedPrep.oceanPasses.nrmCanvas, terrainColorPadM, terrainColorPadM, terrainSubdiv, 1.0);
+    projectTexturedMesh(hCtx, sharedPrep.oceanPasses.haoCanvas, terrainColorPadM, terrainMaskPadM, terrainSubdiv, 1.0);
+  }
+
+  // 4b. WATER SURFACES & WATERWAYS (official IGN BD TOPO Garonne, Dordogne, Estuaire, Lacs, Bassin — with island holes!)
+  const traceGroundWaterPoly = (
+    ctx: AnyCanvas2D,
+    wp: VectorLayerPackClient['waterPolygons'][number],
+  ) => {
+    ctx.beginPath();
+    wp.ring.forEach(([x, z], i) => {
+      const [px, py] = proj(x, sampleMntY(x, z), z);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    if (wp.holes) {
+      for (const hole of wp.holes) {
+        if (hole.length < 3) continue;
+        hole.forEach(([x, z], i) => {
+          const [px, py] = proj(x, sampleMntY(x, z), z);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+      }
+    }
+  };
+
   for (const wp of vectors.waterPolygons) {
     if (wp.ring.length < 3) continue;
-    traceGroundRing(aCtx, wp.ring);
+    traceGroundWaterPoly(aCtx, wp);
     if (wp.kind === 'marsh') {
       aCtx.fillStyle = '#829972';
-      aCtx.fill();
+      aCtx.fill('evenodd');
     } else {
-      // Exact same calm Atlantic/Bassin cerulean (#4f95b8) so Bassin & Ocean fuse invisibly across tiles!
-      aCtx.fillStyle = '#4f95b8';
-      aCtx.fill();
-      // Only stroke small enclosed inland ponds that lie strictly inside the tile (never clipped WFS bbox borders!)
-      if (wp.kind === 'pond') {
-        const insideAll = wp.ring.every(
-          ([x, z]) => Math.abs(x) < halfM - 3 && Math.abs(z) < halfM - 3,
-        );
-        if (insideAll) {
-          aCtx.strokeStyle = 'rgba(212, 195, 163, 0.78)';
-          aCtx.lineWidth = Math.max(1.2, scale * 1.1);
-          aCtx.stroke();
-          aCtx.strokeStyle = 'rgba(30, 56, 64, 0.55)';
-          aCtx.lineWidth = INK_HAIR;
-          aCtx.stroke();
+      // Authentic Gironde water differentiation:
+      // - estuary (Garonne / Dordogne / Estuaire de la Gironde): warm golden-ochre silty river (#8e7648, matching Bordeaux master!)
+      // - lake (Hourtin-Carcans, Lacanau, Cazaux-Sanguinet, Lac de Bordeaux, grandes sablières): deep freshwater pine-blue (#2b637f)
+      // - river (La Leyre, Jalles, canaux, rivières claires): tannic forest emerald-teal (#366f69)
+      // - pond (petits étangs/bassins): calm blue-teal (#37707e)
+      // - bassin (Bassin d'Arcachon & Océan Atlantique): preserve oceanPasses's 2.4 cm ultra-fine gEnc albedo encoding!
+      const isTidalMarine = wp.kind === 'bassin' && coastalEnv.hasOcean;
+      if (!isTidalMarine) {
+        if (wp.kind === 'estuary') {
+          aCtx.fillStyle = '#8e7648';
+        } else if (wp.kind === 'lake') {
+          aCtx.fillStyle = '#2b637f';
+        } else if (wp.kind === 'river') {
+          aCtx.fillStyle = '#366f69';
+        } else if (wp.kind === 'pond') {
+          aCtx.fillStyle = '#37707e';
+        } else {
+          aCtx.fillStyle = '#3a789e';
         }
+        aCtx.fill('evenodd');
+      }
+
+      // Subtle bank/shoreline contour strictly for interior edges (never clipped tile bbox borders!)
+      const insideAll = wp.ring.every(
+        ([x, z]) => Math.abs(x) < halfM - 3 && Math.abs(z) < halfM - 3,
+      );
+      if (insideAll && (wp.kind === 'pond' || wp.kind === 'lake')) {
+        aCtx.strokeStyle = 'rgba(212, 196, 164, 0.72)';
+        aCtx.lineWidth = Math.max(1.1, scale * 1.0);
+        aCtx.stroke();
+        aCtx.strokeStyle = 'rgba(28, 54, 64, 0.48)';
+        aCtx.lineWidth = INK_HAIR;
+        aCtx.stroke();
+      } else if (wp.kind === 'estuary' && spanM <= 4096) {
+        // Crisp warm stone-silt bank edge along Garonne/Dordogne quays & islands
+        aCtx.strokeStyle = 'rgba(96, 79, 48, 0.45)';
+        aCtx.lineWidth = Math.max(0.8, scale * 0.7);
+        aCtx.stroke();
       }
 
       // Sample real water-surface ground altitude (eliminates fake 10-15 m cliff & giant cast shadows across lakes!)
@@ -1637,14 +2178,19 @@ export function synthesizeIgnVectorMultipass(params: {
       wcz /= wp.ring.length;
       const waterHByte = encodeShadowHByte(sampleMntY(wcx, wcz), 0, 2);
 
-      traceGroundRing(nCtx, wp.ring);
+      traceGroundWaterPoly(nCtx, wp);
       nCtx.fillStyle = 'rgb(128,255,128)';
-      nCtx.fill();
-      // Preserve real SHOM Litto3D bathymetry on tidal ocean/Bassin polygons; lock freshwater ponds to deep permanent water (78)
-      if (!coastalEnv.hasOcean || wp.kind === 'pond') {
-        traceGroundRing(hCtx, wp.ring);
-        hCtx.fillStyle = `rgb(${waterHByte},250,78)`;
-        hCtx.fill();
+      nCtx.fill('evenodd');
+
+      // Encode heightAo.b:
+      // - Tidal ocean/Bassin ('bassin' inside coastalEnv): preserve real SHOM Litto3D bathymetry [20..78]!
+      // - Inland water ('estuary' / 'lake' / 'river' / 'pond'): write dedicated inland-water byte 10 so WebGL preserves
+      //   our exact Garonne ochre / Lake slate-blue / River emerald-teal pigment while still rendering animated ripples & reflections!
+      if (!isTidalMarine) {
+        const inlandByte = wp.kind === 'estuary' ? 12 : 10;
+        traceGroundWaterPoly(hCtx, wp);
+        hCtx.fillStyle = `rgb(${waterHByte},250,${inlandByte})`;
+        hCtx.fill('evenodd');
       }
     }
 
@@ -1656,44 +2202,167 @@ export function synthesizeIgnVectorMultipass(params: {
       else mCtx.lineTo(mx, my);
     });
     mCtx.closePath();
-    mCtx.fill();
+    if (wp.holes) {
+      for (const hole of wp.holes) {
+        if (hole.length < 3) continue;
+        hole.forEach(([x, z], i) => {
+          const [mx, my] = toM(x, z);
+          if (i === 0) mCtx.moveTo(mx, my);
+          else mCtx.lineTo(mx, my);
+        });
+        mCtx.closePath();
+      }
+    }
+    mCtx.fill('evenodd');
   }
 
   aCtx.lineCap = 'round';
   aCtx.lineJoin = 'round';
+  const isInsideAnyWaterPoly = (x: number, z: number): boolean => {
+    for (let wi = 0; wi < vectors.waterPolygons.length; wi++) {
+      const wp = vectors.waterPolygons[wi];
+      if (wp.kind === 'marsh' || wp.ring.length < 3) continue;
+      if (pointInRing(x, z, wp.ring)) return true;
+    }
+    return false;
+  };
   for (const w of vectors.waterways) {
     if (w.points.length < 2) continue;
+    // Clip out segments running inside wide rivers/lakes (e.g. Garonne, Bassin) so no streak crosses water!
+    const dryRuns: Array<Array<[number, number]>> = [];
+    let currentRun: Array<[number, number]> = [];
+    for (const pt of w.points) {
+      if (isInsideAnyWaterPoly(pt[0], pt[1])) {
+        if (currentRun.length >= 2) dryRuns.push(currentRun);
+        currentRun = [];
+      } else {
+        currentRun.push(pt);
+      }
+    }
+    if (currentRun.length >= 2) dryRuns.push(currentRun);
+
     const wWater = Math.max(2.0, scale * 3.4);
-    traceGroundLine(aCtx, w.points);
-    aCtx.strokeStyle = '#ccb996';
-    aCtx.lineWidth = wWater + Math.max(2.0, scale * 1.8);
-    aCtx.stroke();
-    aCtx.strokeStyle = '#244b54';
-    aCtx.lineWidth = wWater + 1.2;
-    aCtx.stroke();
-    aCtx.strokeStyle = '#4e96a3';
-    aCtx.lineWidth = wWater;
-    aCtx.stroke();
-    aCtx.strokeStyle = 'rgba(186, 224, 232, 0.34)';
-    aCtx.lineWidth = Math.max(0.7, wWater * 0.25);
-    aCtx.stroke();
+    for (const runPts of dryRuns) {
+      traceGroundLine(aCtx, runPts);
+      aCtx.strokeStyle = '#c8b898';
+      aCtx.lineWidth = wWater + Math.max(2.0, scale * 1.8);
+      aCtx.stroke();
+      aCtx.strokeStyle = '#214542';
+      aCtx.lineWidth = wWater + 1.2;
+      aCtx.stroke();
+      aCtx.strokeStyle = '#38726c';
+      aCtx.lineWidth = wWater;
+      aCtx.stroke();
+      aCtx.strokeStyle = 'rgba(174, 214, 208, 0.28)';
+      aCtx.lineWidth = Math.max(0.7, wWater * 0.25);
+      aCtx.stroke();
 
-    const midPt = w.points[Math.floor(w.points.length * 0.5)];
-    const wwHByte = encodeShadowHByte(sampleMntY(midPt[0], midPt[1]), 0, 2);
-    traceGroundLine(hCtx, w.points);
-    hCtx.strokeStyle = `rgb(${wwHByte},215,0)`;
-    hCtx.lineWidth = Math.max(1.5, wWater);
-    hCtx.stroke();
+      const midPt = runPts[Math.floor(runPts.length * 0.5)];
+      const wwHByte = encodeShadowHByte(sampleMntY(midPt[0], midPt[1]), 0, 2);
+      traceGroundLine(hCtx, runPts);
+      hCtx.strokeStyle = `rgb(${wwHByte},220,10)`;
+      hCtx.lineWidth = Math.max(1.5, wWater);
+      hCtx.stroke();
 
-    mCtx.strokeStyle = 'rgb(255,0,0)';
-    mCtx.lineWidth = Math.max(2.5, maskPxPerM * 4.0);
-    mCtx.beginPath();
-    w.points.forEach(([x, z], i) => {
-      const [mx, my] = toM(x, z);
-      if (i === 0) mCtx.moveTo(mx, my);
-      else mCtx.lineTo(mx, my);
-    });
-    mCtx.stroke();
+      mCtx.strokeStyle = 'rgb(255,0,0)';
+      mCtx.lineWidth = Math.max(2.5, maskPxPerM * 4.0);
+      mCtx.beginPath();
+      runPts.forEach(([x, z], i) => {
+        const [mx, my] = toM(x, z);
+        if (i === 0) mCtx.moveTo(mx, my);
+        else mCtx.lineTo(mx, my);
+      });
+      mCtx.stroke();
+    }
+  }
+
+  // 4c. REGIONAL EDITORIAL ROAD HIERARCHY (LOD 0 = 16 km & LOD 1 = 4 km):
+  // Clean two-pass Michelin / IGN Ligne Claire hierarchy (all casings first -> all fills on top -> spotless junctions!)
+  if (spanM >= 2048 && vectors.regionalRoads && vectors.regionalRoads.length > 0) {
+    const roadOrder: Record<NonNullable<VectorLayerPackClient['regionalRoads']>[number]['kind'], number> = {
+      secondary: 0,
+      primary: 1,
+      trunk: 2,
+      motorway: 3,
+    };
+    const isLod0 = spanM >= 12000;
+    const basePx = px / 1024;
+    const roadStyles: Record<
+      NonNullable<VectorLayerPackClient['regionalRoads']>[number]['kind'],
+      { casingW: number; fillW: number; casing: string; fill: string; center?: string }
+    > = {
+      secondary: {
+        casingW: (isLod0 ? 1.2 : 2.0) * basePx,
+        fillW: (isLod0 ? 0.6 : 1.1) * basePx,
+        casing: 'rgba(52, 44, 36, 0.42)',
+        fill: 'rgba(246, 238, 222, 0.78)',
+      },
+      primary: {
+        casingW: (isLod0 ? 2.1 : 3.1) * basePx,
+        fillW: (isLod0 ? 1.15 : 1.8) * basePx,
+        casing: 'rgba(46, 38, 30, 0.72)',
+        fill: 'rgba(250, 243, 226, 0.88)',
+      },
+      trunk: {
+        casingW: (isLod0 ? 3.5 : 4.2) * basePx,
+        fillW: (isLod0 ? 2.1 : 2.6) * basePx,
+        casing: isLod0 ? 'rgba(42, 34, 26, 0.86)' : 'rgba(235, 226, 210, 0.92)',
+        fill: isLod0 ? '#f0bc4a' : '#737d88',
+        center: isLod0 ? undefined : 'rgba(248, 245, 238, 0.58)',
+      },
+      motorway: {
+        casingW: (isLod0 ? 4.8 : 5.6) * basePx,
+        fillW: (isLod0 ? 3.0 : 3.6) * basePx,
+        casing: isLod0 ? 'rgba(34, 26, 20, 0.90)' : 'rgba(236, 228, 214, 0.95)',
+        fill: isLod0 ? '#e27c32' : '#636d78',
+        center: isLod0 ? 'rgba(255, 248, 232, 0.82)' : 'rgba(250, 248, 242, 0.72)',
+      },
+    };
+
+    // Keep regional ortho crisp and uncluttered: draw major arteries (motorway, trunk, primary) cleanly over the sharp ortho
+    const sortedRoads = [...vectors.regionalRoads]
+      .filter((r) => r.points.length >= 2 && r.kind !== 'secondary')
+      .sort((a, b) => roadOrder[a.kind] - roadOrder[b.kind]);
+
+    aCtx.save();
+    aCtx.lineCap = 'round';
+    aCtx.lineJoin = 'round';
+    hCtx.save();
+    hCtx.lineCap = 'round';
+    hCtx.lineJoin = 'round';
+
+    // Pass 1: All dark ink road casings (clean continuous intersections!)
+    for (const r of sortedRoads) {
+      const st = roadStyles[r.kind];
+      traceGroundLine(aCtx, r.points);
+      aCtx.strokeStyle = st.casing;
+      aCtx.lineWidth = st.casingW;
+      aCtx.stroke();
+    }
+    // Pass 2: All crisp colored road fills & motorway centerlines in strict hierarchy order
+    for (const r of sortedRoads) {
+      const st = roadStyles[r.kind];
+      traceGroundLine(aCtx, r.points);
+      aCtx.strokeStyle = st.fill;
+      aCtx.lineWidth = st.fillW;
+      aCtx.stroke();
+      if (st.center) {
+        aCtx.strokeStyle = st.center;
+        aCtx.lineWidth = Math.max(0.75, st.fillW * 0.22);
+        aCtx.stroke();
+      }
+      // Clear water-optics mask under major road bridges crossing the Garonne/Dordogne
+      if (r.kind === 'motorway' || r.kind === 'trunk' || r.kind === 'primary') {
+        const midPt = r.points[Math.floor(r.points.length * 0.5)];
+        const roadHByte = encodeShadowHByte(sampleMntY(midPt[0], midPt[1]), 0.4, 2);
+        traceGroundLine(hCtx, r.points);
+        hCtx.strokeStyle = `rgb(${roadHByte},245,0)`;
+        hCtx.lineWidth = st.fillW;
+        hCtx.stroke();
+      }
+    }
+    aCtx.restore();
+    hCtx.restore();
   }
 
   // 4b. SWIMMING POOLS (IGN BD TOPO + OpenStreetMap + IGN BD ORTHO® / LiDAR detected backyard pools!)
@@ -1715,7 +2384,7 @@ export function synthesizeIgnVectorMultipass(params: {
     const rimPts = pool.ring.map(([x, z]) => proj(x, copingTopY, z));
     const waterPts = pool.ring.map(([x, z]) => proj(x, waterY, z));
 
-    const tracePts = (ctx: CanvasRenderingContext2D, pts: Array<[number, number]>) => {
+    const tracePts = (ctx: AnyCanvas2D, pts: Array<[number, number]>) => {
       ctx.beginPath();
       for (let i = 0; i < pts.length; i++) {
         if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
@@ -1993,7 +2662,57 @@ export function synthesizeIgnVectorMultipass(params: {
     }
   };
 
-  const validRoads = vectors.roads.filter((r) => r.points.length >= 2);
+  // Clip out any road/path vertices extending into open coastal ocean/Bassin water
+  // (defense-in-depth against maritime ferry routes "Bac ou liaison maritime" or submerged beach tracks!)
+  const validRoads: Array<VectorLayerPackClient['roads'][number]> = [];
+  const isPtInOpenSea = (qx: number, qz: number): boolean => {
+    if (!coastalEnv.hasOcean) return false;
+    const cN = coastalEnv.gridN;
+    // Points far outside the tile bbox in a pure-ocean coastal tile belong to long maritime ferry lines
+    if (Math.abs(qx) > halfM + 24 || Math.abs(qz) > halfM + 24) {
+      const cx = Math.max(0, Math.min(cN - 1, Math.floor(((qx + halfM) / spanM) * cN)));
+      const cz = Math.max(0, Math.min(cN - 1, Math.floor(((qz + halfM) / spanM) * cN)));
+      const ci = cz * cN + cx;
+      return coastalEnv.oceanMask[ci] === 1 && coastalEnv.shoreDistM[ci] > 6;
+    }
+    const ix = Math.max(0, Math.min(cN - 1, Math.floor(((qx + halfM) / spanM) * cN)));
+    const iz = Math.max(0, Math.min(cN - 1, Math.floor(((qz + halfM) / spanM) * cN)));
+    const ci = iz * cN + ix;
+    if (coastalEnv.oceanMask[ci] !== 1) return false;
+    if (coastalEnv.bathyZh && coastalEnv.bathyZh[ci] < 2.8) return true;
+    return coastalEnv.shoreDistM[ci] > 8;
+  };
+  // Extract elevated 3D bridges (BD TOPO position_par_rapport_au_sol + LiDAR HD MNS deck profile + Bordeaux landmarks)
+  const { bridges: bridgesIso, bridgeRoadIndices } = extractBridges3D({
+    dsm,
+    vectors,
+    sampleMntY,
+    reliefScale,
+    globalMinMnt: minMntRef,
+  });
+
+  for (let ri = 0; ri < vectors.roads.length; ri++) {
+    if (bridgeRoadIndices.has(ri)) continue;
+    const r = vectors.roads[ri];
+    if (r.points.length < 2) continue;
+    if (!coastalEnv.hasOcean) {
+      validRoads.push(r);
+      continue;
+    }
+    let dryRun: Array<[number, number]> = [];
+    for (let i = 0; i < r.points.length; i++) {
+      const pt = r.points[i];
+      const prev = i > 0 ? r.points[i - 1] : null;
+      const midInSea = prev ? isPtInOpenSea((prev[0] + pt[0]) * 0.5, (prev[1] + pt[1]) * 0.5) : false;
+      if (isPtInOpenSea(pt[0], pt[1]) || midInSea) {
+        if (dryRun.length >= 2) validRoads.push({ kind: r.kind, points: dryRun });
+        dryRun = isPtInOpenSea(pt[0], pt[1]) ? [] : [pt];
+      } else {
+        dryRun.push(pt);
+      }
+    }
+    if (dryRun.length >= 2) validRoads.push({ kind: r.kind, points: dryRun });
+  }
 
   for (const r of validRoads) {
     const sp = roadSpec(r.kind);
@@ -2184,68 +2903,10 @@ export function synthesizeIgnVectorMultipass(params: {
   const maskData = mCtx.getImageData(0, 0, maskN, maskN).data;
 
   // 6. TRUE LIDAR HD CANOPY RECONSTRUCTION (CHM = mns - mnt -> Local Maxima + 8-Ray Crown Radii + Hedges!)
-  // Strictly filters out ocean waves, tidal surf, and bare sandy beach dunes so NO phantom bushes ever appear on beaches/sea!
+  // Strictly runs ONLY on HD neighborhood tiles (spanM <= 1024 m) so LOD 0 (16 km) & LOD 1 (4 km) regional tiles
+  // render crisp aerial relief/ortho with ZERO giant blurry green tree blobs over cities like Bordeaux!
   const cellM = spanM / maskN;
-  const chmRaw = new Float32Array(maskN * maskN);
-  const envN = coastalEnv.gridN;
-  for (let iz = 0; iz < maskN; iz++) {
-    const ez = Math.min(envN - 1, Math.floor((iz / maskN) * envN));
-    const eRow = ez * envN;
-    const row = iz * maskN;
-    for (let ix = 0; ix < maskN; ix++) {
-      const i = row + ix;
-      const mi = i * 4;
-      if (maskData[mi] > 40 || maskData[mi + 1] > 40) {
-        chmRaw[i] = 0;
-        continue;
-      }
-      const ex = Math.min(envN - 1, Math.floor((ix / maskN) * envN));
-      const eIdx = eRow + ex;
-      if (coastalEnv.oceanMask[eIdx] || coastalEnv.beachMask[eIdx]) {
-        chmRaw[i] = 0;
-        continue;
-      }
-      const d = dsm.mns[i] - dsm.mnt[i];
-      if (d <= 1.3) {
-        chmRaw[i] = 0;
-        continue;
-      }
-      // Outside official BD Forêt, verify low CHM bumps (< 5.2 m) aren't bright sand, white foam, or bare mineral ground
-      const spByte = maskData[mi + 2];
-      if (spByte <= 40 && d < 5.2 && coastalEnv.orthoRgba) {
-        const oi = eIdx * 4;
-        const r = coastalEnv.orthoRgba[oi];
-        const g = coastalEnv.orthoRgba[oi + 1];
-        const b = coastalEnv.orthoRgba[oi + 2];
-        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        const looksLikeSandOrFoam =
-          (r > 122 && r >= g + 2 && r - b >= 12) || (luma > 168 && sat < 26);
-        if (looksLikeSandOrFoam) {
-          chmRaw[i] = 0;
-          continue;
-        }
-      }
-      chmRaw[i] = Math.min(28, d);
-    }
-  }
-
-  // Light 3x3 smoothing to eliminate single-pulse LiDAR spikes while preserving exact crown shapes
   const chm = new Float32Array(maskN * maskN);
-  for (let iz = 1; iz < maskN - 1; iz++) {
-    const row = iz * maskN;
-    for (let ix = 1; ix < maskN - 1; ix++) {
-      const idx = row + ix;
-      if (chmRaw[idx] <= 0.1) continue;
-      chm[idx] =
-        (chmRaw[idx] * 4 +
-          chmRaw[idx - 1] +
-          chmRaw[idx + 1] +
-          chmRaw[idx - maskN] +
-          chmRaw[idx + maskN]) /
-        8;
-    }
-  }
 
   type TreeSpecies = 'pin_maritime' | 'feuillus' | 'haie';
   type DrawItem =
@@ -2272,6 +2933,8 @@ export function synthesizeIgnVectorMultipass(params: {
         wallH: number;
         ridgeH: number;
         roofType: 'terracotta' | 'slate' | 'flat';
+        roofShape?: 'mansard' | 'hipped' | 'gabled' | 'flat' | 'dome';
+        roofFit?: RoofFitHint;
         wallMat?: 'pierre' | 'brique' | 'bois' | 'enduit' | 'beton';
         era?: 'ancien' | 'entre_deux_guerres' | 'moderne' | 'contemporain';
         floors?: number;
@@ -2294,9 +2957,6 @@ export function synthesizeIgnVectorMultipass(params: {
       };
 
   const items: DrawItem[] = [];
-
-  // Coverage bitmap so understory/hedges fill ONLY genuine uncovered LiDAR vegetation!
-  const covered = new Uint8Array(maskN * maskN);
   const dirs8: Array<[number, number]> = [
     [1, 0],
     [0.7071, 0.7071],
@@ -2307,6 +2967,92 @@ export function synthesizeIgnVectorMultipass(params: {
     [0, -1],
     [0.7071, -0.7071],
   ];
+
+  if (spanM <= 1024) {
+  const chmRaw = new Float32Array(maskN * maskN);
+  const envN = coastalEnv.gridN;
+  const isCoastalDuneBelt =
+    Number.isFinite(dsm.centerE) && (dsm.centerE ?? 400000) <= 372500;
+  for (let iz = 0; iz < maskN; iz++) {
+    const ez = Math.min(envN - 1, Math.floor((iz / maskN) * envN));
+    const eRow = ez * envN;
+    const row = iz * maskN;
+    for (let ix = 0; ix < maskN; ix++) {
+      const i = row + ix;
+      const mi = i * 4;
+      if (maskData[mi] > 40 || maskData[mi + 1] > 40) {
+        chmRaw[i] = 0;
+        continue;
+      }
+      const ex = Math.min(envN - 1, Math.floor((ix / maskN) * envN));
+      const eIdx = eRow + ex;
+      if (coastalEnv.oceanMask[eIdx] || coastalEnv.beachMask[eIdx]) {
+        chmRaw[i] = 0;
+        continue;
+      }
+      const d = dsm.mns[i] - dsm.mnt[i];
+      if (d <= 1.45) {
+        chmRaw[i] = 0;
+        continue;
+      }
+
+      // Compute local MNT slope: steep sand cliffs / Dune du Pilat toe & bunkers create fake LiDAR MNS-MNT > 2 m residuals!
+      let mntSlope = 0;
+      if (ix > 0 && ix < maskN - 1 && iz > 0 && iz < maskN - 1) {
+        const dxM = (dsm.mnt[i + 1] - dsm.mnt[i - 1]) / Math.max(0.5, 2 * cellM);
+        const dzM = (dsm.mnt[i + maskN] - dsm.mnt[i - maskN]) / Math.max(0.5, 2 * cellM);
+        mntSlope = Math.hypot(dxM, dzM);
+      }
+
+      // ALWAYS verify against live IGN BD ORTHO (even inside outdated BD Forêt polygons, because the Dune du Pilat
+      // migrates ~4 m/year eastward over buried pine forest!): NEVER place trees on bare sand, dune slopes, or bright mineral ground!
+      if (coastalEnv.orthoRgba) {
+        const oi = eIdx * 4;
+        const r = coastalEnv.orthoRgba[oi];
+        const g = coastalEnv.orthoRgba[oi + 1];
+        const b = coastalEnv.orthoRgba[oi + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const looksLikeSandOrBareMineral =
+          (r > 122 && r >= g + 1 && r - b >= 12) ||
+          (luma > 136 && sat < 26 && g <= r + 4) ||
+          (isCoastalDuneBelt && luma > 108 && g <= r + 2 && r - b >= 8);
+        if (looksLikeSandOrBareMineral) {
+          chmRaw[i] = 0;
+          continue;
+        }
+        // Reject steep dune-toe cliff / paleosol LiDAR artifacts where slope is steep and ortho isn't dense dark green forest
+        if (isCoastalDuneBelt && mntSlope > 0.34 && (luma > 92 || g <= r + 2)) {
+          chmRaw[i] = 0;
+          continue;
+        }
+      } else if (isCoastalDuneBelt && mntSlope > 0.32) {
+        // Without ortho, never turn steep coastal dune slopes into trees!
+        chmRaw[i] = 0;
+        continue;
+      }
+      chmRaw[i] = Math.min(28, d);
+    }
+  }
+
+  // Light 3x3 smoothing to eliminate single-pulse LiDAR spikes while preserving exact crown shapes
+  for (let iz = 1; iz < maskN - 1; iz++) {
+    const row = iz * maskN;
+    for (let ix = 1; ix < maskN - 1; ix++) {
+      const idx = row + ix;
+      if (chmRaw[idx] <= 0.1) continue;
+      chm[idx] =
+        (chmRaw[idx] * 4 +
+          chmRaw[idx - 1] +
+          chmRaw[idx + 1] +
+          chmRaw[idx - maskN] +
+          chmRaw[idx + maskN]) /
+        8;
+    }
+  }
+
+  // Coverage bitmap so understory/hedges fill ONLY genuine uncovered LiDAR vegetation!
+  const covered = new Uint8Array(maskN * maskN);
 
   // Collect local maxima candidates (window radius ~ 2.0 m; use step=1 on coarse 256-cell grids so trees aren't skipped!)
   const peakWinCells = Math.max(1, Math.min(4, Math.round(2.0 / Math.max(0.45, cellM))));
@@ -2346,16 +3092,33 @@ export function synthesizeIgnVectorMultipass(params: {
     const spByte = maskData[pIdx * 4 + 2];
 
     const isDenseCityCore = vectors.buildings.length >= 135 && spanM <= 320;
+    // Classify mixed/untagged canopy directly from real IGN BD ORTHO foliage color (dark pine needles vs bright broadleaf)
+    // plus smooth rotated organic noise — NEVER an axis-aligned square grid!
+    let orthoPineBias = 0;
+    if (coastalEnv.orthoRgba && coastalEnv.gridN > 0) {
+      const ex = Math.min(coastalEnv.gridN - 1, Math.floor((pk.ix / maskN) * coastalEnv.gridN));
+      const ez = Math.min(coastalEnv.gridN - 1, Math.floor((pk.iz / maskN) * coastalEnv.gridN));
+      const oi = (ez * coastalEnv.gridN + ex) * 4;
+      const r = coastalEnv.orthoRgba[oi];
+      const g = coastalEnv.orthoRgba[oi + 1];
+      const b = coastalEnv.orthoRgba[oi + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (luma < 86 && g < 92) orthoPineBias = 1.25; // Dark maritime pine canopy
+      else if (luma > 98 && g > b + 16) orthoPineBias = -1.15; // Bright sunlit broadleaf foliage
+    }
+    const rxW = wx * 0.80 + wz * 0.60;
+    const rzW = -wx * 0.60 + wz * 0.80;
     const groveNoise =
-      Math.sin(wx * 0.038 + 0.7) * Math.cos(wz * 0.034 - 0.5) +
-      (hash(Math.floor(wx / 18), Math.floor(wz / 18)) - 0.5) * 0.85;
+      orthoPineBias +
+      0.45 * Math.sin(rxW * 0.023 + 0.7) * Math.cos(rzW * 0.029 - 0.5) +
+      0.28 * Math.sin((rxW + rzW) * 0.051 + 1.4);
 
     let species: TreeSpecies;
     if (pk.h < 3.2) {
       species = 'haie';
     } else if (spByte > 200) {
-      // BD Forêt: mixte (conifères + feuillus en bosquets cohérents, tous âges)
-      species = (pk.h >= 6.2 && groveNoise > -0.22) || (pk.h >= 3.6 && groveNoise > 0.25) ? 'pin_maritime' : 'feuillus';
+      // BD Forêt: mixte — guided by real BD ORTHO foliage reflectance!
+      species = groveNoise >= -0.05 ? 'pin_maritime' : 'feuillus';
     } else if (spByte > 130) {
       // BD Forêt: feuillus
       species = pk.h >= 3.6 ? 'feuillus' : 'haie';
@@ -2366,18 +3129,11 @@ export function synthesizeIgnVectorMultipass(params: {
       // Historic urban squares/avenues (e.g. Bordeaux Place de la Bourse): broadleaf plane trees (platanes)
       species = pk.h >= 3.6 ? 'feuillus' : 'haie';
     } else {
-      // Coastal Gironde residential villages outside BD Forêt: realistic multi-age mix of maritime pines & broadleaf oaks!
+      // Outside BD Forêt (including young pine plantations & residential trees): follow real BD ORTHO canopy tone!
       if (pk.h < 3.6) {
         species = 'haie';
       } else {
-        species =
-          pk.h >= 7.8
-            ? groveNoise > -0.22
-              ? 'pin_maritime'
-              : 'feuillus'
-            : groveNoise > 0.22
-              ? 'pin_maritime'
-              : 'feuillus';
+        species = groveNoise >= 0.0 ? 'pin_maritime' : 'feuillus';
       }
     }
 
@@ -2469,22 +3225,37 @@ export function synthesizeIgnVectorMultipass(params: {
     const crownR8 = dirs8.map((_, d) => rBase * (0.78 + 0.42 * hash(wx + d * 3.1, wz + d * 5.7)));
     const gy = sampleMntY(wx, wz);
     const spByte = maskData[idx * 4 + 2];
+    let orthoBiasB = 0;
+    if (coastalEnv.orthoRgba && coastalEnv.gridN > 0) {
+      const ex = Math.min(coastalEnv.gridN - 1, Math.floor((cand.ix / maskN) * coastalEnv.gridN));
+      const ez = Math.min(coastalEnv.gridN - 1, Math.floor((cand.iz / maskN) * coastalEnv.gridN));
+      const oi = (ez * coastalEnv.gridN + ex) * 4;
+      const r = coastalEnv.orthoRgba[oi];
+      const g = coastalEnv.orthoRgba[oi + 1];
+      const b = coastalEnv.orthoRgba[oi + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (luma < 86 && g < 92) orthoBiasB = 1.25;
+      else if (luma > 98 && g > b + 16) orthoBiasB = -1.15;
+    }
+    const rxB = wx * 0.80 + wz * 0.60;
+    const rzB = -wx * 0.60 + wz * 0.80;
     const groveN =
-      Math.sin(wx * 0.038 + 0.7) * Math.cos(wz * 0.034 - 0.5) +
-      (hash(Math.floor(wx / 18), Math.floor(wz / 18)) - 0.5) * 0.85;
+      orthoBiasB +
+      0.45 * Math.sin(rxB * 0.023 + 0.7) * Math.cos(rzB * 0.029 - 0.5) +
+      0.28 * Math.sin((rxB + rzB) * 0.051 + 1.4);
     const isDenseCity = vectors.buildings.length >= 135 && spanM <= 320;
     const sp: TreeSpecies =
       h < 3.0
         ? 'haie'
         : spByte > 200
-          ? groveN > 0.0
+          ? groveN >= 0.0
             ? 'pin_maritime'
             : 'feuillus'
           : spByte > 130
             ? 'feuillus'
             : spByte > 40
               ? 'pin_maritime'
-              : h > 5.2 && !isDenseCity && groveN > 0.08
+              : h > 4.2 && !isDenseCity && groveN >= 0.0
                 ? 'pin_maritime'
                 : h >= 3.6
                   ? 'feuillus'
@@ -2504,9 +3275,10 @@ export function synthesizeIgnVectorMultipass(params: {
     });
     treeCount++;
   }
+  } // end if (spanM <= 1024)
 
   // Add all BD TOPO + BDNB buildings at TRUE 1:1 architectural heights,
-  // cleaning nested/duplicate IGN sub-polygons so NO mini-house EVER sits absurdly on a large roof!
+  // verified against IGN LiDAR HD MNS relief & IGN BD ORTHO aerial roof color!
   type BldgDraft = Extract<DrawItem, { kind: 'bldg' }> & {
     area: number;
     minD: number;
@@ -2517,6 +3289,77 @@ export function synthesizeIgnVectorMultipass(params: {
     skip: boolean;
   };
   const bldgDrafts: BldgDraft[] = [];
+
+  const analyzeLidarOrthoRoof = (
+    ring: Array<[number, number]>,
+    cx: number,
+    cz: number,
+  ): { mnsRelief: number; mnsMax: number; terraRatio: number; slateRatio: number; sampleCount: number } => {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < ring.length; i++) {
+      const x = ring[i][0];
+      const z = ring[i][1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const mnsVals: number[] = [];
+    let terraHits = 0;
+    let slateHits = 0;
+    let orthoSamples = 0;
+    const envN = coastalEnv.gridN;
+    const orthoRgba = coastalEnv.orthoRgba;
+
+    const samplePoint = (px: number, pz: number) => {
+      const mVal = sampleGrid(dsm.mns, dsm.size, spanM, px, pz);
+      if (Number.isFinite(mVal)) mnsVals.push(mVal);
+      if (orthoRgba && envN > 0) {
+        const u = (px + halfM) / spanM;
+        const v = (pz + halfM) / spanM;
+        if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+          const ex = Math.min(envN - 1, Math.floor(u * envN));
+          const ez = Math.min(envN - 1, Math.floor(v * envN));
+          const oi = (ez * envN + ex) * 4;
+          const r = orthoRgba[oi];
+          const g = orthoRgba[oi + 1];
+          const b = orthoRgba[oi + 2];
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          orthoSamples++;
+          if (r > 100 && r - b >= 22 && r >= g + 6) {
+            terraHits++;
+          } else if (luma >= 38 && luma <= 145 && r - b <= 12 && sat <= 36) {
+            slateHits++;
+          }
+        }
+      }
+    };
+
+    const steps = 5;
+    for (let gy = 0; gy < steps; gy++) {
+      const pz = minZ + ((gy + 0.5) / steps) * (maxZ - minZ);
+      for (let gx = 0; gx < steps; gx++) {
+        const px = minX + ((gx + 0.5) / steps) * (maxX - minX);
+        if (pointInRing(px, pz, ring)) {
+          samplePoint(px, pz);
+        }
+      }
+    }
+    if (mnsVals.length === 0) samplePoint(cx, cz);
+
+    mnsVals.sort((a, b) => a - b);
+    const p20 = mnsVals[Math.floor((mnsVals.length - 1) * 0.2)] ?? 0;
+    const p90 = mnsVals[Math.floor((mnsVals.length - 1) * 0.9)] ?? p20;
+    const mnsMax = mnsVals[mnsVals.length - 1] ?? p90;
+    return {
+      mnsRelief: Math.max(0, p90 - p20),
+      mnsMax,
+      terraRatio: orthoSamples > 0 ? terraHits / orthoSamples : 0,
+      slateRatio: orthoSamples > 0 ? slateHits / orthoSamples : 0,
+      sampleCount: mnsVals.length,
+    };
+  };
 
   for (const b of vectors.buildings) {
     const nPts = b.ring.length - 1;
@@ -2545,15 +3388,134 @@ export function synthesizeIgnVectorMultipass(params: {
     const area = polygonArea(ccwRing);
     if (area < 4.0) continue;
 
+    // In ISO multi-tile mode, skip strictly-outside +18 m WFS buffer buildings (only keep interior & border-straddling buildings);
+    // in PLAN mode, keep them in the outer canvas gutter (clipped invisibly on screen by planMin..planMax) to cast seamless cross-tile shadows!
+    if (clipPadM > 0 && !isPlan) {
+      const touchesTile = ccwRing.some(
+        ([x, z]) => Math.abs(x) <= halfM + 0.6 && Math.abs(z) <= halfM + 0.6,
+      );
+      if (!touchesTile) continue;
+    }
+
     const mnt = sampleGrid(dsm.mnt, dsm.size, spanM, cx, cz);
     const mns = sampleGrid(dsm.mns, dsm.size, spanM, cx, cz);
-    const baseY = Math.max(0, mnt - dsm.minMnt) * reliefScale;
+    // CRITICAL: use global minMntRef via sampleMntY(cx, cz) — NEVER local dsm.minMnt — so inland cities like Bordeaux (+15..+35 m)
+    // sit flush on their streets and align to the exact millimeter across neighboring 512 m tiles!
+    const baseY = sampleMntY(cx, cz);
     const lidarH = Math.max(0, mns - mnt);
-    const wallH = Math.max(3.0, b.heightM);
+    const obbFoot = computePrincipalAxis(ccwRing);
+    const minorSpan = Math.min(obbFoot.lenU, obbFoot.lenV);
+    // Discard pathological ultra-thin BD TOPO slivers / courtyard lightwell strips that create floating needle-towers
+    if (minorSpan < 1.75 || (minorSpan < 2.35 && area < 14)) continue;
+
+    let wallH = Math.max(3.0, b.heightM);
+    // Prevent narrow annexes / stairwells from shooting up like 14 m chimneys
+    if (minorSpan < 4.2 && area < 45) {
+      wallH = Math.min(wallH, Math.max(3.2, minorSpan * 2.1));
+    }
+
+    // Direct 50 cm IGN LiDAR HD MNS roof-plane fitting (flat / gable_u / gable_v / hip / shed)
+    // + IGN BD ORTHO aerial roof color + French architectural scale rules!
+    const lidarFit = fitLidarRoof(ccwRing, obbFoot, dsm, mnt, b.heightM);
+    const roofStats = analyzeLidarOrthoRoof(ccwRing, cx, cz);
+
+    // Anchor wall eave height gently toward real LiDAR HD MNS cornice height when reliable
+    if (lidarFit.eaveH !== null && lidarFit.confidence >= 0.45 && !(minorSpan < 4.2 && area < 45)) {
+      wallH = Math.max(3.0, wallH * 0.38 + lidarFit.eaveH * 0.62);
+    }
+
+    let resolvedRoofType = b.roofType;
+    const obbFillRatio = area / Math.max(1, obbFoot.lenU * obbFoot.lenV);
+    const isGenuineIndustrialOrBunker = b.usage === 'industriel' || b.wallMat === 'beton';
+    const isHistoricStonePalace =
+      !isGenuineIndustrialOrBunker &&
+      (b.wallMat === 'pierre' || b.era === 'ancien' || wallH >= 11.5) &&
+      (b.roofType === 'slate' || (roofStats.slateRatio >= 0.26 && roofStats.terraRatio < 0.22));
+    // Concave U/L/courtyard palaces have a large OBB minorSpan even though their wings are 12-16 m wide!
+    const isWideSpanHall =
+      obbFillRatio >= 0.72 && ((minorSpan >= 22.0 && area >= 520) || minorSpan >= 27.0);
+    const isHighRiseTower = wallH >= 19.5 && roofStats.terraRatio < 0.34 && roofStats.slateRatio < 0.28;
+    const isLargeModernBlock =
+      (b.usage === 'industriel' || b.era === 'moderne' || b.era === 'contemporain') &&
+      obbFillRatio >= 0.72 &&
+      area >= 360 &&
+      minorSpan >= 15.0 &&
+      roofStats.terraRatio < 0.30 &&
+      roofStats.slateRatio < 0.28;
+
+    if (isHistoricStonePalace && (lidarFit.mnsRelief >= 0.9 || roofStats.slateRatio >= 0.32 || b.roofType === 'slate')) {
+      // Historic Bordeaux stone palaces / mansard roofs (e.g. Place de la Bourse) keep slate mansards & lucarnes!
+      resolvedRoofType = 'slate';
+    } else if (
+      (isWideSpanHall && resolvedRoofType !== 'slate') ||
+      isHighRiseTower ||
+      isLargeModernBlock ||
+      (lidarFit.kind === 'flat' &&
+        lidarFit.confidence >= 0.52 &&
+        (lidarFit.flatRmse <= 0.28 || (roofStats.terraRatio < 0.44 && roofStats.slateRatio < 0.32)))
+    ) {
+      // Wide halls, high-rise towers, and MNS-verified flat terrace decks stay crisp flat roofs!
+      resolvedRoofType = 'flat';
+    } else if (
+      resolvedRoofType === 'flat' &&
+      !isGenuineIndustrialOrBunker &&
+      !isWideSpanHall &&
+      minorSpan < 18.0 &&
+      area < 380 &&
+      wallH >= 4.2 &&
+      wallH < 16.0 &&
+      ((lidarFit.kind !== 'flat' && lidarFit.confidence >= 0.42 && lidarFit.mnsRelief >= 1.25) ||
+        roofStats.terraRatio >= 0.36)
+    ) {
+      resolvedRoofType =
+        roofStats.terraRatio >= 0.26
+          ? 'terracotta'
+          : roofStats.slateRatio >= 0.30
+            ? 'slate'
+            : 'terracotta';
+    } else if (
+      resolvedRoofType === 'terracotta' &&
+      wallH >= 9.0 &&
+      roofStats.terraRatio < 0.16 &&
+      roofStats.slateRatio >= 0.34
+    ) {
+      resolvedRoofType = 'slate';
+    } else if (
+      resolvedRoofType === 'slate' &&
+      !isWideSpanHall &&
+      roofStats.terraRatio >= 0.44 &&
+      roofStats.slateRatio < 0.20
+    ) {
+      resolvedRoofType = 'terracotta';
+    }
+
+    const lidarRidgeEst =
+      lidarFit.confidence >= 0.30 && lidarFit.kind !== 'flat'
+        ? lidarFit.ridgeH
+        : roofStats.mnsRelief >= 1.2
+          ? roofStats.mnsRelief * 0.92
+          : lidarH > b.heightM + 0.6
+            ? lidarH - b.heightM
+            : 2.2;
+    // Authentic low-pitch Aquitaine terracotta roofs (~18-22 deg, max ~3.6 m ridge) vs steeper Bordeaux slate mansards (max ~4.6 m)
+    const slopeSpanForCap = lidarFit.kind === 'gable_v' ? Math.max(obbFoot.lenU, obbFoot.lenV) : minorSpan;
+    const maxPitchedRidge =
+      resolvedRoofType === 'slate'
+        ? Math.min(4.6, Math.max(1.8, slopeSpanForCap * 0.27))
+        : Math.min(3.6, Math.max(1.4, slopeSpanForCap * 0.21));
     const ridgeH =
-      b.roofType === 'flat'
+      resolvedRoofType === 'flat'
         ? 0.42
-        : Math.max(1.6, Math.min(4.4, lidarH > b.heightM + 0.6 ? lidarH - b.heightM : 2.3));
+        : Math.max(1.15, Math.min(maxPitchedRidge, lidarRidgeEst));
+
+    const roofFit: RoofFitHint | undefined =
+      resolvedRoofType === 'flat'
+        ? undefined
+        : lidarFit.confidence >= 0.28 && lidarFit.kind !== 'flat'
+          ? { kind: lidarFit.kind, shedUphillDir: lidarFit.shedUphillDir }
+          : b.roofShape === 'gabled'
+            ? { kind: 'gable_u' }
+            : { kind: 'hip' };
 
     bldgDrafts.push({
       kind: 'bldg',
@@ -2564,7 +3526,9 @@ export function synthesizeIgnVectorMultipass(params: {
       baseY,
       wallH,
       ridgeH,
-      roofType: b.roofType,
+      roofType: resolvedRoofType,
+      roofShape: b.roofShape,
+      roofFit,
       wallMat: b.wallMat,
       era: b.era,
       floors: b.floors,
@@ -2581,7 +3545,7 @@ export function synthesizeIgnVectorMultipass(params: {
     });
   }
 
-  // Detect nested/embedded IGN BD TOPO sub-polygons (e.g., stairwell, lanterneau or annex inside/embedded in a large hall roof)
+  // Detect nested/embedded IGN BD TOPO sub-polygons (e.g., stairwell, lanterneau or duplicate sub-part inside a building)
   for (let i = 0; i < bldgDrafts.length; i++) {
     const a = bldgDrafts[i];
     for (let j = 0; j < bldgDrafts.length; j++) {
@@ -2589,49 +3553,187 @@ export function synthesizeIgnVectorMultipass(params: {
       const b = bldgDrafts[j];
       if (b.area < a.area * 2.0) continue;
       if (a.maxSX < b.minSX - 2 || b.maxSX < a.minSX - 2) continue;
-      let insideCount = pointInRing(a.cx, a.cz, b.ring) ? 2 : 0;
+      const centroidIn = pointInRing(a.cx, a.cz, b.ring);
+      if (!centroidIn) continue;
+      let vertsIn = 0;
       for (let k = 0; k < a.ring.length; k++) {
-        if (pointInRing(a.ring[k][0], a.ring[k][1], b.ring)) insideCount++;
+        if (pointInRing(a.ring[k][0], a.ring[k][1], b.ring)) vertsIn++;
       }
-      if (insideCount >= Math.max(2, Math.ceil(a.ring.length * 0.5))) {
-        if (a.wallH <= b.wallH + 1.2) {
+      const insideFrac = vertsIn / Math.max(1, a.ring.length);
+      if (insideFrac >= 0.75) {
+        if (a.wallH <= b.wallH + 1.4) {
           // Embedded lower/equal duplicate sub-part -> discard cleanly!
           a.skip = true;
-        } else {
-          // Legitimate taller rooftop volume (lanterneau / technical penthouse) -> seat cleanly on flat roof, NO orange house!
+        } else if (b.roofType === 'flat' && a.area >= 12 && vertsIn === a.ring.length) {
+          // Legitimate taller rooftop technical penthouse strictly inside a FLAT terrace roof
           a.parentIdx = j;
           a.roofType = 'flat';
           a.baseY = b.baseY + b.wallH;
-          a.wallH = Math.max(1.8, Math.min(4.2, a.wallH - b.wallH));
-          a.ridgeH = 0.32;
+          a.wallH = Math.max(1.6, Math.min(3.8, a.wallH - b.wallH));
+          a.ridgeH = 0.28;
           a.floors = 1;
           a.depth = b.depth - 0.08;
+        } else if (b.roofType !== 'flat' && insideFrac >= 0.85 && a.area < 42) {
+          // Small BD TOPO stairwell/bulkhead poking through a pitched terracotta/slate roof -> discard instead of floating a dark box!
+          a.skip = true;
         }
         break;
       }
     }
   }
 
-  // Resolve exact Painter's depth for buildings whose 2D footprints overlap in screen space
-  // (prevents small rear annexes from drawing over large flat civic halls!)
-  const activeBldgs = bldgDrafts.filter((b) => !b.skip);
-  for (let pass = 0; pass < 3; pass++) {
-    for (let i = 0; i < activeBldgs.length; i++) {
-      const a = activeBldgs[i];
-      for (let j = i + 1; j < activeBldgs.length; j++) {
-        const b = activeBldgs[j];
-        if (a.maxSX < b.minSX - 2 || b.maxSX < a.minSX - 2) continue;
-        // Skip penthouse pairs (already locked to parent.depth - 0.08)
-        if (a.parentIdx >= 0 || b.parentIdx >= 0) continue;
-        // If A's entire footprint is strictly behind B's front-most corner, ensure A draws BEFORE B (A.depth > B.depth)
-        const aBehindB = a.minD > b.minD + 1.2 && a.maxD > b.maxD + 1.2;
-        const bBehindA = b.minD > a.minD + 1.2 && b.maxD > a.maxD + 1.2;
-        if (aBehindB && a.depth <= b.depth) {
-          a.depth = b.depth + 0.15;
-        } else if (bBehindA && b.depth <= a.depth) {
-          b.depth = a.depth + 0.15;
+  // Exact Screen-Column (u, d) Topological Painter's Sort for dense terraced urban blocks (immeubles mitoyens):
+  // Guarantees back-to-front order even for angled rowhouses, long blocks behind corner houses, and L/U courtyards!
+  const activeBldgs: typeof bldgDrafts = [];
+  const draftToActive = new Map<number, number>();
+  for (let i = 0; i < bldgDrafts.length; i++) {
+    if (!bldgDrafts[i].skip) {
+      draftToActive.set(i, activeBldgs.length);
+      activeBldgs.push(bldgDrafts[i]);
+    }
+  }
+
+  const M = activeBldgs.length;
+  if (M > 1) {
+    // Precompute screen-horizontal u = x*rx + z*rz and camera depth d = x*fx + z*fz for every ring vertex
+    const udRings: Array<Array<[number, number]>> = new Array(M);
+    const minUs = new Float64Array(M);
+    const maxUs = new Float64Array(M);
+    for (let i = 0; i < M; i++) {
+      const ring = activeBldgs[i].ring;
+      const ud: Array<[number, number]> = new Array(ring.length);
+      let loU = Infinity;
+      let hiU = -Infinity;
+      for (let k = 0; k < ring.length; k++) {
+        const u = ring[k][0] * rx + ring[k][1] * rz;
+        const d = ring[k][0] * fx + ring[k][1] * fz;
+        ud[k] = [u, d];
+        if (u < loU) loU = u;
+        if (u > hiU) hiU = u;
+      }
+      udRings[i] = ud;
+      minUs[i] = loU;
+      maxUs[i] = hiU;
+    }
+
+    const depthRangeAtU = (ud: Array<[number, number]>, u: number): [number, number] | null => {
+      let dMin = Infinity;
+      let dMax = -Infinity;
+      const n = ud.length;
+      for (let k = 0; k < n; k++) {
+        const a = ud[k];
+        const b = ud[(k + 1) % n];
+        const u0 = a[0];
+        const u1 = b[0];
+        if ((u0 <= u && u1 >= u) || (u1 <= u && u0 >= u)) {
+          const du = u1 - u0;
+          if (Math.abs(du) < 1e-6) {
+            if (a[1] < dMin) dMin = a[1];
+            if (a[1] > dMax) dMax = a[1];
+            if (b[1] < dMin) dMin = b[1];
+            if (b[1] > dMax) dMax = b[1];
+          } else {
+            const t = (u - u0) / du;
+            const d = a[1] + (b[1] - a[1]) * t;
+            if (d < dMin) dMin = d;
+            if (d > dMax) dMax = d;
+          }
         }
       }
+      return dMin <= dMax ? [dMin, dMax] : null;
+    };
+
+    const adj: number[][] = Array.from({ length: M }, () => []);
+    const inDeg = new Int32Array(M);
+
+    // Hard parent -> child constraints for flat-roof penthouses
+    for (let i = 0; i < M; i++) {
+      const pDraft = activeBldgs[i].parentIdx;
+      if (pDraft >= 0) {
+        const pIdx = draftToActive.get(pDraft);
+        if (pIdx !== undefined && pIdx !== i) {
+          adj[pIdx].push(i);
+          inDeg[i]++;
+        }
+      }
+    }
+
+    // Exact screen-column occlusion edges between every pair of horizontally overlapping nearby buildings
+    const sampleFracs = [0.2, 0.5, 0.8];
+    for (let i = 0; i < M; i++) {
+      const a = activeBldgs[i];
+      const aParent = a.parentIdx >= 0 ? draftToActive.get(a.parentIdx) : undefined;
+      for (let j = i + 1; j < M; j++) {
+        const b = activeBldgs[j];
+        const bParent = b.parentIdx >= 0 ? draftToActive.get(b.parentIdx) : undefined;
+        if (aParent === j || bParent === i) continue;
+        const ovLo = Math.max(minUs[i], minUs[j]);
+        const ovHi = Math.min(maxUs[i], maxUs[j]);
+        if (ovHi - ovLo <= 0.12) continue;
+        if (Math.abs(a.cx - b.cx) + Math.abs(a.cz - b.cz) > 110) continue;
+
+        let aBehindVotes = 0;
+        let bBehindVotes = 0;
+        for (let s = 0; s < sampleFracs.length; s++) {
+          const u = ovLo + (ovHi - ovLo) * sampleFracs[s];
+          const rA = depthRangeAtU(udRings[i], u);
+          const rB = depthRangeAtU(udRings[j], u);
+          if (!rA || !rB) continue;
+          const midA = (rA[0] + rA[1]) * 0.5;
+          const midB = (rB[0] + rB[1]) * 0.5;
+          // Larger depth = farther from camera = drawn FIRST
+          if (rA[0] >= rB[1] - 0.35 || midA > midB + 0.18) {
+            aBehindVotes++;
+          } else if (rB[0] >= rA[1] - 0.35 || midB > midA + 0.18) {
+            bBehindVotes++;
+          }
+        }
+
+        if (aBehindVotes > 0 && bBehindVotes === 0) {
+          adj[i].push(j);
+          inDeg[j]++;
+        } else if (bBehindVotes > 0 && aBehindVotes === 0) {
+          adj[j].push(i);
+          inDeg[i]++;
+        }
+      }
+    }
+
+    // Greedy max-natural-depth Kahn topological sort (breaks any rare concave Escher cycle at farthest remaining building)
+    const visited = new Uint8Array(M);
+    const ordered: number[] = [];
+    for (let step = 0; step < M; step++) {
+      let bestIdx = -1;
+      let bestDepth = -Infinity;
+      for (let i = 0; i < M; i++) {
+        if (!visited[i] && inDeg[i] === 0 && activeBldgs[i].depth > bestDepth) {
+          bestDepth = activeBldgs[i].depth;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) {
+        // Cycle break: pick the farthest remaining unvisited building
+        for (let i = 0; i < M; i++) {
+          if (!visited[i] && activeBldgs[i].depth > bestDepth) {
+            bestDepth = activeBldgs[i].depth;
+            bestIdx = i;
+          }
+        }
+      }
+      visited[bestIdx] = 1;
+      ordered.push(bestIdx);
+      for (const nxt of adj[bestIdx]) {
+        inDeg[nxt]--;
+      }
+    }
+
+    // Reassign strictly descending depths from the sorted physical depth distribution so:
+    // 1) Buildings draw in EXACT topological order
+    // 2) Trees and walls still interleave accurately at physical depths!
+    const sortedDepths = activeBldgs.map((b) => b.depth).sort((a, b) => b - a);
+    for (let k = 0; k < M; k++) {
+      const idx = ordered[k];
+      activeBldgs[idx].depth = sortedDepths[k] - k * 1e-4;
     }
   }
 
@@ -2791,7 +3893,7 @@ export function synthesizeIgnVectorMultipass(params: {
       twigUnder?: { x0: number; y0: number; x1: number; y1: number; w: number; col: string };
     };
 
-    const traceTuftPath = (ctx: CanvasRenderingContext2D, t: CanopyTuft) => {
+    const traceTuftPath = (ctx: AnyCanvas2D, t: CanopyTuft) => {
       ctx.beginPath();
       if (t.style === 'pine_needle') {
         // Feathery irregular radiating maritime-pine needle spray (NOT a regular gear or flat oval!)
@@ -3551,7 +4653,7 @@ export function synthesizeIgnVectorMultipass(params: {
     const baseByte = encodeShadowHByte(wallGroundY, 0, 4);
     const topByte = encodeShadowHByte(wallGroundY, it.heightM, 6);
 
-    const traceFace = (ctx: CanvasRenderingContext2D) => {
+    const traceFace = (ctx: AnyCanvas2D) => {
       ctx.beginPath();
       ctx.moveTo(b0[0], b0[1]);
       ctx.lineTo(b1[0], b1[1]);
@@ -3559,7 +4661,7 @@ export function synthesizeIgnVectorMultipass(params: {
       ctx.lineTo(t0[0], t0[1]);
       ctx.closePath();
     };
-    const traceCap = (ctx: CanvasRenderingContext2D) => {
+    const traceCap = (ctx: AnyCanvas2D) => {
       ctx.beginPath();
       ctx.moveTo(t0[0], t0[1]);
       ctx.lineTo(t1[0], t1[1]);
@@ -3641,7 +4743,7 @@ export function synthesizeIgnVectorMultipass(params: {
     const n = it.ring.length;
     const obb = computePrincipalAxis(it.ring);
     const eaveY = it.baseY + it.wallH;
-    const isFlatRoof = it.roofType === 'flat' || n > 12;
+    const isFlatRoof = it.roofType === 'flat';
     const parapetH = isFlatRoof ? (obb.lenU > 16 ? 0.80 : 0.58) : 0;
     const wallTopY = eaveY + parapetH;
     const apexY = eaveY + it.ridgeH;
@@ -3717,7 +4819,7 @@ export function synthesizeIgnVectorMultipass(params: {
         const [x1, z1] = it.ring[j];
         const wallN = encodeNormalRgb(wnx, 0.14, wnz);
 
-        const traceWallQuad = (ctx: CanvasRenderingContext2D) => {
+        const traceWallQuad = (ctx: AnyCanvas2D) => {
           ctx.beginPath();
           ctx.moveTo(botPts[i][0], botPts[i][1]);
           ctx.lineTo(botPts[j][0], botPts[j][1]);
@@ -3842,7 +4944,7 @@ export function synthesizeIgnVectorMultipass(params: {
             if (lenM >= 4.2 && nBays === 0 && wallSeed > 0.25) nBays = 1;
           }
 
-          if (nBays >= 1 && projWidthPx / nBays >= 5.0) {
+          if (nBays >= 1 && projWidthPx / nBays >= 4.2) {
             const winWM = isContemporary
               ? Math.min(1.22, lenM / (nBays * 2.8))
               : isHistoricCollectif
@@ -3895,7 +4997,7 @@ export function synthesizeIgnVectorMultipass(params: {
                 const q3 = proj(wx0, wy1, wz0);
 
                 // Subtle pale cream stone frame on historic buildings
-                if (isHistoric && !isContemporary && bayPx >= 9.0) {
+                if (isHistoric && !isContemporary && bayPx >= 6.0) {
                   const padU = 0.10 / lenM;
                   const f0 = proj(x0 + (x1 - x0) * Math.max(0.02, u0 - padU), wy0 - 0.06, z0 + (z1 - z0) * Math.max(0.02, u0 - padU));
                   const f1 = proj(x0 + (x1 - x0) * Math.min(0.98, u1 + padU), wy0 - 0.06, z0 + (z1 - z0) * Math.min(0.98, u1 + padU));
@@ -3912,7 +5014,7 @@ export function synthesizeIgnVectorMultipass(params: {
                 }
 
                 // Delicate shutters on traditional French houses
-                if (!isDoor && !isShopfront && hasShutters && bayPx >= 8.5) {
+                if (!isDoor && !isShopfront && hasShutters && bayPx >= 6.0) {
                   const sdu = shutWM / lenM;
                   const suL = Math.max(0.03, u0 - sdu);
                   const suR = Math.min(0.97, u1 + sdu);
@@ -4039,23 +5141,16 @@ export function synthesizeIgnVectorMultipass(params: {
           : pick(roofTerraTones);
 
     if (!isFlatRoof) {
-      // Compute footprint area & rectangular fill ratio to distinguish simple 2/4-pan roofs from L/T/U multi-wing villas!
-      let polyArea2 = 0;
-      for (let i = 0; i < n; i++) {
-        const j = (i + 1) % n;
-        polyArea2 += it.ring[i][0] * it.ring[j][1] - it.ring[j][0] * it.ring[i][1];
-      }
-      const polyArea = Math.abs(polyArea2) * 0.5;
-      const fillRatio = polyArea / Math.max(1, obb.lenU * obb.lenV);
-      const isElongated = obb.lenU > obb.lenV * 1.12 && obb.lenU > 4.6;
-      const useGable = isElongated && n === 4 && fillRatio >= 0.87 && it.seed < 0.72;
-      const useUnifiedRoofSolver = !useGable;
+      // Always use the unified LiDAR-fitted architectural roof solver (handles gable_u, gable_v, shed, convex hip & concave CSG!)
+      const useUnifiedRoofSolver = true;
 
-      // True metric 42 cm roof overhang (débord de toiture!)
-      const overhangM = Math.min(0.44, Math.min(obb.lenU, obb.lenV) * 0.09);
+      // True metric roof overhang (débord de toiture!)
+      const overhangM = Math.min(0.40, Math.min(obb.lenU, obb.lenV) * 0.08);
       const overhangRing = offsetPolygonCcw(it.ring, overhangM);
       const eaveDropY = eaveY - 0.14;
       const overhangPts = overhangRing.map(([x, z]) => proj(x, eaveDropY, z));
+      const isElongated = obb.lenU > obb.lenV * 1.12 && obb.lenU > 4.6;
+      const useGable = false;
 
       const isSlate = it.roofType === 'slate';
 
@@ -4083,9 +5178,44 @@ export function synthesizeIgnVectorMultipass(params: {
       const ridgeWorldAnchors: Array<[number, number]> = [];
 
       if (useUnifiedRoofSolver) {
-        // === UNIFIED EVENT-DRIVEN STRAIGHT-SKELETON ROOF SOLVER (SHARED 1:1 WITH 3D LIBRE!) ===
-        // Handles 4-slope hipped/pyramid roofs AND L, T, U & stepped French villas with true wing ridges, hips (arêtiers) & zinc valleys (noues)!
-        const solved = solveArchitecturalRoof(it.ring, eaveY, it.ridgeH);
+        // === UNIFIED LIDAR-FITTED ARCHITECTURAL ROOF SOLVER (SHARED 1:1 WITH 3D LIBRE!) ===
+        // Handles LiDAR-fitted 2-slope gables (along U or V), 1-slope monopentes (shed), exact convex hips, and L/T/U CSG!
+        const solved = solveArchitecturalRoof(it.ring, eaveY, it.ridgeH, it.roofFit);
+
+        // Render front-facing solid gable / shed upper walls (pignons) cleanly beneath the overhanging roof slopes!
+        for (const gw of solved.gableWalls) {
+          if (gw.pts.length < 3) continue;
+          if (gw.normal[0] * fx + gw.normal[2] * fz >= 0.04) continue;
+          const gPts2d = gw.pts.map(([x, y, z]) => proj(x, y, z));
+          let lowP = gPts2d[0];
+          let highP = gPts2d[0];
+          for (let gi = 1; gi < gPts2d.length; gi++) {
+            if (gPts2d[gi][1] > lowP[1]) lowP = gPts2d[gi];
+            if (gPts2d[gi][1] < highP[1]) highP = gPts2d[gi];
+          }
+          const traceGable = (ctx: AnyCanvas2D) => {
+            ctx.beginPath();
+            gPts2d.forEach(([sx, sy], k) => (k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy)));
+            ctx.closePath();
+          };
+          traceGable(aCtx);
+          aCtx.fillStyle = wallCol;
+          aCtx.fill();
+          aCtx.strokeStyle = 'rgba(58, 48, 42, 0.36)';
+          aCtx.lineWidth = Math.max(0.45, INK_HAIR * 0.65);
+          aCtx.stroke();
+
+          traceGable(nCtx);
+          nCtx.fillStyle = encodeNormalRgb(gw.normal[0], 0.12, gw.normal[2]);
+          nCtx.fill();
+
+          const gGrad = hCtx.createLinearGradient(lowP[0], lowP[1], highP[0], highP[1]);
+          gGrad.addColorStop(0, `rgb(${eaveByte},226,128)`);
+          gGrad.addColorStop(1, `rgb(${apexByte},236,128)`);
+          traceGable(hCtx);
+          hCtx.fillStyle = gGrad;
+          hCtx.fill();
+        }
 
         for (let fi = 0; fi < solved.faces.length; fi++) {
           const f = solved.faces[fi];
@@ -4277,7 +5407,7 @@ export function synthesizeIgnVectorMultipass(params: {
 
       // Render each slope with authentic French terracotta/slate tiles (ZERO harsh black stroke borders!)
       for (const sl of slopes) {
-        const traceSlope = (ctx: CanvasRenderingContext2D) => {
+        const traceSlope = (ctx: AnyCanvas2D) => {
           ctx.beginPath();
           sl.pts2d.forEach(([sx, sy], k) => (k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy)));
           ctx.closePath();
@@ -4396,8 +5526,38 @@ export function synthesizeIgnVectorMultipass(params: {
             }
           }
 
-          // 4) Occasional recessed dark-slate skylight / roof window (Velux) ONLY on primary outer-eave residential slopes
-          if (sl.isOuterEave && sl.widthPx >= 28 && sl.slopeLenPx >= 13 && hash(it.seed * 13, sl.seedIdx) > 0.62) {
+          // 4) French Mansard dormers (lucarnes pierre & ardoise) on Bordeaux slate palaces OR occasional Velux skylight
+          const isMansardRoof =
+            isSlate && (it.roofShape === 'mansard' || (it.wallH >= 9.5 && obb.lenU >= 16));
+          if (isMansardRoof && sl.isOuterEave && sl.widthPx >= 14 && sl.slopeLenPx >= 6) {
+            // Pale zinc upper brisis/terrasson highlight band along the ridge half of the mansard
+            aCtx.strokeStyle = 'rgba(202, 214, 224, 0.42)';
+            aCtx.lineWidth = Math.max(1.2, sl.slopeLenPx * 0.22);
+            aCtx.beginPath();
+            aCtx.moveTo(sl.eaveA[0] + sxV * 0.78, sl.eaveA[1] + syV * 0.78);
+            aCtx.lineTo(sl.eaveB[0] + sxV * 0.78, sl.eaveB[1] + syV * 0.78);
+            aCtx.stroke();
+
+            // Evenly-spaced limestone-framed dormer windows (lucarnes) along the steep lower mansard skirt!
+            const nDormers = Math.max(1, Math.min(12, Math.floor(sl.widthPx / Math.max(8.5, scale * 3.1))));
+            for (let di = 0; di < nDormers; di++) {
+              const fu = (di + 0.5) / nDormers;
+              const fv = 0.28;
+              const dx = sl.eaveA[0] + ex * fu + sxV * fv;
+              const dy = sl.eaveA[1] + ey * fu + syV * fv;
+              const dw = Math.max(2.0, Math.min(4.0, scale * 0.68));
+              const dh = Math.max(2.2, Math.min(4.2, sl.slopeLenPx * 0.34));
+              // Pale Bordeaux limestone lucarne surround
+              aCtx.fillStyle = '#efe5cf';
+              aCtx.fillRect(dx - dw * 0.68, dy - dh * 0.62, dw * 1.36, dh * 1.24);
+              // Dark glazed dormer pane
+              aCtx.fillStyle = '#2d3a4a';
+              aCtx.fillRect(dx - dw * 0.42, dy - dh * 0.36, dw * 0.84, dh * 0.82);
+              // Tiny slate cap pediment
+              aCtx.fillStyle = '#475566';
+              aCtx.fillRect(dx - dw * 0.72, dy - dh * 0.84, dw * 1.44, Math.max(1.0, dh * 0.26));
+            }
+          } else if (sl.isOuterEave && sl.widthPx >= 28 && sl.slopeLenPx >= 13 && hash(it.seed * 13, sl.seedIdx) > 0.62) {
             const fu = 0.34 + hash(sl.seedIdx, it.seed * 11) * 0.32;
             const fv = 0.44;
             const vx = sl.eaveA[0] + ex * fu + sxV * fv;
@@ -4575,7 +5735,7 @@ export function synthesizeIgnVectorMultipass(params: {
       }
     } else {
       // TRUE 3D RECESSED FLAT / COMMERCIAL / CIVIC ROOF WITH ACROTÈRE (PARAPET WALL) & HIGH-CONTRAST ZINC-GRAVEL DECK!
-      const traceCap = (ctx: CanvasRenderingContext2D, pts: Array<[number, number]>) => {
+      const traceCap = (ctx: AnyCanvas2D, pts: Array<[number, number]>) => {
         ctx.beginPath();
         pts.forEach(([sx, sy], k) => (k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy)));
         ctx.closePath();
@@ -4680,7 +5840,7 @@ export function synthesizeIgnVectorMultipass(params: {
           const inZ = dx / elen;
           if (inX * fx + inZ * fz >= 0.04) continue;
 
-          const traceInnerWall = (ctx: CanvasRenderingContext2D) => {
+          const traceInnerWall = (ctx: AnyCanvas2D) => {
             ctx.beginPath();
             ctx.moveTo(innerDeckPts[i][0], innerDeckPts[i][1]);
             ctx.lineTo(innerDeckPts[j][0], innerDeckPts[j][1]);
@@ -4704,7 +5864,7 @@ export function synthesizeIgnVectorMultipass(params: {
       nCtx.restore();
 
       // 2c. Crisp bright zinc-limestone ACROTÈRE coping cap (couvertine) around entire perimeter!
-      const traceCopingRing = (ctx: CanvasRenderingContext2D) => {
+      const traceCopingRing = (ctx: AnyCanvas2D) => {
         ctx.beginPath();
         topPts.forEach(([sx, sy], k) => (k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy)));
         ctx.closePath();
@@ -4739,15 +5899,357 @@ export function synthesizeIgnVectorMultipass(params: {
     }
   };
 
+  // Release ground clipDiamond BEFORE rendering 3D vertical buildings, walls & trees!
+  // Prevents tall buildings near tile back edges from being guillotined along the diagonal diamond,
+  // and lets +18m buffer buildings in PLAN mode write real shadow heights into the outer canvas gutter!
+  aCtx.restore();
+  nCtx.restore();
+  hCtx.restore();
+
   for (const it of items) {
     if (it.kind === 'tree') drawBotanicalTree(it);
     else if (it.kind === 'wall') drawWallSegment(it);
     else drawArchitecturalBuilding(it);
   }
 
-  aCtx.restore();
-  nCtx.restore();
-  hCtx.restore();
+  // 8. REAL 3D BRIDGES (BD TOPO elevated spans + LiDAR HD MNS deck elevation + piers/arches + Bordeaux landmarks!)
+  const drawBridge3DIso = (br: BridgeSpan3D) => {
+    const sts = br.stations;
+    if (sts.length < 2) return;
+    const hw = br.widthM * 0.5;
+    const thick = br.deckThickM;
+    const isStone = br.style === 'pierre' || br.style === 'stone_arch';
+    const isAquitaine = br.style === 'aquitaine';
+    const isChaban = br.style === 'chaban';
+
+    const pierColLight = isStone ? '#e6d3b2' : '#d8d4cc';
+    const pierColDark = isStone ? '#b89f7c' : '#a8a49c';
+    const girderCol = isStone
+      ? br.style === 'pierre'
+        ? '#cf9b76'
+        : '#d9c4a2'
+      : isAquitaine
+        ? '#7d8a96'
+        : isChaban
+          ? '#e4e8ec'
+          : '#c9c5bc';
+    const parapetCol = isStone ? '#efe1c4' : '#e6e2da';
+    const roadCol = isStone ? '#8c8a86' : '#656e78';
+
+    // Determine which side normal (+n or -n) faces the camera so we draw the visible front bridge flank!
+    const midSt = sts[Math.floor(sts.length * 0.5)];
+    const sideDot = midSt.nx * fx + midSt.nz * fz;
+    const visSide = sideDot < 0 ? 1 : -1;
+
+    const fillQuad3D = (
+      ctx: AnyCanvas2D,
+      p0: [number, number, number],
+      p1: [number, number, number],
+      p2: [number, number, number],
+      p3: [number, number, number],
+      fill: string,
+      stroke?: string,
+      lw = INK_HAIR,
+    ) => {
+      const s0 = proj(p0[0], p0[1], p0[2]);
+      const s1 = proj(p1[0], p1[1], p1[2]);
+      const s2 = proj(p2[0], p2[1], p2[2]);
+      const s3 = proj(p3[0], p3[1], p3[2]);
+      ctx.beginPath();
+      ctx.moveTo(s0[0], s0[1]);
+      ctx.lineTo(s1[0], s1[1]);
+      ctx.lineTo(s2[0], s2[1]);
+      ctx.lineTo(s3[0], s3[1]);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+      }
+    };
+
+    // 8a. Bridge Piers (with pointed triangular cutwaters on Pont de Pierre & masonry bridges!)
+    const sortedPiers = [...br.piers].sort((a, b) => depthOf(b.x, b.z) - depthOf(a.x, a.z));
+    for (const p of sortedPiers) {
+      const ht = p.thickM * 0.5;
+      const pw = p.halfW;
+      const fx0 = p.x + p.nx * visSide * pw - p.tx * ht;
+      const fz0 = p.z + p.nz * visSide * pw - p.tz * ht;
+      const fx1 = p.x + p.nx * visSide * pw + p.tx * ht;
+      const fz1 = p.z + p.nz * visSide * pw + p.tz * ht;
+      const bx0 = p.x - p.nx * visSide * pw - p.tx * ht;
+      const bz0 = p.z - p.nz * visSide * pw - p.tz * ht;
+      const bx1 = p.x - p.nx * visSide * pw + p.tx * ht;
+      const bz1 = p.z - p.nz * visSide * pw + p.tz * ht;
+
+      // Subtle waterline foam collar around river piers
+      const wColP = proj(p.x + p.nx * visSide * (pw * 0.6), p.botY + 1.55, p.z + p.nz * visSide * (pw * 0.6));
+      aCtx.save();
+      aCtx.strokeStyle = 'rgba(242, 232, 212, 0.38)';
+      aCtx.lineWidth = Math.max(0.9, scale * 0.35);
+      aCtx.beginPath();
+      aCtx.ellipse(wColP[0], wColP[1], Math.max(2.0, scale * (ht + 1.2)), Math.max(1.0, scale * 0.65), 0, 0, Math.PI * 2);
+      aCtx.stroke();
+      aCtx.restore();
+
+      // Side longitudinal face of pier (under deck)
+      const sideSign = p.tx * fx + p.tz * fz < 0 ? 1 : -1;
+      const sx0 = sideSign > 0 ? fx1 : fx0;
+      const sz0 = sideSign > 0 ? fz1 : fz0;
+      const sx1 = sideSign > 0 ? bx1 : bx0;
+      const sz1 = sideSign > 0 ? bz1 : bz0;
+      fillQuad3D(
+        aCtx,
+        [sx0, p.botY + 1.4, sz0],
+        [sx1, p.botY + 1.4, sz1],
+        [sx1, p.topY, sz1],
+        [sx0, p.topY, sz0],
+        pierColDark,
+        'rgba(48, 38, 32, 0.55)',
+      );
+
+      if (p.pointedCutwater) {
+        // Pointed triangular avant-bec protruding into the Garonne current!
+        const tipX = p.x + p.nx * visSide * (pw + 2.8);
+        const tipZ = p.z + p.nz * visSide * (pw + 2.8);
+        const capY = Math.min(p.topY, p.botY + 1.5 + (p.topY - (p.botY + 1.5)) * 0.78);
+        fillQuad3D(
+          aCtx,
+          [fx0, p.botY + 1.4, fz0],
+          [tipX, p.botY + 1.4, tipZ],
+          [tipX, capY, tipZ],
+          [fx0, capY, fz0],
+          pierColLight,
+          'rgba(48, 38, 32, 0.55)',
+        );
+        fillQuad3D(
+          aCtx,
+          [tipX, p.botY + 1.4, tipZ],
+          [fx1, p.botY + 1.4, fz1],
+          [fx1, capY, fz1],
+          [tipX, capY, tipZ],
+          pierColDark,
+          'rgba(48, 38, 32, 0.55)',
+        );
+      } else {
+        fillQuad3D(
+          aCtx,
+          [fx0, p.botY + 1.4, fz0],
+          [fx1, p.botY + 1.4, fz1],
+          [fx1, p.topY, fz1],
+          [fx0, p.topY, fz0],
+          pierColLight,
+          'rgba(48, 38, 32, 0.55)',
+        );
+      }
+    }
+
+    // 8b. Sculpted Masonry Arches (Pont de Pierre 17 arches & historic stone bridges)
+    if (isStone && br.piers.length >= 2) {
+      for (let pi = 0; pi < br.piers.length - 1; pi++) {
+        const pA = br.piers[pi];
+        const pB = br.piers[pi + 1];
+        const spanD = Math.hypot(pB.x - pA.x, pB.z - pA.z);
+        if (spanD > 42 || spanD < 8) continue;
+        const archSteps = 8;
+        const archPtsTop: Array<[number, number]> = [];
+        const archPtsBot: Array<[number, number]> = [];
+        const springY = Math.max(pA.botY + 2.2, Math.min(pA.topY, pB.topY) - 3.6);
+        const crownY = Math.max(springY + 1.4, (pA.topY + pB.topY) * 0.5 + 0.5);
+        for (let k = 0; k <= archSteps; k++) {
+          const t = k / archSteps;
+          const ax = pA.x + (pB.x - pA.x) * t + pA.nx * visSide * hw;
+          const az = pA.z + (pB.z - pA.z) * t + pA.nz * visSide * hw;
+          const archCurve = Math.sin(t * Math.PI);
+          const botY = springY + (crownY - springY) * Math.pow(archCurve, 0.72);
+          const topY = (pA.topY + (pB.topY - pA.topY) * t) + thick * 0.65;
+          archPtsTop.push(proj(ax, topY, az));
+          archPtsBot.push(proj(ax, botY, az));
+        }
+        aCtx.beginPath();
+        archPtsTop.forEach(([sx, sy], k) => (k === 0 ? aCtx.moveTo(sx, sy) : aCtx.lineTo(sx, sy)));
+        for (let k = archPtsBot.length - 1; k >= 0; k--) {
+          aCtx.lineTo(archPtsBot[k][0], archPtsBot[k][1]);
+        }
+        aCtx.closePath();
+        aCtx.fillStyle = girderCol;
+        aCtx.fill();
+        aCtx.strokeStyle = 'rgba(54, 42, 34, 0.62)';
+        aCtx.lineWidth = Math.max(0.6, INK_HAIR);
+        aCtx.stroke();
+      }
+    }
+
+    // 8c. Elevated Box-Girder Side Fascia + Elevated Roadway Deck + Guardrails + Real Heightmap Shadows!
+    const deckNormal = encodeNormalRgb(0, 1, 0);
+    const flankNormal = encodeNormalRgb(midSt.nx * visSide, 0.08, midSt.nz * visSide);
+
+    for (let i = 0; i < sts.length - 1; i++) {
+      const a = sts[i];
+      const b = sts[i + 1];
+      const aL: [number, number, number] = [a.x - a.nx * hw, a.deckY, a.z - a.nz * hw];
+      const aR: [number, number, number] = [a.x + a.nx * hw, a.deckY, a.z + a.nz * hw];
+      const bR: [number, number, number] = [b.x + b.nx * hw, b.deckY, b.z + b.nz * hw];
+      const bL: [number, number, number] = [b.x - b.nx * hw, b.deckY, b.z - b.nz * hw];
+
+      // Camera-facing vertical girder fascia wall
+      const fa0: [number, number, number] = visSide > 0 ? aR : aL;
+      const fb0: [number, number, number] = visSide > 0 ? bR : bL;
+      fillQuad3D(
+        aCtx,
+        [fa0[0], a.deckY - thick, fa0[2]],
+        [fb0[0], b.deckY - thick, fb0[2]],
+        [fb0[0], b.deckY + 0.35, fb0[2]],
+        [fa0[0], a.deckY + 0.35, fa0[2]],
+        girderCol,
+        'rgba(44, 38, 36, 0.58)',
+      );
+      fillQuad3D(
+        nCtx,
+        [fa0[0], a.deckY - thick, fa0[2]],
+        [fb0[0], b.deckY - thick, fb0[2]],
+        [fb0[0], b.deckY + 0.35, fb0[2]],
+        [fa0[0], a.deckY + 0.35, fa0[2]],
+        flankNormal,
+      );
+
+      // Top elevated roadway deck (sidewalks + asphalt)
+      fillQuad3D(aCtx, aL, aR, bR, bL, parapetCol);
+      const roadW = hw * 0.80;
+      const rAL: [number, number, number] = [a.x - a.nx * roadW, a.deckY + 0.04, a.z - a.nz * roadW];
+      const rAR: [number, number, number] = [a.x + a.nx * roadW, a.deckY + 0.04, a.z + a.nz * roadW];
+      const rBR: [number, number, number] = [b.x + b.nx * roadW, b.deckY + 0.04, b.z + b.nz * roadW];
+      const rBL: [number, number, number] = [b.x - b.nx * roadW, b.deckY + 0.04, b.z - b.nz * roadW];
+      fillQuad3D(aCtx, rAL, rAR, rBR, rBL, roadCol);
+      fillQuad3D(nCtx, aL, aR, bR, bL, deckNormal);
+
+      // Write REAL elevated bridge altitude into heightmap so WebGL solar raymarching casts true shadow onto Garonne!
+      const deckHByte = encodeShadowHByte((a.deckY + b.deckY) * 0.5, 0.5, 4);
+      fillQuad3D(hCtx, aL, aR, bR, bL, `rgb(${deckHByte},248,0)`);
+
+      // Centerline lane dashes & outer parapets
+      const cA = proj(a.x, a.deckY + 0.06, a.z);
+      const cB = proj(b.x, b.deckY + 0.06, b.z);
+      if (i % 2 === 0 && br.widthM >= 7.5) {
+        aCtx.strokeStyle = 'rgba(250, 246, 236, 0.72)';
+        aCtx.lineWidth = Math.max(0.7, scale * 0.16);
+        aCtx.beginPath();
+        aCtx.moveTo(cA[0], cA[1]);
+        aCtx.lineTo(cB[0], cB[1]);
+        aCtx.stroke();
+      }
+      for (const s of [-1, 1]) {
+        const gA = proj(a.x + a.nx * s * hw, a.deckY + 0.95, a.z + a.nz * s * hw);
+        const gB = proj(b.x + b.nx * s * hw, b.deckY + 0.95, b.z + b.nz * s * hw);
+        aCtx.strokeStyle = isStone ? '#6e5c48' : '#3d4752';
+        aCtx.lineWidth = Math.max(0.75, INK_HAIR * 1.1);
+        aCtx.beginPath();
+        aCtx.moveTo(gA[0], gA[1]);
+        aCtx.lineTo(gB[0], gB[1]);
+        aCtx.stroke();
+      }
+    }
+
+    // 8d. Monumental Superstructures: Suspension Cables + Hangers + H-Pylons (Pont d'Aquitaine) & Lift Towers (Chaban-Delmas)
+    for (const cab of br.cables) {
+      if (cab.pts.length < 2) continue;
+      aCtx.beginPath();
+      cab.pts.forEach(([x, y, z], k) => {
+        const [sx, sy] = proj(x, y, z);
+        if (k === 0) aCtx.moveTo(sx, sy);
+        else aCtx.lineTo(sx, sy);
+      });
+      aCtx.strokeStyle = cab.kind === 'main' ? '#46525e' : 'rgba(72, 82, 92, 0.56)';
+      aCtx.lineWidth =
+        cab.kind === 'main'
+          ? Math.max(1.4, scale * 0.52)
+          : Math.max(0.55, scale * 0.16);
+      aCtx.stroke();
+    }
+
+    for (const py of br.pylons) {
+      if (py.kind === 'aquitaine_h') {
+        // Twin steel legs + 3 cross-beams of the iconic 102 m Pont d'Aquitaine H-pylons
+        const legW = 2.6;
+        const legs = [-1, 1].map((s) => ({
+          x: py.x + py.nx * s * py.halfW,
+          z: py.z + py.nz * s * py.halfW,
+        }));
+        for (const lg of legs) {
+          const b0 = proj(lg.x - py.tx * legW * 0.5, py.botY + 1.5, lg.z - py.tz * legW * 0.5);
+          const b1 = proj(lg.x + py.tx * legW * 0.5, py.botY + 1.5, lg.z + py.tz * legW * 0.5);
+          const t1 = proj(lg.x + py.tx * legW * 0.36, py.topY, lg.z + py.tz * legW * 0.36);
+          const t0 = proj(lg.x - py.tx * legW * 0.36, py.topY, lg.z - py.tz * legW * 0.36);
+          aCtx.beginPath();
+          aCtx.moveTo(b0[0], b0[1]);
+          aCtx.lineTo(b1[0], b1[1]);
+          aCtx.lineTo(t1[0], t1[1]);
+          aCtx.lineTo(t0[0], t0[1]);
+          aCtx.closePath();
+          aCtx.fillStyle = '#bcc6d0';
+          aCtx.fill();
+          aCtx.strokeStyle = '#3c4652';
+          aCtx.lineWidth = Math.max(0.8, INK_HAIR);
+          aCtx.stroke();
+        }
+        // Horizontal portal cross-beams
+        for (const frac of [0.64, 0.82, 0.97]) {
+          const by = py.botY + (py.topY - py.botY) * frac;
+          const p0 = proj(legs[0].x, by, legs[0].z);
+          const p1 = proj(legs[1].x, by, legs[1].z);
+          aCtx.strokeStyle = '#9aa6b2';
+          aCtx.lineWidth = Math.max(1.8, scale * 1.4);
+          aCtx.beginPath();
+          aCtx.moveTo(p0[0], p0[1]);
+          aCtx.lineTo(p1[0], p1[1]);
+          aCtx.stroke();
+          aCtx.strokeStyle = '#3c4652';
+          aCtx.lineWidth = Math.max(0.6, INK_HAIR * 0.8);
+          aCtx.stroke();
+        }
+      } else if (py.kind === 'chaban_twin') {
+        // Iconic slender sculptural white tapered towers of Pont Chaban-Delmas + teal navigation collar
+        for (const s of [-1, 1]) {
+          const lx = py.x + py.nx * s * py.halfW;
+          const lz = py.z + py.nz * s * py.halfW;
+          const rBot = 3.1;
+          const rTop = 1.6;
+          const b0 = proj(lx - py.tx * rBot, py.botY + 1.5, lz - py.tz * rBot);
+          const b1 = proj(lx + py.tx * rBot, py.botY + 1.5, lz + py.tz * rBot);
+          const t1 = proj(lx + py.tx * rTop, py.topY, lz + py.tz * rTop);
+          const t0 = proj(lx - py.tx * rTop, py.topY, lz - py.tz * rTop);
+          aCtx.beginPath();
+          aCtx.moveTo(b0[0], b0[1]);
+          aCtx.lineTo(b1[0], b1[1]);
+          aCtx.lineTo(t1[0], t1[1]);
+          aCtx.lineTo(t0[0], t0[1]);
+          aCtx.closePath();
+          aCtx.fillStyle = '#f2f4f7';
+          aCtx.fill();
+          aCtx.strokeStyle = '#4a5562';
+          aCtx.lineWidth = Math.max(0.8, INK_HAIR);
+          aCtx.stroke();
+
+          // Turquoise luminous LED/navigation ring near top of tower
+          const ringY = py.topY - 7.5;
+          const rA = proj(lx - py.tx * 1.9, ringY, lz - py.tz * 1.9);
+          const rB = proj(lx + py.tx * 1.9, ringY, lz + py.tz * 1.9);
+          aCtx.strokeStyle = '#26a69a';
+          aCtx.lineWidth = Math.max(1.5, scale * 0.9);
+          aCtx.beginPath();
+          aCtx.moveTo(rA[0], rA[1]);
+          aCtx.lineTo(rB[0], rB[1]);
+          aCtx.stroke();
+        }
+      }
+    }
+  };
+
+  for (const br of bridgesIso) {
+    drawBridge3DIso(br);
+  }
 
   return {
     albedo: albedoCanvas,
@@ -4764,6 +6266,7 @@ export interface Scene3DBuilding {
   wallH: number;
   ridgeH: number;
   roofType: 'terracotta' | 'slate' | 'flat';
+  roofFit?: RoofFitHint;
   wallMat?: 'pierre' | 'brique' | 'bois' | 'enduit' | 'beton';
   era?: 'ancien' | 'entre_deux_guerres' | 'moderne' | 'contemporain';
   floors?: number;
@@ -4812,6 +6315,7 @@ export interface Scene3DEntities {
   walls: Scene3DWall[];
   trees: Scene3DTree[];
   pools: Scene3DPool[];
+  bridges: BridgeSpan3D[];
 }
 
 /**
@@ -5039,7 +6543,7 @@ export function buildGroundPlanAlbedoCanvas(params: {
     }
   };
 
-  const validRoads = vectors.roads.filter((r) => r.points.length >= 2);
+  const validRoads = vectors.roads.filter((r) => r.points.length >= 2 && !r.isBridge);
   for (const r of validRoads) {
     const sp = roadSpec(r.kind);
     if (!sp.paved) continue;
@@ -5167,10 +6671,8 @@ export function extractSceneEntitiesFor3D(params: {
     Math.max(0, sampleGrid(smoothMnt3d, smoothN3d, spanM, x, z) - minMntRef) * reliefScale;
 
   // Build exclusion + BD Forêt species mask at full DSM resolution
-  const maskCanvas = document.createElement('canvas');
-  maskCanvas.width = maskN;
-  maskCanvas.height = maskN;
-  const mCtx = maskCanvas.getContext('2d')!;
+  const maskCanvas = createWorkCanvas(maskN, maskN);
+  const mCtx = get2dCtx(maskCanvas);
   mCtx.fillStyle = '#000';
   mCtx.fillRect(0, 0, maskN, maskN);
   const toM = (x: number, z: number): [number, number] => [
@@ -5350,6 +6852,8 @@ export function extractSceneEntitiesFor3D(params: {
     }
     cx /= nPts;
     cz /= nPts;
+    // Strict half-open tile ownership: prevents +18 m WFS buffer buildings from overhanging mosaic borders or duplicating across 3D seams!
+    if (cx < -halfM || cx >= halfM || cz < -halfM || cz >= halfM) continue;
     const area = polygonArea(ccwRing);
     if (area < 4.0) continue;
 
@@ -5357,11 +6861,65 @@ export function extractSceneEntitiesFor3D(params: {
     const mns = sampleGrid(dsm.mns, dsm.size, spanM, cx, cz);
     const baseY = sampleMntY(cx, cz);
     const lidarH = Math.max(0, mns - mnt);
-    const wallH = Math.max(3.0, b.heightM);
+    const obb3d = computePrincipalAxis(ccwRing);
+    const minorSpan3d = Math.min(obb3d.lenU, obb3d.lenV);
+    const fillRatio3d = area / Math.max(1, obb3d.lenU * obb3d.lenV);
+    if (minorSpan3d < 1.75 || (minorSpan3d < 2.35 && area < 14)) continue;
+
+    let wallH = Math.max(3.0, b.heightM);
+    if (minorSpan3d < 4.2 && area < 45) {
+      wallH = Math.min(wallH, Math.max(3.2, minorSpan3d * 2.1));
+    }
+
+    const lidarFit3d = fitLidarRoof(ccwRing, obb3d, dsm, mnt, b.heightM);
+    if (lidarFit3d.eaveH !== null && lidarFit3d.confidence >= 0.45 && !(minorSpan3d < 4.2 && area < 45)) {
+      wallH = Math.max(3.0, wallH * 0.38 + lidarFit3d.eaveH * 0.62);
+    }
+
+    const isWideOrHigh3d =
+      (fillRatio3d >= 0.72 && ((minorSpan3d >= 22.0 && area >= 520) || minorSpan3d >= 27.0)) ||
+      wallH >= 19.5;
+    let roofType3d: 'terracotta' | 'slate' | 'flat' =
+      (isWideOrHigh3d && b.roofType !== 'slate') ||
+      (lidarFit3d.kind === 'flat' && lidarFit3d.confidence >= 0.55)
+        ? 'flat'
+        : b.roofType;
+    if (
+      roofType3d === 'flat' &&
+      !isWideOrHigh3d &&
+      b.usage !== 'industriel' &&
+      b.wallMat !== 'beton' &&
+      lidarFit3d.kind !== 'flat' &&
+      lidarFit3d.confidence >= 0.48 &&
+      lidarFit3d.mnsRelief >= 1.3
+    ) {
+      roofType3d = 'terracotta';
+    }
+
+    const slopeSpan3d = lidarFit3d.kind === 'gable_v' ? Math.max(obb3d.lenU, obb3d.lenV) : minorSpan3d;
+    const maxRidge3d =
+      roofType3d === 'slate'
+        ? Math.min(4.6, Math.max(1.8, slopeSpan3d * 0.27))
+        : Math.min(3.6, Math.max(1.4, slopeSpan3d * 0.21));
+    const ridgeEst3d =
+      lidarFit3d.confidence >= 0.30 && lidarFit3d.kind !== 'flat'
+        ? lidarFit3d.ridgeH
+        : lidarH > b.heightM + 0.6
+          ? lidarH - b.heightM
+          : 2.2;
     const ridgeH =
-      b.roofType === 'flat'
+      roofType3d === 'flat'
         ? 0.42
-        : Math.max(1.6, Math.min(4.4, lidarH > b.heightM + 0.6 ? lidarH - b.heightM : 2.3));
+        : Math.max(1.15, Math.min(maxRidge3d, ridgeEst3d));
+
+    const roofFit3d: RoofFitHint | undefined =
+      roofType3d === 'flat'
+        ? undefined
+        : lidarFit3d.confidence >= 0.28 && lidarFit3d.kind !== 'flat'
+          ? { kind: lidarFit3d.kind, shedUphillDir: lidarFit3d.shedUphillDir }
+          : b.roofShape === 'gabled'
+            ? { kind: 'gable_u' }
+            : { kind: 'hip' };
 
     drafts.push({
       ring: ccwRing,
@@ -5370,7 +6928,8 @@ export function extractSceneEntitiesFor3D(params: {
       baseY,
       wallH,
       ridgeH,
-      roofType: b.roofType,
+      roofType: roofType3d,
+      roofFit: roofFit3d,
       wallMat: b.wallMat,
       era: b.era,
       floors: b.floors,
@@ -5388,19 +6947,24 @@ export function extractSceneEntitiesFor3D(params: {
       if (i === j) continue;
       const b = drafts[j];
       if (b.area < a.area * 2.0) continue;
-      let insideCount = pointInRing(a.cx, a.cz, b.ring) ? 2 : 0;
+      if (!pointInRing(a.cx, a.cz, b.ring)) continue;
+      let vertsIn = 0;
       for (let k = 0; k < a.ring.length; k++) {
-        if (pointInRing(a.ring[k][0], a.ring[k][1], b.ring)) insideCount++;
+        if (pointInRing(a.ring[k][0], a.ring[k][1], b.ring)) vertsIn++;
       }
-      if (insideCount >= Math.max(2, Math.ceil(a.ring.length * 0.5))) {
-        if (a.wallH <= b.wallH + 1.2) {
+      const insideFrac = vertsIn / Math.max(1, a.ring.length);
+      if (insideFrac >= 0.75) {
+        if (a.wallH <= b.wallH + 1.4) {
           a.skip = true;
-        } else {
+        } else if (b.roofType === 'flat' && a.area >= 12 && vertsIn === a.ring.length) {
           a.roofType = 'flat';
+          a.roofFit = undefined;
           a.baseY = b.baseY + b.wallH;
-          a.wallH = Math.max(1.8, Math.min(4.2, a.wallH - b.wallH));
-          a.ridgeH = 0.32;
+          a.wallH = Math.max(1.6, Math.min(3.8, a.wallH - b.wallH));
+          a.ridgeH = 0.28;
           a.floors = 1;
+        } else if (b.roofType !== 'flat' && insideFrac >= 0.85 && a.area < 42) {
+          a.skip = true;
         }
         break;
       }
@@ -5455,15 +7019,17 @@ export function extractSceneEntitiesFor3D(params: {
     const wx = -halfM + (pk.ix + 0.5) * cellM;
     const wz = -halfM + (pk.iz + 0.5) * cellM;
     const spByte = maskData[pIdx * 4 + 2];
+    const rxW = wx * 0.80 + wz * 0.60;
+    const rzW = -wx * 0.60 + wz * 0.80;
     const groveNoise =
-      Math.sin(wx * 0.038 + 0.7) * Math.cos(wz * 0.034 - 0.5) +
-      (hash(Math.floor(wx / 18), Math.floor(wz / 18)) - 0.5) * 0.85;
+      0.55 * Math.sin(rxW * 0.023 + 0.7) * Math.cos(rzW * 0.029 - 0.5) +
+      0.32 * Math.sin((rxW + rzW) * 0.051 + 1.4);
 
     let species: Scene3DTree['species'];
     if (pk.h < 3.2) {
       species = 'haie';
     } else if (spByte > 200) {
-      species = (pk.h >= 6.2 && groveNoise > -0.22) || (pk.h >= 3.6 && groveNoise > 0.25) ? 'pin_maritime' : 'feuillus';
+      species = (pk.h >= 6.2 && groveNoise > -0.18) || (pk.h >= 3.6 && groveNoise > 0.20) ? 'pin_maritime' : 'feuillus';
     } else if (spByte > 130) {
       species = pk.h >= 3.6 ? 'feuillus' : 'haie';
     } else if (spByte > 40) {
@@ -5473,14 +7039,7 @@ export function extractSceneEntitiesFor3D(params: {
     } else if (pk.h < 3.6) {
       species = 'haie';
     } else {
-      species =
-        pk.h >= 7.8
-          ? groveNoise > -0.22
-            ? 'pin_maritime'
-            : 'feuillus'
-          : groveNoise > 0.22
-            ? 'pin_maritime'
-            : 'feuillus';
+      species = groveNoise > -0.12 ? 'pin_maritime' : 'feuillus';
     }
 
     const minRM = species === 'haie' ? 1.4 : Math.max(2.0, pk.h * 0.19);
@@ -5561,16 +7120,18 @@ export function extractSceneEntitiesFor3D(params: {
     const rBase = Math.max(1.5, Math.min(3.8, h * 0.62));
     const crownR8 = dirs8.map((_, d) => rBase * (0.78 + 0.42 * hash(wx + d * 3.1, wz + d * 5.7)));
     const spByte = maskData[idx * 4 + 2];
+    const rxB = wx * 0.80 + wz * 0.60;
+    const rzB = -wx * 0.60 + wz * 0.80;
     const groveN =
-      Math.sin(wx * 0.038 + 0.7) * Math.cos(wz * 0.034 - 0.5) +
-      (hash(Math.floor(wx / 18), Math.floor(wz / 18)) - 0.5) * 0.85;
+      0.55 * Math.sin(rxB * 0.023 + 0.7) * Math.cos(rzB * 0.029 - 0.5) +
+      0.32 * Math.sin((rxB + rzB) * 0.051 + 1.4);
     const sp: Scene3DTree['species'] =
       h > 5.6
         ? spByte > 40 && spByte <= 130
           ? 'pin_maritime'
           : spByte > 130 && spByte <= 200
             ? 'feuillus'
-            : !isDenseCityCore && groveN > 0.05
+            : !isDenseCityCore && groveN > -0.05
               ? 'pin_maritime'
               : 'feuillus'
         : 'haie';
@@ -5706,6 +7267,14 @@ export function extractSceneEntitiesFor3D(params: {
     source: p.source,
   }));
 
-  return { buildings, walls, trees, pools };
+  const { bridges } = extractBridges3D({
+    dsm,
+    vectors,
+    sampleMntY,
+    reliefScale,
+    globalMinMnt: minMntRef,
+  });
+
+  return { buildings, walls, trees, pools, bridges };
 }
 

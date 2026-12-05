@@ -29,6 +29,7 @@ import {
   getIgnTileOrthoBuffer,
 } from './src/server/ignTileService.js';
 import {
+  getIgnHydroWaterPack,
   getIgnLidarBuildingsPack,
   getIgnLidarDsmPack,
   getIgnLidarOrthoBuffer,
@@ -374,6 +375,33 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         error: 'Impossible de charger les couches vectorielles IGN BD TOPO.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get('/api/ign/hydro-water', async (req, res) => {
+    try {
+      const centerE = Number(req.query.centerE);
+      const centerN = Number(req.query.centerN);
+      const spanM = Number(req.query.spanM ?? 16384);
+      if (
+        !Number.isFinite(centerE) ||
+        !Number.isFinite(centerN) ||
+        centerE < 90000 ||
+        centerE > 1300000 ||
+        centerN < 6000000 ||
+        centerN > 7200000
+      ) {
+        res.status(400).json({ error: 'Coordonnées Lambert-93 invalides.' });
+        return;
+      }
+      const data = await getIgnHydroWaterPack({ centerE, centerN, spanM });
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({
+        error: 'Impossible de charger les surfaces hydrographiques IGN BD TOPO.',
         details: err instanceof Error ? err.message : String(err),
       });
     }
@@ -837,6 +865,227 @@ async function startServer() {
       counts[id] = getCachedBundlePanoramaxUrls(id).length;
     }
     res.json({ counts });
+  });
+
+  // 7c. Live Lab AI + Panoramax Stylization Test (captures live 2.5D/3D LiDAR view + fetches real Panoramax street facades + runs Gemini Ligne Claire 1:1 pass)
+  const searchLivePanoramaxThumbs = async (
+    centerE: number,
+    centerN: number,
+    radiusM = 320,
+  ): Promise<string[]> => {
+    try {
+      const wgs = lambert93ToWgs84(centerE, centerN);
+      const dLat = radiusM / 111_320;
+      const dLon = radiusM / (111_320 * Math.max(0.25, Math.cos((wgs.lat * Math.PI) / 180)));
+      const bbox = `${(wgs.lon - dLon).toFixed(5)},${(wgs.lat - dLat).toFixed(5)},${(wgs.lon + dLon).toFixed(5)},${(wgs.lat + dLat).toFixed(5)}`;
+      const url = `https://api.panoramax.xyz/api/search?bbox=${bbox}&limit=12`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5500);
+      const resp = await fetch(url, {
+        signal: ctrl.signal,
+        headers: {
+          Accept: 'application/geo+json, application/json',
+          'User-Agent': 'aistudio-build',
+        },
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as {
+        features?: Array<{
+          assets?: {
+            thumb?: { href?: string };
+            sd?: { href?: string };
+          };
+        }>;
+      };
+      const urls: string[] = [];
+      for (const f of data.features ?? []) {
+        const href = f.assets?.thumb?.href || f.assets?.sd?.href;
+        if (typeof href === 'string' && isTrustedPanoramaxUrl(href) && !urls.includes(href)) {
+          urls.push(href);
+        }
+      }
+      return urls;
+    } catch {
+      return [];
+    }
+  };
+
+  app.post('/api/lab/stylize-preview', async (req, res) => {
+    const startMs = Date.now();
+    try {
+      const body = req.body as {
+        baseImageDataUrl?: string;
+        centerE?: number;
+        centerN?: number;
+        view?: MapOrientation | '3D';
+        label?: string;
+        usePanoramax?: boolean;
+      };
+
+      if (
+        !body.baseImageDataUrl ||
+        typeof body.baseImageDataUrl !== 'string' ||
+        !body.baseImageDataUrl.startsWith('data:image/') ||
+        body.baseImageDataUrl.length > 16_000_000
+      ) {
+        res.status(400).json({ error: 'Capture de la carte requise (image PNG/JPEG valide).' });
+        return;
+      }
+
+      const centerE = Number(body.centerE);
+      const centerN = Number(body.centerN);
+      if (
+        !Number.isFinite(centerE) ||
+        !Number.isFinite(centerN) ||
+        centerE < 90000 ||
+        centerE > 1300000 ||
+        centerN < 6000000 ||
+        centerN > 7200000
+      ) {
+        res.status(400).json({ error: 'Coordonnées Lambert-93 invalides.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Clé API Gemini absente côté serveur. Configurez GEMINI_API_KEY dans Settings > Secrets.',
+        });
+        return;
+      }
+
+      const base64Data = body.baseImageDataUrl.split(',')[1];
+      if (!base64Data) {
+        res.status(400).json({ error: 'Image encodée en base64 invalide.' });
+        return;
+      }
+      const baseMime = body.baseImageDataUrl.startsWith('data:image/jpeg')
+        ? 'image/jpeg'
+        : 'image/png';
+
+      // Fetch up to 2 real live Panoramax street-level facade photos around the exact map focus
+      const panoramaxUrls =
+        body.usePanoramax === false ? [] : await searchLivePanoramaxThumbs(centerE, centerN, 320);
+      const panoramaxRefs =
+        panoramaxUrls.length > 0 ? await fetchPanoramaxRefImages(panoramaxUrls, null, 2) : [];
+
+      const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
+      const styleMaster = getStyleMasterInline();
+      const hasMaster = Boolean(styleMaster);
+      if (styleMaster) {
+        parts.push({ inlineData: styleMaster });
+      }
+      parts.push({
+        inlineData: {
+          data: base64Data,
+          mimeType: baseMime,
+        },
+      });
+      const baseIdx = hasMaster ? 2 : 1;
+      const panoStartIdx = baseIdx + 1;
+      for (const panoImg of panoramaxRefs) {
+        parts.push({ inlineData: panoImg });
+      }
+
+      const viewModeLabel =
+        body.view === 'PLAN'
+          ? 'top-down 90-degree orthographic plan'
+          : body.view === '3D'
+            ? '3D aerial perspective'
+            : '35.264-degree orthographic isometric';
+
+      const panoramaxBlock =
+        panoramaxRefs.length > 0
+          ? [
+              `- IMAGE #${panoStartIdx}${panoramaxRefs.length > 1 ? ` & IMAGE #${panoStartIdx + 1}` : ''} = REAL LOCAL PANORAMAX STREET-LEVEL PHOTOS AT THIS EXACT LOCATION (${body.label || `${Math.round(centerE)}E / ${Math.round(centerN)}N`}).`,
+              '  * Use these photos STRICTLY as a local architectural material, facade stonework, roof material, shutter, balustrade, and color guide (NEVER copy their street-level camera angle, sky, horizon, or perspective!).',
+              '  * Apply their real observed materials onto the buildings of IMAGE #' +
+                baseIdx +
+                ': warm Bordeaux blonde limestone (pierre blonde), classical sculpted cornices, mansard slate & zinc roofs, warm Gironde terracotta canal tiles, wrought-iron balconies, timber cladding, and authentic pavement/stonework hues.',
+            ]
+          : [];
+
+      const prompt = [
+        `Stylize IMAGE #${baseIdx} (an exact LiDAR HD + IGN BD TOPO ${viewModeLabel} view of ${body.label || 'Bordeaux / Gironde'}) into a razor-sharp Franco-Belgian Ligne Claire architectural illustration matching IMAGE #1.`,
+        ...(hasMaster
+          ? [
+              '- IMAGE #1 = STYLE & LINEWORK MASTER (Bordeaux Ligne Claire micro-engraving craft). Match its luminous sunlit high-key palette, crisp 1px dark-ink architectural linework, sculpted mansard/slate and terracotta roof detailing, warm limestone facades, micro-textured foliage canopies, refined plaza paving, and delicate shadows.',
+            ]
+          : []),
+        `- IMAGE #${baseIdx} = AUTHORITATIVE 3D GEOMETRY & PIXEL-ALIGNMENT LOCK. Every building footprint, roof mass, courtyard, street, tramway/quay, bridge, river bank, plaza, and tree position in IMAGE #${baseIdx} comes from real IGN LiDAR HD & BD TOPO data.`,
+        ...panoramaxBlock,
+        'STRICT RULES:',
+        `1. EXACT 1:1 PIXEL ALIGNMENT: Keep 100% of building footprints, roof ridges, streets, quays, river shorelines, bridges, plazas, and trees locked to their exact pixel coordinates and proportions in IMAGE #${baseIdx} so a Before/After curtain aligns seamlessly.`,
+        '2. ARCHITECTURAL ELEVATION: Upgrade simplified procedural volumes into authentic, richly detailed Ligne Claire architecture — refined window rhythms, limestone quoins, cornices, dormers (lucarnes), mansard slate roofs on historic monuments/palaces (e.g. Place de la Bourse, Quais de Bordeaux), warm terracotta canal roofs with delicate ridge tiles on surrounding townhouses, crisp stone plazas and Miroir d’eau / quay gardens where present.',
+        '3. CRISP MICRO-SCALE FOLIA & WATER: Render trees with fine clustered foliage tufts and 1px ink outlines matching exact positions; keep the Garonne / water luminous and smooth with subtle engraved surface texture and reflections.',
+        '4. ZERO DRIFT, ZERO TEXT, ZERO BORDERS: Full-bleed edge-to-edge frame, no labels, no UI, no watermarks, no white margins, no invented roads or extra buildings.',
+      ].join('\n');
+
+      parts.push({ text: prompt });
+
+      const selectedModel = 'gemini-nano-banana-2.1';
+      const TIMEOUT_MS = 54_000;
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: selectedModel,
+          contents: { parts },
+          config: {
+            imageConfig: {
+              aspectRatio: '1:1',
+              imageSize: '2K',
+            },
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error(`Délai dépassé (${Math.round(TIMEOUT_MS / 1000)} s) sur ${selectedModel}.`)),
+            TIMEOUT_MS,
+          ),
+        ),
+      ]);
+
+      let outBase64: string | null = null;
+      let outMime = 'image/png';
+      const respParts = response.candidates?.[0]?.content?.parts ?? [];
+      for (const p of respParts) {
+        if (p.inlineData?.data) {
+          outBase64 = p.inlineData.data;
+          outMime = p.inlineData.mimeType || 'image/png';
+          break;
+        }
+      }
+
+      if (!outBase64) {
+        res.status(502).json({
+          error: 'Le modèle n’a pas retourné d’image pour ce secteur. Réessayez sur un cadrage plus proche.',
+        });
+        return;
+      }
+
+      res.json({
+        dataUrl: `data:${outMime};base64,${outBase64}`,
+        panoramaxCount: panoramaxRefs.length,
+        panoramaxThumbs: panoramaxRefs.map((p) => `data:${p.mimeType};base64,${p.data}`),
+        durationMs: Date.now() - startMs,
+        model: selectedModel,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      let status = 502;
+      let friendly = msg;
+      if (lower.includes('403') || lower.includes('permission_denied') || lower.includes('api_key_invalid')) {
+        status = 403;
+        friendly = 'Clé API Gemini invalide ou non autorisée. Vérifiez Settings > Secrets.';
+      } else if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+        status = 429;
+        friendly = 'Quota Gemini temporairement saturé (429). Réessayez dans quelques instants.';
+      }
+      console.error('[LabStylizePreview] Error:', msg);
+      res.status(status).json({ error: friendly });
+    }
   });
 
   // 8. Live Gemini 1:1 Scale Tile Stylization (Style Master + Vector-Verified 3D LoD2 + optional Panoramax local materials) OR Pixel-Aligned Project Edit

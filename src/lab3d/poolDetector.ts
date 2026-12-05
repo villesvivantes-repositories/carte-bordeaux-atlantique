@@ -67,7 +67,7 @@ function buildResolvedPool(
 export function mergeAndDetectPools(params: {
   dsm: DecodedDsmPack;
   vectors: VectorLayerPackClient;
-  orthoImg: HTMLImageElement | null;
+  orthoImg: HTMLImageElement | ImageBitmap | null;
 }): ResolvedPool[] {
   const { vectors } = params;
   const resolved: ResolvedPool[] = [];

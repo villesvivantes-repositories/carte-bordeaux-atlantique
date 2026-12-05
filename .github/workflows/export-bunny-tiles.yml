@@ -1,6 +1,9 @@
 name: Capturer les dalles vers Bunny.net
 
 on:
+  schedule:
+    # Actualise automatiquement tides.json (marées SHOM 7 jours) chaque lundi à 04h00 UTC
+    - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
       mode:
@@ -13,16 +16,23 @@ on:
           - overview-and-regional
           - full-with-hd-presets
           - hd-only
+          - refresh-vectors
+          - tides-only
       hd_radius:
-        description: 'Rayon HD 512 m autour de chaque secteur clé (2 = 5×5 dalles, 3 = 7×7 dalles)'
+        description: 'Rayon HD 512 m autour de chaque secteur clé (2 = 5×5 dalles, 3 = 7×7 dalles, 4 = 9×9 dalles)'
         required: false
-        default: '2'
+        default: '3'
         type: string
+      force:
+        description: 'Ré-écraser les fichiers déjà présents sur Bunny Storage'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   export-bunny:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,15 +50,20 @@ jobs:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
-          EXPORT_MODE: ${{ inputs.mode }}
-          HD_RADIUS: ${{ inputs.hd_radius }}
+          EXPORT_MODE: ${{ github.event_name == 'schedule' && 'tides-only' || inputs.mode }}
+          HD_RADIUS: ${{ inputs.hd_radius || '3' }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
         run: |
-          if [ "$EXPORT_MODE" = "overview-only" ]; then
-            npm run export:bunny -- --overview-only --upload --concurrency=4
+          if [ "$EXPORT_MODE" = "tides-only" ]; then
+            npm run export:bunny -- --tides-only --upload
+          elif [ "$EXPORT_MODE" = "overview-only" ]; then
+            npm run export:bunny -- --overview-only --upload --concurrency=4 $FORCE_FLAG
           elif [ "$EXPORT_MODE" = "overview-and-regional" ]; then
-            npm run export:bunny -- --upload --concurrency=4
+            npm run export:bunny -- --upload --concurrency=4 $FORCE_FLAG
           elif [ "$EXPORT_MODE" = "hd-only" ]; then
-            npm run export:bunny -- --hd-only --hd-radius="$HD_RADIUS" --upload --concurrency=4
+            npm run export:bunny -- --hd-only --hd-radius="$HD_RADIUS" --upload --concurrency=4 $FORCE_FLAG
+          elif [ "$EXPORT_MODE" = "refresh-vectors" ]; then
+            npm run export:bunny -- --vectors-only --hd-radius="$HD_RADIUS" --upload --force --concurrency=4
           else
-            npm run export:bunny -- --hd-presets --hd-radius="$HD_RADIUS" --upload --concurrency=4
+            npm run export:bunny -- --hd-presets --hd-radius="$HD_RADIUS" --upload --concurrency=4 $FORCE_FLAG
           fi

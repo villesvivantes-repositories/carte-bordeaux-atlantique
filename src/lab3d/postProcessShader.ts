@@ -243,32 +243,45 @@ export function createCloudCompositeMaterial(): {
         } else {
           centered.y /= max(0.2, uViewportAspect);
         }
-        vec2 worldUv = centered / max(0.008, uZoom) + 0.5 + uPan;
+        vec2 worldUv = centered / max(0.004, uZoom) + 0.5 + uPan;
         vec2 invHalf = 1.0 / max(uMapHalfUv, vec2(0.20));
 
         float mapSpan = max(uMapHalfUv.x, uMapHalfUv.y);
+        float mapSize = mapSpan * 2.0;
+        float freqScale = clamp(mapSize * 0.24, 1.05, 18.0);
+        // True world-UV width of one cumulus cloud cell so shadows & altitude scale naturally at every map size!
+        float cloudUnitUv = mapSpan / freqScale;
         float cloudSpan = min(mapSpan, 5.5);
         float relRatio = cloudSpan / max(mapSpan, 0.25);
-        float liftUv = (1.0 - uIsPlan) * cloudSpan * (0.06 + uCloudAltitude * 0.11);
+        float liftUv = (1.0 - uIsPlan) * cloudUnitUv * (0.28 + uCloudAltitude * 0.50);
 
-        // 1. Soft, airy directional cast cloud shadow STRICTLY on the map (never on empty archival paper!)
+        // 1. Physically grounded directional cloud cast shadows STRICTLY on the map (crisp & legible at wide zoom-out!)
         float onMap = mapFootprintMask(worldUv);
         if (onMap > 0.01) {
-          float sunElev = max(0.24, uSunDir.y);
-          float shDistUv = cloudSpan * (0.06 + uCloudAltitude * 0.12) / mix(0.60, 1.45, sunElev);
-          vec2 shadowRel = (worldUv - vec2(0.0, liftUv) + uSunDir2D * shDistUv - 0.5) * invHalf;
+          float sunElev = max(0.22, uSunDir.y);
+          // Offset shadow away from live sun proportionally to cloud altitude & solar elevation (~0.55x..1.55x cloud width!)
+          float shDistUv = cloudUnitUv * (0.52 + uCloudAltitude * 0.98) / mix(0.55, 1.45, sunElev);
+          // Ground shadow sits ON THE GROUND (no sky liftUv!), so clouds physically float above their cast shadows!
+          vec2 shadowRel = (worldUv + uSunDir2D * shDistUv - 0.5) * invHalf;
 
-          // Wide 5-tap Gaussian penumbra sample so ground shadows feel natural & diffused
-          float penR = 0.055 * relRatio;
-          float sh =
-            evalMacroCloudField(shadowRel, 0.34).y * 0.36 +
-            evalMacroCloudField(shadowRel + vec2(penR, 0.0), 0.34).y * 0.16 +
-            evalMacroCloudField(shadowRel - vec2(penR, 0.0), 0.34).y * 0.16 +
-            evalMacroCloudField(shadowRel + vec2(0.0, penR), 0.34).y * 0.16 +
-            evalMacroCloudField(shadowRel - vec2(0.0, penR), 0.34).y * 0.16;
-          float shadowAmt = smoothstep(0.04, 0.72, sh) * onMap * smoothstep(0.05, 0.24, uSunDir.y);
-          vec3 coolSh = mix(vec3(0.71, 0.77, 0.85), uShadowTint * 1.32, 0.38);
-          mapCol = mix(mapCol, mapCol * coolSh, shadowAmt * 0.36);
+          // Match real cumulus silhouette with a crisp core + feathered 5-tap Gaussian penumbra
+          float penR = (0.13 + uCloudAltitude * 0.06) / freqScale;
+          float coreMacro = evalMacroCloudField(shadowRel, 0.36).y;
+          float softPen =
+            coreMacro * 0.34 +
+            evalMacroCloudField(shadowRel + vec2(penR, 0.0), 0.36).y * 0.165 +
+            evalMacroCloudField(shadowRel - vec2(penR, 0.0), 0.36).y * 0.165 +
+            evalMacroCloudField(shadowRel + vec2(0.0, penR), 0.36).y * 0.165 +
+            evalMacroCloudField(shadowRel - vec2(0.0, penR), 0.36).y * 0.165;
+          float silhouette = coreMacro > 0.01 ? sampleCloudDensity(shadowRel, 0.34) : 0.0;
+          float sh = mix(softPen, max(softPen * 0.65, silhouette), 0.58);
+
+          // Stronger, unmistakable ground shadow contrast at wide regional zoom-out; softer & airier up close
+          float wideZoomT = 1.0 - smoothstep(0.05, 0.42, uZoom);
+          float shadowAmt = smoothstep(0.04, 0.62, sh) * onMap * smoothstep(0.04, 0.22, uSunDir.y);
+          vec3 coolSh = mix(vec3(0.44, 0.51, 0.64), uShadowTint * 1.15, 0.36);
+          float shadowOp = mix(0.46, 0.68, wideZoomT);
+          mapCol = mix(mapCol, mapCol * coolSh, shadowAmt * shadowOp);
         }
 
         // 2. Sculpted 28-Step Volumetric Cumulus Raymarch (both ISO & PLAN views with ZERO cut artifacts!)

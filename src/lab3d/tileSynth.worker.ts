@@ -1,0 +1,145 @@
+/// <reference lib="webworker" />
+import type { MapOrientation } from '../shared/types';
+import {
+  synthesizeIgnVectorMultipass,
+  type DecodedBathyPack,
+  type DecodedDsmPack,
+  type VectorLayerPackClient,
+} from './ignMultipassSynthesizer';
+
+export interface WorkerRegisterTileMsg {
+  type: 'synth';
+  jobId: number;
+  tileId: string;
+  /** Only sent when this worker does not yet hold the tile's raw payload */
+  payload?: {
+    dsm: DecodedDsmPack;
+    vectors: VectorLayerPackClient;
+    bathy: DecodedBathyPack | null;
+    orthoBitmap: ImageBitmap | null;
+  };
+  orientation: MapOrientation;
+  reliefScale: number;
+  canvasSize: number;
+  globalMinMnt: number;
+  globalMaxElevSpan: number;
+  seamlessPadM: number;
+}
+
+export interface WorkerEvictTileMsg {
+  type: 'evict';
+  tileId: string;
+}
+
+export type TileSynthWorkerRequest = WorkerRegisterTileMsg | WorkerEvictTileMsg;
+
+export interface TileSynthWorkerResponse {
+  jobId: number;
+  ok: boolean;
+  albedo?: ImageBitmap;
+  normal?: ImageBitmap;
+  heightAo?: ImageBitmap;
+  error?: string;
+}
+
+interface CachedWorkerTile {
+  dsm: DecodedDsmPack;
+  vectors: VectorLayerPackClient;
+  bathy: DecodedBathyPack | null;
+  orthoBitmap: ImageBitmap | null;
+}
+
+const MAX_WORKER_TILE_CACHE = 36;
+const tileCache = new Map<string, CachedWorkerTile>();
+
+function touchOrStoreTile(tileId: string, entry: CachedWorkerTile) {
+  const prev = tileCache.get(tileId);
+  if (prev && prev !== entry) {
+    prev.orthoBitmap?.close();
+    tileCache.delete(tileId);
+  }
+  tileCache.set(tileId, entry);
+  while (tileCache.size > MAX_WORKER_TILE_CACHE) {
+    const oldestKey = tileCache.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = tileCache.get(oldestKey);
+    evicted?.orthoBitmap?.close();
+    tileCache.delete(oldestKey);
+  }
+}
+
+const ctx = self as unknown as DedicatedWorkerGlobalScope;
+
+ctx.onmessage = async (ev: MessageEvent<TileSynthWorkerRequest>) => {
+  const msg = ev.data;
+  if (msg.type === 'evict') {
+    const existing = tileCache.get(msg.tileId);
+    if (existing) {
+      existing.orthoBitmap?.close();
+      tileCache.delete(msg.tileId);
+    }
+    return;
+  }
+
+  try {
+    let entry = tileCache.get(msg.tileId);
+    if (msg.payload) {
+      entry = msg.payload;
+      touchOrStoreTile(msg.tileId, entry);
+    } else if (entry) {
+      // Refresh LRU order
+      tileCache.delete(msg.tileId);
+      tileCache.set(msg.tileId, entry);
+    }
+
+    if (!entry) {
+      const resp: TileSynthWorkerResponse = {
+        jobId: msg.jobId,
+        ok: false,
+        error: 'MISSING_TILE_PAYLOAD',
+      };
+      ctx.postMessage(resp);
+      return;
+    }
+
+    const bitmaps = synthesizeIgnVectorMultipass({
+      dsm: entry.dsm,
+      vectors: entry.vectors,
+      orthoImg: entry.orthoBitmap,
+      bathy: entry.bathy,
+      orientation: msg.orientation,
+      reliefScale: msg.reliefScale,
+      canvasSize: msg.canvasSize,
+      globalMinMnt: msg.globalMinMnt,
+      globalMaxElevSpan: msg.globalMaxElevSpan,
+      seamlessPadM: msg.seamlessPadM,
+    });
+
+    const albCanvas = bitmaps.albedo as OffscreenCanvas;
+    const nrmCanvas = bitmaps.normal as OffscreenCanvas;
+    const haoCanvas = bitmaps.heightAo as OffscreenCanvas;
+
+    // WebGL2 ignores UNPACK_FLIP_Y_WEBGL for ImageBitmap, so bake flipY + straight alpha directly at creation!
+    const [albedo, normal, heightAo] = await Promise.all([
+      createImageBitmap(albCanvas, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+      createImageBitmap(nrmCanvas, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+      createImageBitmap(haoCanvas, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+    ]);
+
+    const resp: TileSynthWorkerResponse = {
+      jobId: msg.jobId,
+      ok: true,
+      albedo,
+      normal,
+      heightAo,
+    };
+    ctx.postMessage(resp, [albedo, normal, heightAo]);
+  } catch (err) {
+    const resp: TileSynthWorkerResponse = {
+      jobId: msg.jobId,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    ctx.postMessage(resp);
+  }
+};

@@ -21,10 +21,23 @@ export interface RoofEdge3D {
   kind: 'ridge' | 'hip' | 'valley';
 }
 
+export interface RoofGableWall3D {
+  /** 3+ vertices in outward-facing vertical wall order: [x, y, z] */
+  pts: Array<[number, number, number]>;
+  /** Unit horizontal outward wall normal (nx, 0, nz) */
+  normal: [number, number, number];
+}
+
+export interface RoofFitHint {
+  kind?: 'hip' | 'gable_u' | 'gable_v' | 'shed';
+  shedUphillDir?: [number, number];
+}
+
 export interface ArchitecturalRoofResult {
   eaveRing: Array<[number, number]>;
   faces: RoofFace3D[];
   edges: RoofEdge3D[];
+  gableWalls: RoofGableWall3D[];
   chimneyPos: [number, number, number] | null;
   obb: ReturnType<typeof computePrincipalAxis>;
 }
@@ -142,14 +155,14 @@ export function simplifyFootprintRing(rawRing: Array<[number, number]>): Array<[
       const lv = Math.hypot(vx, vz) || 1;
       const sinAng = Math.abs(ux * vz - uz * vx) / (lu * lv);
       const dotAng = (ux * vx + uz * vz) / (lu * lv);
-      if (sinAng < 0.17 && dotAng > 0) continue;
+      if (sinAng < 0.21 && dotAng > 0) continue;
 
-      // Flatten tiny micro-notches (< 0.75 m perpendicular deviation)
+      // Flatten tiny cadastral micro-jogs (< 0.72 m perpendicular deviation on short edges)
       const acx = c[0] - a[0];
       const acz = c[1] - a[1];
       const acLen = Math.hypot(acx, acz) || 1;
       const perpDist = Math.abs((b[0] - a[0]) * acz - (b[1] - a[1]) * acx) / acLen;
-      if (Math.min(lu, lv) < 1.05 && perpDist < 0.65) continue;
+      if (Math.min(lu, lv) < 1.35 && perpDist < 0.72) continue;
 
       next.push(b);
     }
@@ -603,9 +616,525 @@ function findBestAxisWing(
   };
 }
 
+function isConvexCcw(ring: Array<[number, number]>): boolean {
+  const n = ring.length;
+  if (n < 3) return false;
+  for (let i = 0; i < n; i++) {
+    const a = ring[(i - 1 + n) % n];
+    const b = ring[i];
+    const c = ring[(i + 1) % n];
+    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (cross < -1e-4) return false;
+  }
+  return true;
+}
+
+function pointInTriangle2D(
+  px: number,
+  pz: number,
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+): boolean {
+  const c1 = (b[0] - a[0]) * (pz - a[1]) - (b[1] - a[1]) * (px - a[0]);
+  const c2 = (c[0] - b[0]) * (pz - b[1]) - (c[1] - b[1]) * (px - b[0]);
+  const c3 = (a[0] - c[0]) * (pz - c[1]) - (a[1] - c[1]) * (px - c[0]);
+  return c1 >= -1e-6 && c2 >= -1e-6 && c3 >= -1e-6;
+}
+
+/**
+ * Decompose any simple CCW polygon (including L/T/U/courtyard footprints) into a minimal set of CCW convex polygons
+ * via ear-clipping + greedy Hertel-Mehlhorn merging. Always terminates cleanly.
+ */
+function decomposeToConvexPolys(rawRing: Array<[number, number]>): Array<Array<[number, number]>> {
+  const ring = normalizeCcwRing(rawRing);
+  if (ring.length < 3) return [];
+  if (isConvexCcw(ring)) return [ring];
+
+  const verts: Array<[number, number]> = ring.map((p) => [p[0], p[1]]);
+  const tris: Array<Array<[number, number]>> = [];
+  let guard = verts.length * verts.length + 16;
+
+  while (verts.length > 3 && guard-- > 0) {
+    const m = verts.length;
+    let clipped = false;
+    for (let i = 0; i < m; i++) {
+      const a = verts[(i - 1 + m) % m];
+      const b = verts[i];
+      const c = verts[(i + 1) % m];
+      const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+      if (cross <= 1e-5) continue;
+
+      let hasInside = false;
+      for (let k = 0; k < m; k++) {
+        if (k === i || k === (i - 1 + m) % m || k === (i + 1) % m) continue;
+        if (pointInTriangle2D(verts[k][0], verts[k][1], a, b, c)) {
+          hasInside = true;
+          break;
+        }
+      }
+      if (hasInside) continue;
+
+      if (Math.abs(signedArea2([a, b, c])) > 0.02) {
+        tris.push([a, b, c]);
+      }
+      verts.splice(i, 1);
+      clipped = true;
+      break;
+    }
+    if (!clipped) break;
+  }
+  if (verts.length === 3 && Math.abs(signedArea2(verts)) > 0.02) {
+    tris.push([verts[0], verts[1], verts[2]]);
+  }
+  if (tris.length === 0) return [ring];
+
+  // Greedy Hertel-Mehlhorn merge of adjacent triangles that stay convex (keeps L-shapes as 2 quads, U-shapes as 3!)
+  const polys: Array<Array<[number, number]>> = tris;
+  const samePt = (p: [number, number], q: [number, number]) =>
+    Math.abs(p[0] - q[0]) < 1e-4 && Math.abs(p[1] - q[1]) < 1e-4;
+
+  let mergedAny = true;
+  while (mergedAny && polys.length > 1) {
+    mergedAny = false;
+    outer: for (let i = 0; i < polys.length; i++) {
+      const pi = polys[i];
+      for (let j = i + 1; j < polys.length; j++) {
+        const pj = polys[j];
+        for (let ei = 0; ei < pi.length; ei++) {
+          const a = pi[ei];
+          const b = pi[(ei + 1) % pi.length];
+          for (let ej = 0; ej < pj.length; ej++) {
+            const c = pj[ej];
+            const d = pj[(ej + 1) % pj.length];
+            // Shared opposite-direction diagonal: a==d && b==c
+            if (samePt(a, d) && samePt(b, c)) {
+              const cand: Array<[number, number]> = [];
+              for (let k = 0; k < pi.length; k++) {
+                cand.push(pi[(ei + 1 + k) % pi.length]);
+              }
+              for (let k = 1; k < pj.length - 1; k++) {
+                cand.push(pj[(ej + 1 + k) % pj.length]);
+              }
+              if (isConvexCcw(cand)) {
+                polys[i] = cand;
+                polys.splice(j, 1);
+                mergedAny = true;
+                break outer;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return polys;
+}
+
+function clipConvexPolyToConvex(
+  subject: Array<[number, number]>,
+  clipConvex: Array<[number, number]>,
+): Array<[number, number]> {
+  let res = subject;
+  const cn = clipConvex.length;
+  for (let i = 0; i < cn; i++) {
+    const a = clipConvex[i];
+    const b = clipConvex[(i + 1) % cn];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-5) continue;
+    const nx = -dz / len;
+    const nz = dx / len;
+    const c = -(nx * a[0] + nz * a[1]);
+    res = clipPolyHalfPlane(res, nx, nz, c);
+    if (res.length < 3) return [];
+  }
+  return res;
+}
+
+/**
+ * Exact Constant-Pitch Straight-Skeleton Hipped Roof for ANY Convex CCW Polygon
+ * (rectangles, squares, trapezoids, parallelograms, triangles, beveled Bordeaux pans coupés):
+ * - Every roof face is the exact lower envelope cell { P_i <= P_j for all j != i } clipped to eaveRing.
+ * - ZERO overhang outside eaveRing, ZERO wall-to-roof gaps on angled facades, exact 3D hips & ridges!
+ */
+function solveConvexHipRoof(
+  eaveRing: Array<[number, number]>,
+  eaveY: number,
+  ridgeH: number,
+  obb: ReturnType<typeof computePrincipalAxis>,
+): ArchitecturalRoofResult {
+  const m = eaveRing.length;
+  const edgePlanes: Array<{
+    inNx: number;
+    inNz: number;
+    c: number;
+    eaveDir: [number, number];
+    eaveOrigin: [number, number];
+  }> = [];
+
+  for (let i = 0; i < m; i++) {
+    const a = eaveRing[i];
+    const b = eaveRing[(i + 1) % m];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.15) continue;
+    const inNx = -dz / len;
+    const inNz = dx / len;
+    const c = -(inNx * a[0] + inNz * a[1]);
+    edgePlanes.push({
+      inNx,
+      inNz,
+      c,
+      eaveDir: [dx / len, dz / len],
+      eaveOrigin: a,
+    });
+  }
+
+  const rawCells: Array<{
+    poly: Array<[number, number]>;
+    plane: (typeof edgePlanes)[number];
+  }> = [];
+
+  let maxDist = 0;
+  for (let i = 0; i < edgePlanes.length; i++) {
+    const pi = edgePlanes[i];
+    let cell: Array<[number, number]> = [...eaveRing];
+    for (let j = 0; j < edgePlanes.length; j++) {
+      if (i === j) continue;
+      const pj = edgePlanes[j];
+      const da = pj.inNx - pi.inNx;
+      const db = pj.inNz - pi.inNz;
+      const dc = pj.c - pi.c;
+      if (Math.hypot(da, db) < 1e-5) {
+        if (dc < -1e-4) {
+          cell = [];
+          break;
+        }
+        continue;
+      }
+      cell = clipPolyHalfPlane(cell, da, db, dc);
+      if (cell.length < 3) break;
+    }
+    if (cell.length >= 3 && Math.abs(signedArea2(cell)) > 0.05) {
+      for (const [x, z] of cell) {
+        const d = Math.max(0, pi.inNx * x + pi.inNz * z + pi.c);
+        if (d > maxDist) maxDist = d;
+      }
+      rawCells.push({ poly: cell, plane: pi });
+    }
+  }
+
+  const tanPitch = Math.max(0.24, Math.min(0.85, ridgeH / Math.max(0.6, maxDist)));
+  const faces: RoofFace3D[] = [];
+  const edges: RoofEdge3D[] = [];
+  const edgeKeys = new Set<string>();
+
+  for (const { poly, plane } of rawCells) {
+    const pts3: Array<[number, number, number]> = ensureUpwardWinding(
+      poly.map(([x, z]) => {
+        const d = Math.max(0, plane.inNx * x + plane.inNz * z + plane.c);
+        return [x, eaveY + d * tanPitch, z] as [number, number, number];
+      }),
+    );
+
+    let eaveVertCount = 0;
+    for (const pt of pts3) {
+      if (pt[1] <= eaveY + 0.08) eaveVertCount++;
+    }
+
+    faces.push({
+      pts: pts3,
+      eaveDir: plane.eaveDir,
+      eaveOrigin: plane.eaveOrigin,
+      normal: computeFaceNormal(pts3),
+      isOuterEave: eaveVertCount >= 2,
+    });
+
+    // Emit exact deduplicated ridges & hips along interior face boundaries
+    for (let k = 0; k < pts3.length; k++) {
+      const pA = pts3[k];
+      const pB = pts3[(k + 1) % pts3.length];
+      const maxH = Math.max(pA[1], pB[1]);
+      if (maxH <= eaveY + 0.16) continue; // outer eave edge
+      const edgeLen = Math.hypot(pB[0] - pA[0], pB[2] - pA[2]);
+      if (edgeLen < 0.28) continue;
+
+      const keyA = `${Math.round(pA[0] * 8)},${Math.round(pA[2] * 8)}`;
+      const keyB = `${Math.round(pB[0] * 8)},${Math.round(pB[2] * 8)}`;
+      const key = keyA < keyB ? `${keyA}|${keyB}` : `${keyB}|${keyA}`;
+      if (edgeKeys.has(key)) continue;
+      edgeKeys.add(key);
+
+      const minH = Math.min(pA[1], pB[1]);
+      const kind: RoofEdge3D['kind'] = minH > eaveY + 0.18 ? 'ridge' : 'hip';
+      if (kind === 'hip' && edgeLen < 0.80) continue;
+      edges.push({ p0: pA, p1: pB, kind });
+    }
+  }
+
+  let bestRidge: RoofEdge3D | null = null;
+  let bestScore = -1;
+  for (const e of edges) {
+    if (e.kind !== 'ridge') continue;
+    const len = Math.hypot(e.p1[0] - e.p0[0], e.p1[2] - e.p0[2]);
+    const hAvg = (e.p0[1] + e.p1[1]) * 0.5;
+    const score = hAvg * 2.0 + len;
+    if (score > bestScore) {
+      bestScore = score;
+      bestRidge = e;
+    }
+  }
+
+  let chimneyPos: [number, number, number] | null = null;
+  if (bestRidge) {
+    chimneyPos = [
+      bestRidge.p0[0] * 0.62 + bestRidge.p1[0] * 0.38,
+      (bestRidge.p0[1] + bestRidge.p1[1]) * 0.5,
+      bestRidge.p0[2] * 0.62 + bestRidge.p1[2] * 0.38,
+    ];
+  } else if (faces.length > 0) {
+    let topPt: [number, number, number] = faces[0].pts[0];
+    for (const f of faces) {
+      for (const p of f.pts) {
+        if (p[1] > topPt[1]) topPt = p;
+      }
+    }
+    chimneyPos = topPt;
+  }
+
+  return { eaveRing, faces, edges, gableWalls: [], chimneyPos, obb };
+}
+
+/**
+ * Exact 2-Slope Gabled Roof (along U or V) clipped strictly to `eaveRing`,
+ * with solid stone/plaster triangular gable end walls (`pignons`) along any raised facade!
+ * Essential for Bordeaux terraced rowhouses & échoppes whose ridges run continuously parallel to the street!
+ */
+function solveGableRoof(
+  cleanRing: Array<[number, number]>,
+  eaveRing: Array<[number, number]>,
+  eaveY: number,
+  ridgeH: number,
+  obb: ReturnType<typeof computePrincipalAxis>,
+  alongV: boolean,
+): ArchitecturalRoofResult {
+  const rx = alongV ? obb.vx : obb.ux;
+  const rz = alongV ? obb.vz : obb.uz;
+  const sx = -rz;
+  const sz = rx;
+
+  let sMin = Infinity;
+  let sMax = -Infinity;
+  for (const [x, z] of eaveRing) {
+    const s = x * sx + z * sz;
+    if (s < sMin) sMin = s;
+    if (s > sMax) sMax = s;
+  }
+  const sMid = (sMin + sMax) * 0.5;
+  const halfS = Math.max(0.5, (sMax - sMin) * 0.5);
+  const tanPitch = Math.max(0.18, Math.min(0.85, ridgeH / halfS));
+  const actualRidgeH = halfS * tanPitch;
+
+  const evalGableY = (x: number, z: number): number => {
+    const distFromRidge = Math.abs(x * sx + z * sz - sMid);
+    return eaveY + Math.max(0, halfS - distFromRidge) * tanPitch;
+  };
+
+  const eaveConvexParts = decomposeToConvexPolys(eaveRing);
+  const faces: RoofFace3D[] = [];
+
+  for (const cvx of eaveConvexParts) {
+    // Side A: s <= sMid  <=>  -sx*x - sz*z + sMid >= 0
+    const polyA = clipPolyHalfPlane(cvx, -sx, -sz, sMid);
+    if (polyA.length >= 3 && Math.abs(signedArea2(polyA)) > 0.08) {
+      const pts3 = ensureUpwardWinding(
+        polyA.map(([x, z]) => [x, evalGableY(x, z), z] as [number, number, number]),
+      );
+      faces.push({
+        pts: pts3,
+        eaveDir: [rx, rz],
+        eaveOrigin: polyA[0],
+        normal: computeFaceNormal(pts3),
+        isOuterEave: true,
+      });
+    }
+
+    // Side B: s >= sMid  <=>  sx*x + sz*z - sMid >= 0
+    const polyB = clipPolyHalfPlane(cvx, sx, sz, -sMid);
+    if (polyB.length >= 3 && Math.abs(signedArea2(polyB)) > 0.08) {
+      const pts3 = ensureUpwardWinding(
+        polyB.map(([x, z]) => [x, evalGableY(x, z), z] as [number, number, number]),
+      );
+      faces.push({
+        pts: pts3,
+        eaveDir: [-rx, -rz],
+        eaveOrigin: polyB[0],
+        normal: computeFaceNormal(pts3),
+        isOuterEave: true,
+      });
+    }
+  }
+
+  // Exact ridge line where s = sMid intersects eaveRing
+  const ridgeCrossings: Array<[number, number]> = [];
+  for (let i = 0; i < eaveRing.length; i++) {
+    const a = eaveRing[i];
+    const b = eaveRing[(i + 1) % eaveRing.length];
+    const dA = a[0] * sx + a[1] * sz - sMid;
+    const dB = b[0] * sx + b[1] * sz - sMid;
+    if ((dA <= 0 && dB >= 0) || (dA >= 0 && dB <= 0)) {
+      const denom = dB - dA;
+      if (Math.abs(denom) > 1e-6) {
+        const t = -dA / denom;
+        if (t >= -1e-4 && t <= 1 + 1e-4) {
+          ridgeCrossings.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+      }
+    }
+  }
+
+  const edges: RoofEdge3D[] = [];
+  let chimneyPos: [number, number, number] | null = null;
+  if (ridgeCrossings.length >= 2) {
+    ridgeCrossings.sort((p, q) => p[0] * rx + p[1] * rz - (q[0] * rx + q[1] * rz));
+    const r0 = ridgeCrossings[0];
+    const r1 = ridgeCrossings[ridgeCrossings.length - 1];
+    const ridgeY = eaveY + actualRidgeH;
+    if (Math.hypot(r1[0] - r0[0], r1[1] - r0[1]) >= 0.35) {
+      edges.push({
+        p0: [r0[0], ridgeY, r0[1]],
+        p1: [r1[0], ridgeY, r1[1]],
+        kind: 'ridge',
+      });
+      chimneyPos = [r0[0] * 0.62 + r1[0] * 0.38, ridgeY, r0[1] * 0.62 + r1[1] * 0.38];
+    }
+  }
+
+  // Emit exact vertical gable end walls (pignons) along cleanRing edges where roof rises above eaveY
+  const gableWalls: RoofGableWall3D[] = [];
+  const cn = cleanRing.length;
+  for (let i = 0; i < cn; i++) {
+    const a = cleanRing[i];
+    const b = cleanRing[(i + 1) % cn];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.25) continue;
+    const outNx = dz / len;
+    const outNz = -dx / len;
+
+    const yA = evalGableY(a[0], a[1]);
+    const yB = evalGableY(b[0], b[1]);
+    const dA = a[0] * sx + a[1] * sz - sMid;
+    const dB = b[0] * sx + b[1] * sz - sMid;
+
+    let midPt: [number, number, number] | null = null;
+    if ((dA < -1e-3 && dB > 1e-3) || (dA > 1e-3 && dB < -1e-3)) {
+      const t = -dA / (dB - dA);
+      if (t > 0.02 && t < 0.98) {
+        midPt = [a[0] + dx * t, eaveY + actualRidgeH, a[1] + dz * t];
+      }
+    }
+
+    const peakY = Math.max(yA, yB, midPt ? midPt[1] : eaveY);
+    if (peakY <= eaveY + 0.14) continue;
+
+    const pts: Array<[number, number, number]> = [
+      [a[0], eaveY, a[1]],
+      [b[0], eaveY, b[1]],
+    ];
+    if (yB > eaveY + 0.04) pts.push([b[0], yB, b[1]]);
+    if (midPt) pts.push(midPt);
+    if (yA > eaveY + 0.04) pts.push([a[0], yA, a[1]]);
+    if (pts.length >= 3) {
+      gableWalls.push({ pts, normal: [outNx, 0, outNz] });
+    }
+  }
+
+  return { eaveRing, faces, edges, gableWalls, chimneyPos, obb };
+}
+
+/**
+ * Exact 1-Slope Monopente / Appentis Roof clipped strictly to `eaveRing`,
+ * with solid upper side & back wall enclosures (`gableWalls`) so ZERO hollow gaps appear!
+ */
+function solveShedRoof(
+  cleanRing: Array<[number, number]>,
+  eaveRing: Array<[number, number]>,
+  eaveY: number,
+  ridgeH: number,
+  obb: ReturnType<typeof computePrincipalAxis>,
+  uphillDir: [number, number],
+): ArchitecturalRoofResult {
+  const uLen = Math.hypot(uphillDir[0], uphillDir[1]) || 1;
+  const sx = uphillDir[0] / uLen;
+  const sz = uphillDir[1] / uLen;
+
+  let sMin = Infinity;
+  let sMax = -Infinity;
+  for (const [x, z] of eaveRing) {
+    const s = x * sx + z * sz;
+    if (s < sMin) sMin = s;
+    if (s > sMax) sMax = s;
+  }
+  const spanS = Math.max(0.8, sMax - sMin);
+  const tanPitch = Math.max(0.14, Math.min(0.55, ridgeH / spanS));
+  const evalShedY = (x: number, z: number) => eaveY + Math.max(0, x * sx + z * sz - sMin) * tanPitch;
+
+  const eaveConvexParts = decomposeToConvexPolys(eaveRing);
+  const faces: RoofFace3D[] = [];
+  const eaveDir: [number, number] = [-sz, sx];
+
+  for (const cvx of eaveConvexParts) {
+    if (cvx.length < 3 || Math.abs(signedArea2(cvx)) < 0.08) continue;
+    const pts3 = ensureUpwardWinding(
+      cvx.map(([x, z]) => [x, evalShedY(x, z), z] as [number, number, number]),
+    );
+    faces.push({
+      pts: pts3,
+      eaveDir,
+      eaveOrigin: cvx[0],
+      normal: computeFaceNormal(pts3),
+      isOuterEave: true,
+    });
+  }
+
+  const gableWalls: RoofGableWall3D[] = [];
+  const cn = cleanRing.length;
+  for (let i = 0; i < cn; i++) {
+    const a = cleanRing[i];
+    const b = cleanRing[(i + 1) % cn];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.25) continue;
+    const outNx = dz / len;
+    const outNz = -dx / len;
+
+    const yA = evalShedY(a[0], a[1]);
+    const yB = evalShedY(b[0], b[1]);
+    if (Math.max(yA, yB) <= eaveY + 0.14) continue;
+
+    const pts: Array<[number, number, number]> = [
+      [a[0], eaveY, a[1]],
+      [b[0], eaveY, b[1]],
+    ];
+    if (yB > eaveY + 0.04) pts.push([b[0], yB, b[1]]);
+    if (yA > eaveY + 0.04) pts.push([a[0], yA, a[1]]);
+    if (pts.length >= 3) {
+      gableWalls.push({ pts, normal: [outNx, 0, outNz] });
+    }
+  }
+
+  return { eaveRing, faces, edges: [], gableWalls, chimneyPos: null, obb };
+}
+
 /**
  * Decomposes ANY complex concave French building footprint (L, T, U, stepped villa, or 135° bent boomerang villa)
- * into 1..3 clean intersecting architectural rectangular wings — just like real French carpentry!
+ * into 1..6 clean intersecting architectural rectangular wings — just like real French carpentry!
  */
 function decomposeIntoArchitecturalWings(
   cleanRing: Array<[number, number]>,
@@ -635,7 +1164,8 @@ function decomposeIntoArchitecturalWings(
     }
   }
 
-  if (n <= 4 || (!hasReflex && fillRatio >= 0.85) || fillRatio >= 0.90) {
+  // Only bypass decomposition when truly rectangular (never on skewed trapezoids/parallelograms!)
+  if ((!hasReflex && fillRatio >= 0.92) || fillRatio >= 0.94) {
     const cx = obb.ux * obb.uMid + obb.vx * obb.vMid;
     const cz = obb.uz * obb.uMid + obb.vz * obb.vMid;
     return [makeWingRect(cx, cz, obb.ux, obb.uz, obb.lenU * 0.5 + overhangM, obb.lenV * 0.5 + overhangM)];
@@ -663,12 +1193,12 @@ function decomposeIntoArchitecturalWings(
     if (!merged) edgeAxes.push({ ang, weight: len });
   }
   edgeAxes.sort((a, b) => b.weight - a.weight);
-  const candidateAxes = edgeAxes.slice(0, 3).map((a) => [Math.cos(a.ang), Math.sin(a.ang)] as [number, number]);
+  const candidateAxes = edgeAxes.slice(0, 4).map((a) => [Math.cos(a.ang), Math.sin(a.ang)] as [number, number]);
   if (candidateAxes.length === 0) candidateAxes.push([obb.ux, obb.uz]);
 
   // Evaluate candidate grids along each wall orientation
   const wings: WingRect[] = [];
-  const maxWings = area > 220 ? 4 : 3;
+  const maxWings = area > 650 ? 6 : area > 220 ? 4 : 3;
 
   // Compute global raster resolution (~0.45 m per cell, capped at 56 cells on longest span -> super fast!)
   const maxSpan = Math.max(obb.lenU, obb.lenV, 4);
@@ -732,7 +1262,8 @@ function decomposeIntoArchitecturalWings(
   for (let wIdx = 0; wIdx < maxWings; wIdx++) {
     let bestCand: ReturnType<typeof findBestAxisWing> = null;
     for (const g of axisGrids) {
-      const cand = findBestAxisWing(g.inside, g.uncovered, g.W, g.H, g.uMin, g.vMin, cell, g.ux, g.uz, 0.87);
+      // Stricter 0.92 purity prevents rectangular wings from protruding meters into adjacent streets/courtyards
+      const cand = findBestAxisWing(g.inside, g.uncovered, g.W, g.H, g.uMin, g.vMin, cell, g.ux, g.uz, 0.92);
       if (cand && (!bestCand || cand.score > bestCand.score)) {
         bestCand = cand;
       }
@@ -754,7 +1285,6 @@ function decomposeIntoArchitecturalWings(
     const cx = bestCand.ux * uMid + vx * vMid;
     const cz = bestCand.uz * uMid + vz * vMid;
 
-    // Slight penetration (+0.35 m on interior junction ends, +overhangM on outer eaves)
     const rawW = makeWingRect(cx, cz, bestCand.ux, bestCand.uz, lenU * 0.5 + overhangM, lenV * 0.5 + overhangM);
     wings.push(rawW);
     markWingCovered(rawW);
@@ -771,10 +1301,9 @@ function decomposeIntoArchitecturalWings(
     const main = wings[0];
     for (let k = 1; k < wings.length; k++) {
       const sec = wings[k];
-      // Extend sec along its long axis toward main's center by up to half of main's width so the two ridges meet cleanly!
       const toMainU = (main.cx - sec.cx) * sec.ux + (main.cz - sec.cz) * sec.uz;
       const distU = Math.abs(toMainU);
-      const ext = Math.min(main.halfV * 1.05, Math.max(0.4, distU - sec.halfU + main.halfV * 0.85));
+      const ext = Math.min(main.halfV * 0.85, Math.max(0.35, distU - sec.halfU + main.halfV * 0.72));
       if (ext > 0.2 && distU > 0.5) {
         const dir = toMainU >= 0 ? 1 : -1;
         const shift = ext * 0.5 * dir;
@@ -799,26 +1328,29 @@ function decomposeIntoArchitecturalWings(
   return wings;
 }
 
-/** Clip a 3D roof ridge/hip edge so only the portion strictly above all OTHER wings remains visible */
+/** Clip a 3D roof ridge/hip edge so only the portion strictly inside `eaveRing` and above all OTHER wings remains visible */
 function clipEdgeAgainstOtherWings(
   p0: [number, number, number],
   p1: [number, number, number],
   ownIdx: number,
   wingRoofs: WingRoof[],
+  eaveRing: Array<[number, number]>,
 ): Array<[[number, number, number], [number, number, number]]> {
-  const N = 16;
+  const N = 20;
   const vis: boolean[] = [];
   for (let i = 0; i <= N; i++) {
     const t = i / N;
     const x = p0[0] + (p1[0] - p0[0]) * t;
     const y = p0[1] + (p1[1] - p0[1]) * t;
     const z = p0[2] + (p1[2] - p0[2]) * t;
-    let occluded = false;
-    for (let m = 0; m < wingRoofs.length; m++) {
-      if (m === ownIdx) continue;
-      if (evalWingRoofH(wingRoofs[m], x, z) > y + 0.03) {
-        occluded = true;
-        break;
+    let occluded = !pointInPoly(x, z, eaveRing);
+    if (!occluded) {
+      for (let m = 0; m < wingRoofs.length; m++) {
+        if (m === ownIdx) continue;
+        if (evalWingRoofH(wingRoofs[m], x, z) > y + 0.03) {
+          occluded = true;
+          break;
+        }
       }
     }
     vis.push(!occluded);
@@ -856,24 +1388,47 @@ function clipEdgeAgainstOtherWings(
 
 /**
  * Exact Intersecting-Wing Architectural Roof CSG Solver (shared 1:1 between 4K Isometric & 3D Libre!).
- * - Decomposes any building (rectangle, square, L, T, U, stepped, or 135° bent boomerang villa) into 1..4 clean rectangular wings.
- * - Gives every wing the exact same physical roof pitch (so narrower wings tuck cleanly beneath taller main slopes!).
- * - Computes exact 2D convex-difference CSG (`F \ C_{m > F}`) so ZERO faces overlap, ZERO spikes/bowties/starbursts ever appear,
- *   and exact crisp valleys (noues), hips (arêtiers) and ridges (faîtages) form automatically!
+ * - For ANY convex footprint (rectangles, trapezoids, parallelograms, beveled Bordeaux corner blocks):
+ *   computes the exact straight-skeleton lower-envelope hipped roof with 0.00 m overhang error!
+ * - For concave footprints (L, T, U, stepped, courtyard blocks): decomposes into architectural wings,
+ *   computes exact 2D convex-difference CSG (`F \ C_{m > F}`), and strictly clips every surviving face & edge to `eaveRing`
+ *   so ZERO floating roof flaps ever protrude into neighboring streets or courtyards!
  */
 export function solveArchitecturalRoof(
   rawRing: Array<[number, number]>,
   eaveY: number,
   ridgeH: number,
+  fitHint?: RoofFitHint,
 ): ArchitecturalRoofResult {
   const cleanRing = simplifyFootprintRing(rawRing);
   const obb = computePrincipalAxis(cleanRing);
   const minSpan = Math.max(1.0, Math.min(obb.lenU, obb.lenV));
-  const overhangM = Math.min(0.42, Math.max(0.20, minSpan * 0.05));
+  let minEdge = minSpan;
+  for (let i = 0; i < cleanRing.length; i++) {
+    const a = cleanRing[i];
+    const b = cleanRing[(i + 1) % cleanRing.length];
+    const el = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (el > 0.25 && el < minEdge) minEdge = el;
+  }
+  const overhangM = Math.min(0.36, Math.max(0.14, Math.min(minSpan * 0.045, minEdge * 0.28)));
   const rawEave = offsetPolygonCcw(cleanRing, overhangM);
-  const eaveRing = signedArea2(rawEave) > 0.2 ? rawEave : cleanRing;
+  const eaveRing = signedArea2(rawEave) > 0.2 ? normalizeCcwRing(rawEave) : cleanRing;
+
+  // Dispatch directly to LiDAR-fitted 2-slope gable (U or V) or 1-slope monopente (shed) when requested!
+  if (fitHint?.kind === 'gable_u' || fitHint?.kind === 'gable_v') {
+    return solveGableRoof(cleanRing, eaveRing, eaveY, ridgeH, obb, fitHint.kind === 'gable_v');
+  }
+  if (fitHint?.kind === 'shed' && fitHint.shedUphillDir) {
+    return solveShedRoof(cleanRing, eaveRing, eaveY, ridgeH, obb, fitHint.shedUphillDir);
+  }
+
+  // Fast exact path for ANY convex building (rectangles, trapezoids, parallelograms, beveled corner blocks!)
+  if (isConvexCcw(eaveRing) && eaveRing.length <= 10) {
+    return solveConvexHipRoof(eaveRing, eaveY, ridgeH, obb);
+  }
 
   const wings = decomposeIntoArchitecturalWings(cleanRing, overhangM, obb);
+  const eaveConvexParts = decomposeToConvexPolys(eaveRing);
 
   // Uniform physical roof slope across all wings, anchored so the widest main wing reaches `eaveY + ridgeH`
   let maxHalfV = 1.0;
@@ -903,8 +1458,6 @@ export function solveArchitecturalRoof(
         // Deterministic tie-break so coplanar identical-height wing overlaps never z-fight
         const eps = m < k ? -1e-4 : 1e-4;
 
-        // Convex region where Wing m's roof is higher than sl.plane:
-        // Start with Wing m's outer rectangle and clip by all 4 planes: P_{m,j} >= sl.plane + eps
         let occ: Array<[number, number]> = [...other.wing.corners];
         for (let j = 0; j < 4; j++) {
           const pm = other.planes[j];
@@ -931,11 +1484,13 @@ export function solveArchitecturalRoof(
         }
         pieces = nextPieces;
 
-        // Emit crisp metallic zinc valley (noue) along genuine slope-to-slope intersection seams
+        // Emit crisp metallic zinc valley (noue) along genuine slope-to-slope intersection seams inside eaveRing
         for (const [ca, cb] of cuts) {
+          const mx = (ca[0] + cb[0]) * 0.5;
+          const mz = (ca[1] + cb[1]) * 0.5;
+          if (!pointInPoly(mx, mz, eaveRing)) continue;
           const ya = evalPlane(sl.plane, ca[0], ca[1]);
           const yb = evalPlane(sl.plane, cb[0], cb[1]);
-          // Keep cuts that rise above eaveY (true intersecting roof valley, not an eave border)
           if (Math.max(ya, yb) < eaveY + 0.18) continue;
           const keyA = `${Math.round(ca[0] * 4)},${Math.round(ca[1] * 4)}`;
           const keyB = `${Math.round(cb[0] * 4)},${Math.round(cb[1] * 4)}`;
@@ -951,14 +1506,25 @@ export function solveArchitecturalRoof(
         }
       }
 
-      // Emit surviving clean planar 3D faces (each piece is a convex polygon on `sl.plane`)
+      // Strictly clip every surviving slope piece against the building's true `eaveRing` footprint
+      // so NO rectangular wing overhang can ever protrude into an adjacent street or courtyard!
+      const clippedPieces: Array<Array<[number, number]>> = [];
       for (const poly of pieces) {
         if (poly.length < 3) continue;
+        for (const cvx of eaveConvexParts) {
+          const clipped = clipConvexPolyToConvex(poly, cvx);
+          if (clipped.length >= 3 && Math.abs(signedArea2(clipped)) > 0.10) {
+            clippedPieces.push(clipped);
+          }
+        }
+      }
+
+      // Emit surviving clean planar 3D faces (each piece is a convex polygon on `sl.plane`)
+      for (const poly of clippedPieces) {
         const pts3: Array<[number, number, number]> = ensureUpwardWinding(
           poly.map(([x, z]) => [x, evalPlane(sl.plane, x, z), z] as [number, number, number]),
         );
 
-        // Check if this piece actually touches the outer eave line (y ≈ eaveY)
         let eaveVertCount = 0;
         for (const pt of pts3) {
           if (pt[1] <= eaveY + 0.08) eaveVertCount++;
@@ -975,14 +1541,14 @@ export function solveArchitecturalRoof(
       }
     }
 
-    // Clip this wing's ridge & 4 hip edges against all other wings so zero lines poke inside another roof!
+    // Clip this wing's ridge & 4 hip edges against eaveRing and all other wings so zero lines poke outside!
     if (wr.ridgeSeg) {
-      for (const [a, b] of clipEdgeAgainstOtherWings(wr.ridgeSeg[0], wr.ridgeSeg[1], k, wingRoofs)) {
+      for (const [a, b] of clipEdgeAgainstOtherWings(wr.ridgeSeg[0], wr.ridgeSeg[1], k, wingRoofs, eaveRing)) {
         edges.push({ p0: a, p1: b, kind: 'ridge' });
       }
     }
     for (const [ha, hb] of wr.hipSegs) {
-      for (const [a, b] of clipEdgeAgainstOtherWings(ha, hb, k, wingRoofs)) {
+      for (const [a, b] of clipEdgeAgainstOtherWings(ha, hb, k, wingRoofs, eaveRing)) {
         edges.push({ p0: a, p1: b, kind: 'hip' });
       }
     }
@@ -1009,9 +1575,10 @@ export function solveArchitecturalRoof(
       (bestRidge.p0[1] + bestRidge.p1[1]) * 0.5,
       bestRidge.p0[2] * 0.62 + bestRidge.p1[2] * 0.38,
     ];
-  } else if (wingRoofs.length > 0) {
+  } else if (wingRoofs.length > 0 && pointInPoly(wingRoofs[0].wing.cx, wingRoofs[0].wing.cz, eaveRing)) {
     chimneyPos = [wingRoofs[0].wing.cx, wingRoofs[0].ridgeY, wingRoofs[0].wing.cz];
   }
 
-  return { eaveRing, faces, edges, chimneyPos, obb };
+  return { eaveRing, faces, edges, gableWalls: [], chimneyPos, obb };
 }
+
