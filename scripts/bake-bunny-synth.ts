@@ -388,6 +388,8 @@ async function loadRawTileInputs(
     }
   }
   const dsm = decodeIgnDsmPack(bufferToArrayBuffer(dsmBuf));
+  dsm.centerE = cE;
+  dsm.centerN = cN;
 
   // Fast deep-ocean check BEFORE fetching heavy ortho & vectors on LOD 2!
   if (opts.skipDeepOcean && lod === 2 && dsm.maxMnt <= 0.15 && dsm.maxMns <= 0.25 && !hasBathy) {

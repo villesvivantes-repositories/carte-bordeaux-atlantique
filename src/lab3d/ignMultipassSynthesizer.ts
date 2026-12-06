@@ -2249,7 +2249,7 @@ export function synthesizeIgnVectorMultipass(params: {
       // - bassin (Bassin d'Arcachon & Océan Atlantique) AND coastal tidal basins/ports ostréicoles/parcs à huîtres/esteys:
       //   preserve oceanPasses's 2.4 cm ultra-fine gEnc SHOM bathymetry so water level genuinely drops & rises with the tide!
       let isTidalMarine = wp.kind === 'bassin' && coastalEnv.hasOcean;
-      if (!isTidalMarine && coastalEnv.hasOcean) {
+      if (!isTidalMarine && wp.kind !== 'estuary' && coastalEnv.hasOcean) {
         const step = Math.max(1, Math.floor(wp.ring.length / 10));
         let sumX = 0;
         let sumZ = 0;

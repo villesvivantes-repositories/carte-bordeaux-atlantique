@@ -537,7 +537,7 @@ export async function fetchTidesJson<T>(): Promise<T | null> {
   }
 }
 
-export const SYNTH_CDN_VERSION = 'v1';
+export const SYNTH_CDN_VERSION = 'v2';
 
 export function buildPrebakedSynthRelPaths(
   spanM: number,
