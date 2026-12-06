@@ -537,6 +537,75 @@ export async function fetchTidesJson<T>(): Promise<T | null> {
   }
 }
 
+export const SYNTH_CDN_VERSION = 'v1';
+
+export function buildPrebakedSynthRelPaths(
+  spanM: number,
+  orient: string,
+  px: number,
+  centerE: number,
+  centerN: number,
+): { albedo: string; normal: string; heightAo: string } {
+  const base = `synth/${SYNTH_CDN_VERSION}/${spanM}/${orient}/${px}/${centerE}_${centerN}`;
+  return {
+    albedo: `${base}_alb.webp`,
+    normal: `${base}_nrm.webp`,
+    heightAo: `${base}_hao.png`,
+  };
+}
+
+/**
+ * Fetches pre-baked multipass textures (albedo WebP, normal WebP, lossless height/tide PNG) directly from Bunny CDN.
+ * Returns null immediately on 404 (and memoizes the miss in RAM) so any un-baked tile seamlessly falls back to live browser synthesis.
+ */
+export async function fetchPrebakedSynthTile(
+  spec: Pick<PyramidTileSpec, 'spanM' | 'centerE' | 'centerN'>,
+  orient: string,
+  px: number,
+  signal?: AbortSignal,
+): Promise<{ albedo: Blob; normal: Blob; heightAo: Blob } | null> {
+  const cdn = getTileCdnBase();
+  if (!cdn) return null;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const rel = buildPrebakedSynthRelPaths(spec.spanM, orient, px, spec.centerE, spec.centerN);
+  const albUrl = `${cdn}/${rel.albedo}`;
+  const nrmUrl = `${cdn}/${rel.normal}`;
+  const haoUrl = `${cdn}/${rel.heightAo}`;
+
+  if (missingCdnUrls.has(albUrl) || missingCdnUrls.has(nrmUrl) || missingCdnUrls.has(haoUrl)) {
+    return null;
+  }
+
+  const fetchOne = async (url: string): Promise<Blob | null> => {
+    try {
+      const r = await fetch(url, { signal });
+      if (!r.ok) {
+        if (r.status === 404) missingCdnUrls.add(url);
+        return null;
+      }
+      const blob = await r.blob();
+      return blob.size > 128 ? blob : null;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      return null;
+    }
+  };
+
+  const [albedo, normal, heightAo] = await Promise.all([
+    fetchOne(albUrl),
+    fetchOne(nrmUrl),
+    fetchOne(haoUrl),
+  ]);
+  if (!albedo || !normal || !heightAo) {
+    if (!albedo) missingCdnUrls.add(albUrl);
+    if (!normal) missingCdnUrls.add(nrmUrl);
+    if (!heightAo) missingCdnUrls.add(haoUrl);
+    return null;
+  }
+  return { albedo, normal, heightAo };
+}
+
 /** Exact WGS84 -> EPSG:2154 Lambert-93 conversion for direct client-side address search on GitHub Pages! */
 function wgs84ToLambert93Client(latDeg: number, lonDeg: number): { easting: number; northing: number } {
   const a = 6378137.0;

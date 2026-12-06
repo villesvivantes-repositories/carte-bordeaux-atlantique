@@ -10,10 +10,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "export:bunny": "tsx scripts/export-bunny-tiles.ts"
+    "export:bunny": "tsx scripts/export-bunny-tiles.ts",
+    "bake:bunny": "tsx scripts/bake-bunny-synth.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@napi-rs/canvas": "^1.2.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",
     "@types/three": "^0.187.0",

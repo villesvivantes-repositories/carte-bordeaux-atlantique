@@ -9,7 +9,18 @@ export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
 export type AnyCanvas2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 export type AnyOrthoImage = HTMLImageElement | ImageBitmap;
 
+type WorkCanvasFactory = (w: number, h: number) => AnyCanvas;
+let customWorkCanvasFactory: WorkCanvasFactory | null = null;
+
+/** Allows headless Node.js pre-baking scripts to supply @napi-rs/canvas instances with 100% identical rendering. */
+export function setWorkCanvasFactory(factory: WorkCanvasFactory | null) {
+  customWorkCanvasFactory = factory;
+}
+
 function createWorkCanvas(w: number, h: number): AnyCanvas {
+  if (customWorkCanvasFactory) {
+    return customWorkCanvasFactory(w, h);
+  }
   if (typeof document !== 'undefined') {
     const c = document.createElement('canvas');
     c.width = w;

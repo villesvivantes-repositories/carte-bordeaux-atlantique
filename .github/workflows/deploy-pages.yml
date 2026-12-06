@@ -37,7 +37,12 @@ jobs:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
           VITE_PUBLIC_VIEWER: 'true'
-        run: npm run build
+        run: |
+          npm run build
+          rm -rf dist/assets/aistudio
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

@@ -50,7 +50,7 @@ import {
 } from './ignMultipassSynthesizer';
 import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
 import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
-import { idbGetSynthTile } from './tileIndexedDbCache';
+import { idbGetSynthTile, idbPutSynthTile } from './tileIndexedDbCache';
 import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
 import { createBlockDiagramController, type BlockDiagramController } from './blockDiagramSkirt';
 import {
@@ -64,6 +64,7 @@ import {
   EMPTY_VECTOR_PACK,
   enumerateLodTilesInBounds,
   EXPLORER_PLACES,
+  fetchPrebakedSynthTile,
   fetchTidesJson,
   fetchTileBathyBuffer,
   fetchTileDsmBuffer,
@@ -1143,10 +1144,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (!quadGeo) return null;
       const caps = rendererRef.current?.capabilities;
       const isWebGL2 = caps?.isWebGL2 ?? true;
-      const maxAniso = Math.min(8, caps ? caps.getMaxAnisotropy() : 4);
-      const tAlb = makePassTexture(item.bitmaps.albedo, true, maxAniso, isWebGL2);
-      const tNrm = makePassTexture(item.bitmaps.normal, true, maxAniso, isWebGL2);
-      // Height/AO carries exact bathymetry class bytes & cast-shadow heights -> keep crisp LinearFilter without mipmaps!
+      // Keep LinearFilter without mipmaps/anisotropy so #000 outside the ISO diamond never bleeds into
+      // bathymetry-encoded ocean borders (which would create cyan/white dotted tile seams).
+      const tAlb = makePassTexture(item.bitmaps.albedo, false, 1, isWebGL2);
+      const tNrm = makePassTexture(item.bitmaps.normal, false, 1, isWebGL2);
       const tHao = makePassTexture(item.bitmaps.heightAo, false, 1, isWebGL2);
       const sz =
         'width' in item.bitmaps.albedo && item.bitmaps.albedo.width > 0
@@ -1699,12 +1700,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, []);
 
   /**
-   * Instant cache lookup (RAM LRU -> persistent IndexedDB synthesized blobs) that bypasses BOTH
-   * network fetches AND heavy CPU Canvas2D rasterization on page reloads / returning to visited sectors!
+   * Instant cache & CDN fast-path (RAM LRU -> local SSD IndexedDB -> pre-baked Bunny CDN WebP/PNG)
+   * that bypasses BOTH raw IGN/DSM downloads AND CPU Canvas2D rasterization!
    */
   const tryLoadCachedSynthBitmaps = useCallback(
-    async (tileId: string, orient: MapOrientation, px: number): Promise<MultipassOrientationBitmaps | null> => {
-      const synthKey = `${tileId}|${orient}|${px}`;
+    async (
+      spec: PyramidTileSpec,
+      orient: MapOrientation,
+      px: number,
+      signal?: AbortSignal,
+    ): Promise<MultipassOrientationBitmaps | null> => {
+      const synthKey = `${spec.id}|${orient}|${px}`;
       const ramHit = synthTileCacheRef.current.get(synthKey);
       if (ramHit) {
         synthTileCacheRef.current.delete(synthKey);
@@ -1712,8 +1718,22 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         return ramHit;
       }
       if (typeof createImageBitmap !== 'function') return null;
-      const blobs = await idbGetSynthTile(makeSynthIdbKey(tileId, orient, px));
+
+      const idbKey = makeSynthIdbKey(spec.id, orient, px);
+      let blobs = await idbGetSynthTile(idbKey);
+      let fromCdn = false;
+
+      if (!blobs) {
+        if (signal?.aborted) return null;
+        try {
+          blobs = await fetchPrebakedSynthTile(spec, orient, px, signal);
+          fromCdn = Boolean(blobs);
+        } catch {
+          return null;
+        }
+      }
       if (!blobs) return null;
+
       try {
         const [albedo, normal, heightAo] = await Promise.all([
           createImageBitmap(blobs.albedo, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
@@ -1722,6 +1742,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         ]);
         const bitmaps: MultipassOrientationBitmaps = { albedo, normal, heightAo };
         storeSynthBitmapsInRam(synthKey, bitmaps);
+        if (fromCdn) {
+          void idbPutSynthTile(idbKey, blobs);
+        }
         return bitmaps;
       } catch {
         return null;
@@ -1756,8 +1779,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const pool = synthPoolRef.current;
 
       const job = (async (): Promise<MultipassOrientationBitmaps> => {
-        // Check persistent SSD IndexedDB synthesized bitmap cache BEFORE launching CPU synthesis!
-        const idbHit = await tryLoadCachedSynthBitmaps(lt.spec.id, orient, px);
+        // Check RAM / SSD IndexedDB / Pre-baked Bunny CDN cache BEFORE launching CPU synthesis!
+        const idbHit = await tryLoadCachedSynthBitmaps(lt.spec, orient, px, signal);
         if (idbHit) return idbHit;
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -2046,8 +2069,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         const curZ0 = zoomRef.current;
         const px0 = getCanvasPxForLod(spec.lod, curZ0);
 
-        // ZERO-LATENCY FAST PATH: restore pre-synthesized GPU bitmaps straight from RAM or local SSD IndexedDB (~4 ms!)
-        const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec.id, orient, px0);
+        // ZERO-LATENCY FAST PATH: restore pre-synthesized GPU bitmaps from RAM, IndexedDB, or pre-baked Bunny CDN!
+        const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal);
         if (cachedBitmaps) {
           if (orientationRef.current !== orient) return;
           const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
@@ -2707,7 +2730,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const cacheChecks = await Promise.all(
         checkList.map(async (item) => ({
           ...item,
-          bitmaps: await tryLoadCachedSynthBitmaps(item.spec.id, orientation, item.px),
+          bitmaps: await tryLoadCachedSynthBitmaps(item.spec, orientation, item.px, orientAbort.signal),
         })),
       );
       if (cancelled) return;

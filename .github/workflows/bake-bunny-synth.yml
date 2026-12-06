@@ -1,0 +1,96 @@
+name: Pré-générer les dalles instantanées (Bunny CDN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 'Étape de pré-génération'
+        required: true
+        default: 'etape-1-lod0-lod1'
+        type: choice
+        options:
+          - etape-1-lod0-lod1
+          - etape-2-hd-bande-1-sud
+          - etape-2-hd-bande-2-centre-sud
+          - etape-2-hd-bande-3-centre-nord
+          - etape-2-hd-bande-4-nord
+          - hd-deja-presents-uniquement
+      force:
+        description: 'Recalculer même les dalles déjà en ligne'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  bake-overview-regional:
+    if: ${{ inputs.stage == 'etape-1-lod0-lod1' || inputs.stage == 'hd-deja-presents-uniquement' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Pré-générer LOD 0 + LOD 1 (ou HD existants) vers Bunny Storage
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          STAGE: ${{ inputs.stage }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: |
+          if [ "$STAGE" = "hd-deja-presents-uniquement" ]; then
+            npm run bake:bunny -- --lods=2 --existing-raw-only --upload --concurrency=4 $FORCE_FLAG
+          else
+            npm run bake:bunny -- --lods=0,1 --upload --concurrency=4 $FORCE_FLAG
+          fi
+
+  bake-full-hd-band:
+    if: ${{ startsWith(inputs.stage, 'etape-2-hd-bande-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Pré-générer la bande HD 512 m (tranche ${{ matrix.shard }}/10)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          STAGE: ${{ inputs.stage }}
+          SHARD: ${{ matrix.shard }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: |
+          # La grille HD 512 m Gironde compte 192 lignes (0 à 191), découpées en 4 bandes de 48 lignes × 10 runners parallèles
+          if [ "$STAGE" = "etape-2-hd-bande-1-sud" ]; then
+            ROW_START=0; ROW_END=47
+          elif [ "$STAGE" = "etape-2-hd-bande-2-centre-sud" ]; then
+            ROW_START=48; ROW_END=95
+          elif [ "$STAGE" = "etape-2-hd-bande-3-centre-nord" ]; then
+            ROW_START=96; ROW_END=143
+          else
+            ROW_START=144; ROW_END=191
+          fi
+          npm run bake:bunny -- --lods=2 --row-start="$ROW_START" --row-end="$ROW_END" --shard="$SHARD/10" --upload --upload-raw --concurrency=3 $FORCE_FLAG
