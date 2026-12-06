@@ -955,28 +955,38 @@ export function createMultipassPainterlyMaterial(
           if (burnUv.x >= 0.0 && burnUv.x <= 1.0 && burnUv.y >= 0.0 && burnUv.y <= 1.0) {
             vec2 bSamp = texture2D(uBurnMask, burnUv).rg;
             float bPerim = smoothstep(0.14, 0.58, bSamp.r);
-            // Crisp official EFFIS contour highlight (works on both outer perimeter & unburnt interior enclaves)
-            burnEdgeLine = smoothstep(0.06, 0.42, bSamp.r) * (1.0 - smoothstep(0.56, 0.94, bSamp.r)) * (1.0 - isWater);
+            // Delicate editorial terracotta hairline along the exact EFFIS perimeter & unburnt enclaves
+            burnEdgeLine = smoothstep(0.16, 0.46, bSamp.r) * (1.0 - smoothstep(0.54, 0.84, bSamp.r)) * (1.0 - isWater);
             if (bPerim > 0.005) {
               float bCore = smoothstep(0.14, 0.72, bSamp.g);
-              float isProtected = clamp(isWater + isAnyTidal + isRoofRed * 0.95 + isAsphalt * 0.85, 0.0, 1.0);
+              float isProtected = clamp(isWater + isAnyTidal + isRoofRed * 0.95 + isAsphalt * 0.82, 0.0, 1.0);
               float isTreePix = step(0.58, haoRaw.b);
               float isVegPix = max(isTreePix, smoothstep(0.005, 0.075, baseSrgb.g - baseSrgb.r * 0.88));
 
-              // High-contrast multi-scale soot-black charcoal, pale silver-ash & vivid rust-scorched pine belt
-              float ashMacro = fbm(mosaicUv * 16.0);
-              float ashFine = noise2(mosaicUv * 180.0) * 0.6 + noise2(mosaicUv * 420.0) * 0.4;
-              float ashStreak = smoothstep(0.58, 0.86, ashMacro) * 0.24;
-              vec3 singedPine = mix(vec3(0.66, 0.28, 0.09), vec3(0.42, 0.16, 0.06), ashFine);
-              vec3 charredCanopy = mix(vec3(0.045, 0.042, 0.045), vec3(0.15, 0.135, 0.125), ashMacro * 0.65 + ashFine * 0.35)
-                + vec3(0.24, 0.23, 0.22) * ashStreak;
-              vec3 ashSoil = mix(vec3(0.26, 0.23, 0.20), vec3(0.11, 0.10, 0.095), ashMacro * 0.7 + ashFine * 0.3);
+              // Preserve 100% of real ortho/LiDAR terrain luminance (tracks, firebreaks, dunes, canopy crowns)
+              // and remap into a luminous silver-ash / smoked-slate palette (never crushed black!)
+              float srcLuma = dot(baseSrgb, vec3(0.299, 0.587, 0.114));
+              // Expand mid-tone separation on dark Landes pines so every forest track & tree crown stays crisp
+              float reliefLuma = clamp(pow(max(srcLuma, 0.001), 0.82) * 1.18, 0.14, 0.88);
+              float ashGrain = (fbm(mosaicUv * 22.0) - 0.5) * 0.07 + (noise2(mosaicUv * 210.0) - 0.5) * 0.04;
+              float lAsh = clamp(reliefLuma + ashGrain, 0.14, 0.86);
 
-              vec3 burnVegCol = mix(singedPine, charredCanopy, bCore);
-              vec3 burnCol = mix(ashSoil, burnVegCol, isVegPix);
-              float surfaceWeight = mix(0.82, 0.98, isVegPix) * (1.0 - isProtected);
+              // Cool silver-ash charcoal core (unmistakable vs green pines, yet every shadow & relief reads clearly)
+              vec3 ashDark  = vec3(0.21, 0.20, 0.21);
+              vec3 ashMid   = vec3(0.42, 0.39, 0.37);
+              vec3 ashLight = vec3(0.68, 0.63, 0.58);
+              vec3 ashCoreCol = lAsh < 0.45
+                ? mix(ashDark, ashMid, smoothstep(0.14, 0.45, lAsh))
+                : mix(ashMid, ashLight, smoothstep(0.45, 0.86, lAsh));
+
+              // Warm translucent russet-ochre scorched pine transition belt ("pins roussis") preserving full texture
+              vec3 singedCol = clamp(vec3(lAsh * 1.18 + 0.06, lAsh * 0.84 + 0.02, lAsh * 0.62), 0.16, 0.82);
+
+              vec3 burnMapped = mix(singedCol, ashCoreCol, bCore);
+              // Keep open sandy soils lightly ash-tinted; fully desaturate & ash-map vegetation/forest canopy
+              float surfaceWeight = mix(0.62, 0.92, isVegPix) * (1.0 - isProtected);
               float effBurn = bPerim * surfaceWeight;
-              baseSrgb = mix(baseSrgb, burnCol, effBurn);
+              baseSrgb = mix(baseSrgb, burnMapped, effBurn);
               burnMaskFinal = effBurn;
               burnCoreFinal = effBurn * bCore;
               burnRimFinal = effBurn * (1.0 - bCore);
@@ -1128,16 +1138,19 @@ export function createMultipassPainterlyMaterial(
           finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
         }
 
-        // Post-lighting high-contrast EFFIS 2026 burn scar grading + crisp copper perimeter edge
+        // Post-lighting editorial ash-desaturation & relief-enhancing grade (keeps 100% of dunes, tracks & shadows legible!)
         if (burnMaskFinal > 0.005 || burnEdgeLine > 0.005) {
-          // Deepen obsidian-charcoal soot core so lighting/regional lift never washes it into flat grey
-          vec3 charredGrade = pow(max(finalCol, vec3(0.0)), vec3(1.32)) * vec3(0.56, 0.52, 0.51);
-          finalCol = mix(finalCol, charredGrade, burnCoreFinal * 0.86);
-          // Warm rust-copper glow on the heat-singed pine belt right inside the fire front
-          vec3 scorchedGrade = clamp(finalCol * vec3(1.35, 0.68, 0.34) + vec3(0.09, 0.025, 0.005), 0.0, 1.0);
-          finalCol = mix(finalCol, scorchedGrade, burnRimFinal * 0.68);
-          // Razor-sharp burnt-ember contour along the official Copernicus EFFIS perimeter & unburnt enclaves
-          finalCol = mix(finalCol, vec3(0.90, 0.36, 0.12), burnEdgeLine * 0.78);
+          float bLuma = dot(finalCol, vec3(0.299, 0.587, 0.114));
+          // Gently expand local relief S-curve around mid-grey instead of crushing shadows to black
+          float reliefContrast = clamp((bLuma - 0.34) * 1.24 + 0.31, 0.08, 0.88);
+          vec3 smokedSlate = vec3(reliefContrast * 0.98, reliefContrast * 0.94, reliefContrast * 0.93);
+          // Desaturate strongly into smoked ash-grey in the core while preserving full lit relief
+          finalCol = mix(finalCol, mix(smokedSlate, finalCol * 0.88, 0.16), burnCoreFinal * 0.82);
+          // Warm desaturated sepia-ochre veil on the scorched pine border (never opaque paint)
+          vec3 scorchedTint = vec3(reliefContrast * 1.15 + 0.03, reliefContrast * 0.86, reliefContrast * 0.64);
+          finalCol = mix(finalCol, mix(scorchedTint, finalCol, 0.22), burnRimFinal * 0.65);
+          // Crisp, refined editorial terracotta hairline along the exact EFFIS boundary & unburnt enclaves
+          finalCol = mix(finalCol, vec3(0.72, 0.32, 0.16), burnEdgeLine * 0.44);
         }
 
         // 6. Clean Atmospheric Aerial Perspective

@@ -50,6 +50,7 @@ import {
 import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
 import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
 import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
+import { createBlockDiagramController, type BlockDiagramController } from './blockDiagramSkirt';
 import {
   FreeOrbit3DScene,
   type CameraProjectionMode,
@@ -87,15 +88,15 @@ export interface LidarPainterlyLabProps {
 
 const GLOBAL_MIN_MNT = 0;
 const GLOBAL_MAX_ELEV_SPAN = 68;
-const MIN_ZOOM = 0.0052;
+const MIN_ZOOM = 0.0045;
 const MAX_ZOOM = 10.0;
 const LOD1_ENTER_ZOOM = 0.042;
 const LOD1_EXIT_ZOOM = 0.034;
-const LOD2_ENTER_ZOOM = 0.25;
-const LOD2_EXIT_ZOOM = 0.20;
-const LOD2_CRISP_ZOOM = 0.34;
-const HD_PROMOTE_ZOOM = 0.34;
-const ULTRA_HD_PROMOTE_ZOOM = 0.72;
+const LOD2_ENTER_ZOOM = 0.36;
+const LOD2_EXIT_ZOOM = 0.29;
+const LOD2_CRISP_ZOOM = 0.42;
+const HD_PROMOTE_ZOOM = 0.46;
+const ULTRA_HD_PROMOTE_ZOOM = 0.78;
 
 function buildSymmetricLod2Grid(centerE: number, centerN: number, radius: number): PyramidTileSpec[] {
   const maxCols = Math.round(GIRONDE_BOUNDS.spanE / CANONICAL_HD_SPAN_M);
@@ -193,6 +194,74 @@ function clampPanToGironde(panX: number, panY: number, orient: MapOrientation): 
   const e = Math.max(GIRONDE_BOUNDS.eMin - margin, Math.min(GIRONDE_BOUNDS.eMax + margin, GIRONDE_BOUNDS.originE + wx));
   const n = Math.max(GIRONDE_BOUNDS.nMin - margin, Math.min(GIRONDE_BOUNDS.nMax + margin, GIRONDE_BOUNDS.originN - wz));
   return worldOffsetToPanUv(e - GIRONDE_BOUNDS.originE, -(n - GIRONDE_BOUNDS.originN), orient);
+}
+
+/**
+ * Computes exact zoom so the entire 82×98 km Gironde zone fits cleanly edge-to-edge to:
+ * - Full screen WIDTH on desktop & tablet (viewportW >= 768 or landscape) — for SE/NE/SO/NO AND PLAN!
+ * - Full screen HEIGHT on mobile portrait (viewportW < 768 && aspect < 1) — for SE/NE/SO/NO AND PLAN!
+ */
+function computeFullZoneFitZoom(viewportW: number, viewportH: number, orient: MapOrientation): number {
+  const vw = Math.max(1, viewportW);
+  const vh = Math.max(1, viewportH);
+  const aspect = vw / vh;
+  const halfE = GIRONDE_BOUNDS.spanE * 0.5;
+  const halfN = GIRONDE_BOUNDS.spanN * 0.5;
+  let maxAbsU = 0;
+  let maxAbsV = 0;
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const uv = worldOffsetToPanUv(sx * halfE, sz * halfN, orient);
+      if (Math.abs(uv.x) > maxAbsU) maxAbsU = Math.abs(uv.x);
+      if (Math.abs(uv.y) > maxAbsV) maxAbsV = Math.abs(uv.y);
+    }
+  }
+  const halfX = aspect >= 1 ? 0.5 * aspect : 0.5;
+  const halfY = aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect);
+  const isMobilePortrait = vw < 768 && aspect < 1;
+  // Account for the block-diagram geological slab thickness in ISO mode so the full diorama fits cleanly
+  const slabPadV = orient === 'PLAN' ? 0 : 3.2;
+  const rawZoom = isMobilePortrait
+    ? halfY / Math.max(0.01, maxAbsV + slabPadV)
+    : halfX / Math.max(0.01, maxAbsU);
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rawZoom));
+}
+
+function getFullZoneCenterPan(orient: MapOrientation): { x: number; y: number } {
+  // Shift full-territory ISO framing slightly down so the ocean/Garonne cutaway block & drop shadow sit cleanly above the bottom dock
+  return orient === 'PLAN' ? { x: 0, y: 0 } : { x: 0, y: -2.4 };
+}
+
+/**
+ * Adapts any ExplorerPlace zoom to the active orientation (SE/NE/SO/NO/PLAN) and viewport form factor:
+ * - Full territory ('gironde-80km'): exact full width on desktop/tablet, exact full height on mobile.
+ * - Focal places: preserves identical geographic width (desktop/tablet) or height (mobile) across all orientations including PLAN.
+ */
+function computeAdaptivePlaceZoom(
+  place: ExplorerPlace,
+  viewportW: number,
+  viewportH: number,
+  orient: MapOrientation,
+): number {
+  if (place.id === 'gironde-80km') {
+    return computeFullZoneFitZoom(viewportW, viewportH, orient);
+  }
+  const vw = Math.max(1, viewportW);
+  const vh = Math.max(1, viewportH);
+  const aspect = vw / vh;
+  const halfX = aspect >= 1 ? 0.5 * aspect : 0.5;
+  const halfY = aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect);
+  const isPlan = orient === 'PLAN';
+  const isoScalePerM = 0.95 / (CANONICAL_HD_SPAN_M * 1.4142);
+  const curScalePerM = isPlan ? 0.94 / CANONICAL_HD_SPAN_M : isoScalePerM;
+  const sinIso = isPlan ? 1.0 : Math.sin((35.264 * Math.PI) / 180);
+  // Reference desktop (1440×900 -> halfX = 0.8) geographic half-span in meters for this place
+  const refHalfSpanM = (0.8 / Math.max(MIN_ZOOM, place.zoom)) / isoScalePerM;
+  const isMobilePortrait = vw < 768 && aspect < 1;
+  const rawZoom = isMobilePortrait
+    ? halfY / Math.max(0.01, refHalfSpanM * curScalePerM * sinIso)
+    : halfX / Math.max(0.01, refHalfSpanM * curScalePerM);
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rawZoom));
 }
 
 interface LoadedPyramidTile {
@@ -688,10 +757,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [shadowStrength, setShadowStrength] = useState<number>(0.86);
   const [painterlyStrength, setPainterlyStrength] = useState<number>(1.0);
   const [outlineStrength, setOutlineStrength] = useState<number>(0.65);
-  const [tiltShiftAmount, setTiltShiftAmount] = useState<number>(0.0);
-  const [tiltFocusY, setTiltFocusY] = useState<number>(0.5);
-  const [tiltFocusBand, setTiltFocusBand] = useState<number>(0.18);
-  const [cloudAmount, setCloudAmount] = useState<number>(0.0);
+  const [tiltShiftAmount, setTiltShiftAmount] = useState<number>(0.40);
+  const [tiltFocusY, setTiltFocusY] = useState<number>(0.50);
+  const [tiltFocusBand, setTiltFocusBand] = useState<number>(0.20);
+  const [cloudAmount, setCloudAmount] = useState<number>(0.46);
   const [cloudAltitude, setCloudAltitude] = useState<number>(0.52);
   const [cloudSeed, setCloudSeed] = useState<number>(1.37);
   const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
@@ -741,6 +810,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const tiltSceneRef = useRef<THREE.Scene | null>(null);
   const tiltUniformsRef = useRef<TiltShiftUniforms | null>(null);
   const burnMaskTexRef = useRef<THREE.CanvasTexture | null>(null);
+  const blockDiagramRef = useRef<BlockDiagramController | null>(null);
+  const blockProfileTileCountRef = useRef<number>(-1);
 
   // Persistent RAM caches across LOD 0 (16 km), LOD 1 (4 km), LOD 2 (512 m)
   const rawTileCacheRef = useRef<Map<string, LoadedPyramidTile>>(new Map());
@@ -809,17 +880,30 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const hdPromoteBusyRef = useRef<boolean>(false);
   const isoPrewarmTimerRef = useRef<number | null>(null);
   const isoPrewarmSeqRef = useRef<number>(0);
+  const placesPreloadTimerRef = useRef<number | null>(null);
+  const placesPreloadSeqRef = useRef<number>(0);
   const scheduleStreamRef = useRef<() => void>(() => {});
   const scheduleHdPromotionRef = useRef<() => void>(() => {});
   const scheduleIsoPrewarmRef = useRef<() => void>(() => {});
+  const schedulePlacesPreloadRef = useRef<() => void>(() => {});
 
-  const initialPan = worldOffsetToPanUv(
-    initialPlace.centerE - GIRONDE_BOUNDS.originE,
-    -(initialPlace.centerN - GIRONDE_BOUNDS.originN),
+  const initialPan =
+    initialPlace.id === 'gironde-80km'
+      ? getFullZoneCenterPan('SE')
+      : worldOffsetToPanUv(
+          initialPlace.centerE - GIRONDE_BOUNDS.originE,
+          -(initialPlace.centerN - GIRONDE_BOUNDS.originN),
+          'SE',
+        );
+  const initialFitZoom = computeAdaptivePlaceZoom(
+    initialPlace,
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+    typeof window !== 'undefined' ? window.innerHeight : 900,
     'SE',
   );
   const panRef = useRef<{ x: number; y: number }>(initialPan);
-  const zoomRef = useRef<number>(initialPlace.zoom);
+  const zoomRef = useRef<number>(initialFitZoom);
+  const fullZoneFitActiveRef = useRef<boolean>(initialPlace.id === 'gironde-80km');
   const dragStateRef = useRef<{ down: boolean; lastX: number; lastY: number }>({
     down: false,
     lastX: 0,
@@ -897,6 +981,22 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           if (e.lod === 0) e.mesh.visible = false;
         }
       }
+    }
+
+    if (blockDiagramRef.current) {
+      const container = mountRef.current;
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+      const aspect = w / Math.max(1, h);
+      blockDiagramRef.current.updateGeometryForOrientation(
+        orientationRef.current,
+        zoomRef.current,
+        panRef.current.x,
+        panRef.current.y,
+        aspect,
+        h,
+      );
+      blockDiagramRef.current.uniforms.uTime.value = oceanTimeRef.current;
     }
 
     const cloudU = cloudUniformsRef.current;
@@ -1123,6 +1223,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         u.uPackVersion.value = 0.0;
         if (oceanSec !== undefined) {
           u.uTime.value = oceanSec;
+        }
+      }
+
+      if (blockDiagramRef.current) {
+        const bu = blockDiagramRef.current.uniforms;
+        bu.uSunDir.value.copy(sun.sunDir);
+        bu.uSunColor.value.copy(sun.sunColor);
+        bu.uSkyColor.value.copy(sun.skyColor);
+        bu.uShadowTint.value.copy(sun.shadowTint);
+        bu.uSunPower.value = sun.sunPower;
+        bu.uAmbientPower.value = sun.ambientPower;
+        bu.uTideHeightM.value = tide.heightM;
+        bu.uOutlineStrength.value = outlineStrength;
+        if (oceanSec !== undefined) {
+          bu.uTime.value = oceanSec;
         }
       }
 
@@ -1470,7 +1585,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           }
         }
         const loaded: LoadedPyramidTile = { spec, dsm, vectors, orthoImg, bathy };
-        if (rawTileCacheRef.current.size >= 300) {
+        if (rawTileCacheRef.current.size >= 520) {
           // Prefer evicting oldest LOD 2 before LOD 1, never evicting LOD 0 overview tiles
           let evicted = false;
           for (const [k, v] of rawTileCacheRef.current) {
@@ -1547,8 +1662,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           signal,
         })
         .then((bitmaps) => {
-          // Keep RAM/VRAM lean: cap synthesized bitmap cache to 140 entries and close evicted ImageBitmaps not active on GPU
-          const MAX_SYNTH_CACHE = 140;
+          // Keep RAM/VRAM lean while retaining preloaded dropdown places in RAM for instant switching
+          const MAX_SYNTH_CACHE = 240;
           if (synthTileCacheRef.current.size >= MAX_SYNTH_CACHE) {
             const activeBitmaps = new Set<MultipassBitmapSource>();
             for (const entry of tileEntriesRef.current) {
@@ -1806,7 +1921,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const visActiveIds = new Set((wantLod2 ? visLod2 : wantLod1 ? visLod1 : visLod0).map((t) => t.id));
     let anyVisibleFailed = false;
     let nextIdx = 0;
-    const CONCURRENCY = 8;
+    const CONCURRENCY = 12;
 
     const worker = async () => {
       while (seq === streamSeqRef.current) {
@@ -1854,6 +1969,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     };
 
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()));
+    if (blockDiagramRef.current && rawTileCacheRef.current.size !== blockProfileTileCountRef.current) {
+      blockProfileTileCountRef.current = rawTileCacheRef.current.size;
+      blockDiagramRef.current.updateProfilesFromTiles(rawTileCacheRef.current.values());
+      renderFrame();
+    }
     if (seq === streamSeqRef.current) {
       setInitialLoading(false);
       if (anyVisibleFailed) {
@@ -1870,7 +1990,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (zoomRef.current >= LOD2_CRISP_ZOOM) {
         scheduleHdPromotionRef.current();
       }
-      scheduleIsoPrewarmRef.current();
+      schedulePlacesPreloadRef.current();
     }
   }, [
     computeVisibleBounds,
@@ -1884,9 +2004,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
   scheduleStreamRef.current = () => {
     isoPrewarmSeqRef.current++;
+    placesPreloadSeqRef.current++;
     if (isoPrewarmTimerRef.current !== null) {
       window.clearTimeout(isoPrewarmTimerRef.current);
       isoPrewarmTimerRef.current = null;
+    }
+    if (placesPreloadTimerRef.current !== null) {
+      window.clearTimeout(placesPreloadTimerRef.current);
+      placesPreloadTimerRef.current = null;
     }
     if (streamTimerRef.current !== null) {
       window.clearTimeout(streamTimerRef.current);
@@ -1894,7 +2019,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     streamTimerRef.current = window.setTimeout(() => {
       streamTimerRef.current = null;
       void runViewportStreaming();
-    }, 70);
+    }, 65);
   };
 
   // Auto-promote ALL visible on-screen 512 m HD tiles UNIFORMLY to the exact same resolution (no sharp/soft seams across viewport!)
@@ -2048,6 +2173,114 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     }, 450);
   };
 
+  // Priority background preloader for ALL dropdown EXPLORER_PLACES (yields immediately to active user navigation!)
+  // Pass 1: LOD 1 regional tiles for every dropdown place -> instant sharp 2K regional frame on click
+  // Pass 2: Center LOD 2 HD tiles (5x5 fetch + 3x3 Web Worker synth) for all HD places -> instant HD zoom-in
+  schedulePlacesPreloadRef.current = () => {
+    if (isFree3DRef.current || playingSunRef.current) return;
+    const seq = ++placesPreloadSeqRef.current;
+    if (placesPreloadTimerRef.current !== null) {
+      window.clearTimeout(placesPreloadTimerRef.current);
+      placesPreloadTimerRef.current = null;
+    }
+    placesPreloadTimerRef.current = window.setTimeout(async () => {
+      placesPreloadTimerRef.current = null;
+      const shouldStop = () =>
+        seq !== placesPreloadSeqRef.current ||
+        isFree3DRef.current ||
+        hdPromoteBusyRef.current ||
+        playingSunRef.current;
+      if (shouldStop()) return;
+
+      const curOrient = orientationRef.current;
+      const focalPlaces = EXPLORER_PLACES.filter((p) => p.id !== 'gironde-80km');
+
+      // Pass 1: Deduplicated LOD 1 regional tiles covering every dropdown place
+      const lod1Specs: PyramidTileSpec[] = [];
+      const seenLod1 = new Set<string>();
+      for (const place of focalPlaces) {
+        const radiusM = place.id === 'bassin-arcachon' ? 7500 : 2100;
+        const tiles = enumerateLodTilesInBounds(
+          1,
+          place.centerE - radiusM,
+          place.centerE + radiusM,
+          place.centerN - radiusM,
+          place.centerN + radiusM,
+        ).sort(
+          (a, b) =>
+            Math.hypot(a.centerE - place.centerE, a.centerN - place.centerN) -
+            Math.hypot(b.centerE - place.centerE, b.centerN - place.centerN),
+        );
+        for (const t of tiles) {
+          if (!seenLod1.has(t.id)) {
+            seenLod1.add(t.id);
+            lod1Specs.push(t);
+          }
+        }
+      }
+
+      for (let i = 0; i < lod1Specs.length; i += 3) {
+        if (shouldStop()) return;
+        const batch = lod1Specs.slice(i, i + 3);
+        const loadedBatch = await Promise.all(
+          batch.map((spec) => (rawTileCacheRef.current.has(spec.id) ? Promise.resolve(rawTileCacheRef.current.get(spec.id)!) : fetchPyramidTile(spec))),
+        );
+        if (shouldStop()) return;
+        // Synthesize LOD 1 bitmaps off-thread while workers are idle so clicking a place skips synthesis wait!
+        for (const lt of loadedBatch) {
+          if (!lt || shouldStop() || orientationRef.current !== curOrient) break;
+          const synthKey = `${lt.spec.id}|${curOrient}|2048`;
+          if (!synthTileCacheRef.current.has(synthKey)) {
+            try {
+              await getOrSynthPyramidTile(lt, curOrient, 2048);
+            } catch {
+              // Ignore aborted preload synth
+            }
+          }
+        }
+      }
+
+      // Pass 2: Priority LOD 2 HD center blocks (5×5 raw fetch + center 3×3 synth) for HD dropdown places
+      const hdPlaces = focalPlaces.filter((p) => p.zoom >= LOD2_ENTER_ZOOM);
+      const seenLod2 = new Set<string>();
+      for (const place of hdPlaces) {
+        if (shouldStop()) return;
+        const hdGrid = buildSymmetricLod2Grid(place.centerE, place.centerN, 2).filter((t) => {
+          if (seenLod2.has(t.id)) return false;
+          seenLod2.add(t.id);
+          return true;
+        });
+        const targetPx = getCanvasPxForLod(2, place.zoom);
+        for (let i = 0; i < hdGrid.length; i += 3) {
+          if (shouldStop()) return;
+          const batch = hdGrid.slice(i, i + 3);
+          const loadedBatch = await Promise.all(
+            batch.map((spec) => (rawTileCacheRef.current.has(spec.id) ? Promise.resolve(rawTileCacheRef.current.get(spec.id)!) : fetchPyramidTile(spec))),
+          );
+          if (shouldStop()) return;
+          // Pre-synthesize the innermost 9 tiles (3×3) of each HD place for instant crisp render on click
+          if (i < 9) {
+            for (const lt of loadedBatch) {
+              if (!lt || shouldStop() || orientationRef.current !== curOrient) break;
+              const synthKey = `${lt.spec.id}|${curOrient}|${targetPx}`;
+              if (!synthTileCacheRef.current.has(synthKey)) {
+                try {
+                  await getOrSynthPyramidTile(lt, curOrient, targetPx);
+                } catch {
+                  // Ignore aborted preload synth
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!shouldStop()) {
+        scheduleIsoPrewarmRef.current();
+      }
+    }, 350);
+  };
+
   // Mount WebGL2 multi-scale compositor once
   useEffect(() => {
     const container = mountRef.current;
@@ -2077,6 +2310,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const quadGeo = new THREE.PlaneGeometry(2, 2);
     quadGeoRef.current = quadGeo;
 
+    const blockDiag = createBlockDiagramController();
+    scene.add(blockDiag.shadowMesh);
+    scene.add(blockDiag.wallMesh);
+    blockDiagramRef.current = blockDiag;
+
     const cloudPass = createCloudCompositeMaterial();
     const cloudScene = new THREE.Scene();
     const cloudMesh = new THREE.Mesh(quadGeo, cloudPass.material);
@@ -2098,8 +2336,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const h = container.clientHeight || window.innerHeight;
       renderer.setSize(w, h);
       const aspect = w / Math.max(1, h);
+      if (fullZoneFitActiveRef.current) {
+        const fitZ = computeFullZoneFitZoom(w, h, orientationRef.current);
+        const fitPan = getFullZoneCenterPan(orientationRef.current);
+        zoomRef.current = fitZ;
+        panRef.current = fitPan;
+      }
       for (const entry of tileEntriesRef.current) {
         entry.uniforms.uViewportAspect.value = aspect;
+        if (fullZoneFitActiveRef.current) {
+          entry.uniforms.uZoom.value = zoomRef.current;
+          entry.uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
+        }
       }
       renderFrame();
       scheduleStreamRef.current();
@@ -2153,6 +2401,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const oldZoom = zoomRef.current;
       const factor = e.deltaY > 0 ? 0.87 : 1.15;
       const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * factor));
+      fullZoneFitActiveRef.current = false;
 
       // Zoom smoothly toward cursor point!
       const nextPanX = panRef.current.x + cx * (1 / oldZoom - 1 / nextZoom);
@@ -2175,15 +2424,22 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     dom.addEventListener('pointerup', onPointerUp);
     dom.addEventListener('wheel', onWheel, { passive: false });
 
+    // Calibrate default full-zone framing to exact mounted container dimensions (fit width on desktop/tablet, fit height on mobile)
+    if (initialPlace.id === 'gironde-80km') {
+      zoomRef.current = computeFullZoneFitZoom(width, height, orientationRef.current);
+    }
+
     // Kick off initial multi-scale streaming immediately
     void runViewportStreaming();
 
     return () => {
       streamSeqRef.current++;
       isoPrewarmSeqRef.current++;
+      placesPreloadSeqRef.current++;
       if (streamTimerRef.current !== null) window.clearTimeout(streamTimerRef.current);
       if (hdPromoteTimerRef.current !== null) window.clearTimeout(hdPromoteTimerRef.current);
       if (isoPrewarmTimerRef.current !== null) window.clearTimeout(isoPrewarmTimerRef.current);
+      if (placesPreloadTimerRef.current !== null) window.clearTimeout(placesPreloadTimerRef.current);
       window.removeEventListener('resize', onResize);
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('pointermove', onPointerMove);
@@ -2217,6 +2473,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       synthTileCacheRef.current.clear();
       quadGeo.dispose();
       quadGeoRef.current = null;
+      blockDiagramRef.current?.dispose();
+      blockDiagramRef.current = null;
       renderer.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2261,15 +2519,41 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     prevOrientationRef.current = orientation;
     if (prevOrient === orientation) return;
 
+    const containerEl = mountRef.current;
+    const vwOrient = containerEl?.clientWidth || window.innerWidth;
+    const vhOrient = containerEl?.clientHeight || window.innerHeight;
+    const prevFitZoom = computeFullZoneFitZoom(vwOrient, vhOrient, prevOrient);
+    const nextFitZoom = computeFullZoneFitZoom(vwOrient, vhOrient, orientation);
+
     const worldFocus = panUvToWorldOffset(panRef.current.x, panRef.current.y, prevOrient);
-    const nextPan = clampPanToGironde(
-      ...(() => {
-        const p = worldOffsetToPanUv(worldFocus.wx, worldFocus.wz, orientation);
-        return [p.x, p.y] as const;
-      })(),
-      orientation,
-    );
-    panRef.current = nextPan;
+    if (fullZoneFitActiveRef.current || zoomRef.current <= prevFitZoom * 1.18) {
+      // Keep full-territory framing cleanly fitted to full screen width (desktop/tablet) or full height (mobile) in ALL views including PLAN
+      fullZoneFitActiveRef.current = true;
+      panRef.current = getFullZoneCenterPan(orientation);
+      zoomRef.current = nextFitZoom;
+    } else {
+      const nextPan = clampPanToGironde(
+        ...(() => {
+          const p = worldOffsetToPanUv(worldFocus.wx, worldFocus.wz, orientation);
+          return [p.x, p.y] as const;
+        })(),
+        orientation,
+      );
+      panRef.current = nextPan;
+      // Preserve exact geographic framing scale when switching between ISO (SE/NE/SO/NO) and PLAN
+      const isPrevPlan = prevOrient === 'PLAN';
+      const isNextPlan = orientation === 'PLAN';
+      if (isPrevPlan !== isNextPlan) {
+        const aspectO = vwOrient / Math.max(1, vhOrient);
+        const isMobP = vwOrient < 768 && aspectO < 1;
+        const isoS = 0.95 / (CANONICAL_HD_SPAN_M * 1.4142);
+        const planS = 0.94 / CANONICAL_HD_SPAN_M;
+        const sinIso = Math.sin((35.264 * Math.PI) / 180);
+        const prevEff = isPrevPlan ? planS : isoS * (isMobP ? sinIso : 1.0);
+        const nextEff = isNextPlan ? planS : isoS * (isMobP ? sinIso : 1.0);
+        zoomRef.current = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current * (prevEff / nextEff)));
+      }
+    }
 
     const zNow = zoomRef.current;
     const vis = computeVisibleBounds();
@@ -2567,6 +2851,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const flyToCoordinates = useCallback(
     (centerE: number, centerN: number, targetZoom: number) => {
       if (isFree3D) setIsFree3D(false);
+      // Immediately preempt any background preloading so 100% of bandwidth & workers serve the clicked place!
+      placesPreloadSeqRef.current++;
+      isoPrewarmSeqRef.current++;
+      if (placesPreloadTimerRef.current !== null) {
+        window.clearTimeout(placesPreloadTimerRef.current);
+        placesPreloadTimerRef.current = null;
+      }
+      if (isoPrewarmTimerRef.current !== null) {
+        window.clearTimeout(isoPrewarmTimerRef.current);
+        isoPrewarmTimerRef.current = null;
+      }
+      if (streamTimerRef.current !== null) {
+        window.clearTimeout(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
       const orient = orientationRef.current;
       const p = clampPanToGironde(
         ...(() => {
@@ -2596,12 +2895,33 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     setSelectedPlaceId(placeId);
     const place = EXPLORER_PLACES.find((p) => p.id === placeId);
     if (place) {
-      flyToCoordinates(place.centerE, place.centerN, place.zoom);
+      fullZoneFitActiveRef.current = place.id === 'gironde-80km';
+      const targetZoom = computeAdaptivePlaceZoom(
+        place,
+        mountRef.current?.clientWidth || window.innerWidth,
+        mountRef.current?.clientHeight || window.innerHeight,
+        orientationRef.current,
+      );
+      if (place.id === 'gironde-80km') {
+        const fitPan = getFullZoneCenterPan(orientationRef.current);
+        panRef.current = fitPan;
+        zoomRef.current = targetZoom;
+        for (const entry of tileEntriesRef.current) {
+          entry.uniforms.uPan.value.set(fitPan.x, fitPan.y);
+          entry.uniforms.uZoom.value = targetZoom;
+        }
+        setFocusCoords({ e: Math.round(place.centerE), n: Math.round(place.centerN) });
+        renderFrame();
+        void runViewportStreaming();
+      } else {
+        flyToCoordinates(place.centerE, place.centerN, targetZoom);
+      }
     }
   };
 
   const handleZoomStep = (mult: number) => {
     if (isFree3D) return;
+    fullZoneFitActiveRef.current = false;
     const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current * mult));
     zoomRef.current = nextZoom;
     for (const entry of tileEntriesRef.current) {
@@ -2617,9 +2937,24 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       scene3dRef.current.resetView(orientation);
       return;
     }
-    const overview = EXPLORER_PLACES[1] ?? EXPLORER_PLACES[0];
+    const overview = EXPLORER_PLACES[0];
     setSelectedPlaceId(overview.id);
-    flyToCoordinates(overview.centerE, overview.centerN, overview.zoom);
+    fullZoneFitActiveRef.current = true;
+    const fitZoom = computeFullZoneFitZoom(
+      mountRef.current?.clientWidth || window.innerWidth,
+      mountRef.current?.clientHeight || window.innerHeight,
+      orientationRef.current,
+    );
+    const fitPan = getFullZoneCenterPan(orientationRef.current);
+    panRef.current = fitPan;
+    zoomRef.current = fitZoom;
+    for (const entry of tileEntriesRef.current) {
+      entry.uniforms.uPan.value.set(fitPan.x, fitPan.y);
+      entry.uniforms.uZoom.value = fitZoom;
+    }
+    setFocusCoords({ e: Math.round(overview.centerE), n: Math.round(overview.centerN) });
+    renderFrame();
+    void runViewportStreaming();
   };
 
   const captureSquareCanvasDataUrl = useCallback(async (targetPx = 1024): Promise<string | null> => {

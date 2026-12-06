@@ -1199,31 +1199,125 @@ export class FreeOrbit3DScene {
     terrain.receiveShadow = !this.isSoftwareGl;
     this.activeRoot.add(terrain);
 
-    // Diorama plinth skirt on single-tile mode (or thin drop skirt under every tile to hide any relief bevel)
+    // Clean neutral architectural maquette plinth skirt + progressive translucent liquid ocean/Garonne water cutaway
     const skirtB = new TriBuilder();
-    const skirtCol = new THREE.Color('#d3cabd');
-    const skirtBot = -Math.max(4.5, this.spanM * 0.015);
-    const edgeSteps = includeSkirt ? 36 : 16;
+    const waterCutB = new TriBuilder();
+    const inkEdgePos: number[] = [];
+    const colMaquette = new THREE.Color('#dbd5ca');
+    const colOceanVol = new THREE.Color('#1d8da3');
+    const colRiverVol = new THREE.Color('#8c7352');
+    const skirtBot = -Math.max(12.0, this.spanM * 0.028);
+    const edgeSteps = includeSkirt ? 64 : 28;
+
+    const getWaterEdgeKind = (lx: number, lz: number, ySurf: number): 'ocean' | 'river' | null => {
+      const worldE = (dsm.centerE ?? 393216) + lx;
+      for (let i = 0; i < vectors.waterPolygons.length; i++) {
+        const poly = vectors.waterPolygons[i];
+        if (poly.kind === 'marsh' || poly.kind === 'pond') continue;
+        if (!poly.ring || poly.ring.length < 3) continue;
+        if (pointInRing(lx, lz, poly.ring)) {
+          let inHole = false;
+          if (poly.holes) {
+            for (let h = 0; h < poly.holes.length; h++) {
+              if (pointInRing(lx, lz, poly.holes[h])) {
+                inHole = true;
+                break;
+              }
+            }
+          }
+          if (!inHole) {
+            return poly.kind === 'bassin' || poly.kind === 'lake' || worldE < 378000 ? 'ocean' : 'river';
+          }
+        }
+      }
+      if (ySurf <= 0.65 * reliefScale && worldE < 376000) return 'ocean';
+      return null;
+    };
 
     const addEdgeSkirt = (x0: number, z0: number, x1: number, z1: number) => {
+      // Sample edge water flags first so water depth descends progressively from 0 m at every bank!
+      const pts: Array<{ x: number; z: number; y: number; wKind: 'ocean' | 'river' | null; wDepth: number }> = [];
+      for (let i = 0; i <= edgeSteps; i++) {
+        const t = i / edgeSteps;
+        const px = x0 + (x1 - x0) * t;
+        const pz = z0 + (z1 - z0) * t;
+        const py = sampleY(px, pz);
+        pts.push({ x: px, z: pz, y: py, wKind: getWaterEdgeKind(px, pz, py), wDepth: 0 });
+      }
+      // Compute smooth distance-to-bank depth along each contiguous water span
+      let runIdx = 0;
+      while (runIdx <= edgeSteps) {
+        const k = pts[runIdx].wKind;
+        if (k) {
+          const s = runIdx;
+          while (runIdx <= edgeSteps && pts[runIdx].wKind === k) runIdx++;
+          const e = runIdx - 1;
+          const maxD = k === 'ocean' ? Math.abs(skirtBot) * 0.58 : Math.abs(skirtBot) * 0.42;
+          for (let j = s; j <= e; j++) {
+            const leftOpen = s === 0;
+            const rightOpen = e === edgeSteps;
+            let f = 1.0;
+            if (!leftOpen && !rightOpen && e > s) {
+              f = Math.pow(Math.sin(((j - s) / (e - s)) * Math.PI), 0.85);
+            } else if (!leftOpen) {
+              f = Math.min(1, (j - s) / Math.max(1, Math.min(8, e - s + 1)));
+              f = f * f * (3 - 2 * f);
+            } else if (!rightOpen) {
+              f = Math.min(1, (e - j) / Math.max(1, Math.min(8, e - s + 1)));
+              f = f * f * (3 - 2 * f);
+            }
+            pts[j].wDepth = maxD * f;
+          }
+        } else {
+          runIdx++;
+        }
+      }
+
+      // Vertical "ligne claire" corner arrête at the start corner of this edge
+      const c0 = pts[0];
+      inkEdgePos.push(c0.x, skirtBot, c0.z, c0.x, c0.y, c0.z);
+      // Bottom perimeter arrête along the base of the maquette block
+      inkEdgePos.push(x0, skirtBot, z0, x1, skirtBot, z1);
+
       for (let i = 0; i < edgeSteps; i++) {
-        const t0 = i / edgeSteps;
-        const t1 = (i + 1) / edgeSteps;
-        const ax = x0 + (x1 - x0) * t0;
-        const az = z0 + (z1 - z0) * t0;
-        const bx = x0 + (x1 - x0) * t1;
-        const bz = z0 + (z1 - z0) * t1;
+        const a = pts[i];
+        const b = pts[i + 1];
+        const bedA = Math.max(skirtBot + 1.5, a.y - a.wDepth);
+        const bedB = Math.max(skirtBot + 1.5, b.y - b.wDepth);
+
+        // Top terrain / water crest "ligne claire" arrête
+        inkEdgePos.push(a.x, a.y + 0.08, a.z, b.x, b.y + 0.08, b.z);
+
+        // Neutral matte architectural maquette base up to the terrain or progressively carved seabed/riverbed
         skirtB.addQuad(
-          [ax, skirtBot, az],
-          [bx, skirtBot, bz],
-          [bx, sampleY(bx, bz), bz],
-          [ax, sampleY(ax, az), az],
+          [a.x, skirtBot, a.z],
+          [b.x, skirtBot, b.z],
+          [b.x, bedB, b.z],
+          [a.x, bedA, a.z],
           [0, 0],
           [1, 0],
           [1, 1],
           [0, 1],
-          skirtCol,
+          colMaquette,
         );
+
+        // Translucent liquid water wedge above the progressively carved bed
+        if (a.wDepth > 0.05 || b.wDepth > 0.05) {
+          const wCol = (a.wKind ?? b.wKind) === 'river' ? colRiverVol : colOceanVol;
+          waterCutB.addQuad(
+            [a.x, bedA, a.z],
+            [b.x, bedB, b.z],
+            [b.x, b.y, b.z],
+            [a.x, a.y, a.z],
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 1],
+            wCol,
+          );
+          // Delicate submerged bed contour arrête
+          inkEdgePos.push(a.x, bedA, a.z, b.x, bedB, b.z);
+        }
       }
     };
     addEdgeSkirt(-halfM, halfM, halfM, halfM);
@@ -1236,6 +1330,42 @@ export class FreeOrbit3DScene {
       this.track(skirtGeo);
       const skirtMat = this.track(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
       this.activeRoot.add(new THREE.Mesh(skirtGeo, skirtMat));
+    }
+    const waterCutGeo = waterCutB.toGeometry();
+    if (waterCutGeo) {
+      this.track(waterCutGeo);
+      const waterCutMat = this.track(
+        new THREE.MeshPhysicalMaterial({
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.72,
+          roughness: 0.12,
+          metalness: 0.04,
+          clearcoat: 0.85,
+          clearcoatRoughness: 0.08,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        }),
+      );
+      const waterCutMesh = new THREE.Mesh(waterCutGeo, waterCutMat);
+      waterCutMesh.renderOrder = 6;
+      this.activeRoot.add(waterCutMesh);
+    }
+    if (inkEdgePos.length > 0) {
+      const inkGeo = new THREE.BufferGeometry();
+      inkGeo.setAttribute('position', new THREE.Float32BufferAttribute(inkEdgePos, 3));
+      this.track(inkGeo);
+      const inkMat = this.track(
+        new THREE.LineBasicMaterial({
+          color: new THREE.Color('#343230'),
+          transparent: true,
+          opacity: 0.42,
+          depthWrite: false,
+        }),
+      );
+      const inkLines = new THREE.LineSegments(inkGeo, inkMat);
+      inkLines.renderOrder = 7;
+      this.activeRoot.add(inkLines);
     }
 
     return sampleY;
