@@ -71,6 +71,62 @@ function touchOrStoreTile(tileId: string, entry: CachedWorkerTile) {
   }
 }
 
+interface PendingPersistItem {
+  key: string;
+  albCanvas: OffscreenCanvas;
+  nrmCanvas: OffscreenCanvas;
+  haoCanvas: OffscreenCanvas;
+}
+
+const persistQueue: PendingPersistItem[] = [];
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persisting = false;
+
+async function drainPersistQueue() {
+  if (persisting || persistQueue.length === 0) return;
+  persisting = true;
+  try {
+    const item = persistQueue.shift();
+    if (item && typeof item.albCanvas.convertToBlob === 'function') {
+      const [albBlob, nrmBlob, haoBlob] = await Promise.all([
+        item.albCanvas.convertToBlob({ type: 'image/webp', quality: 0.9 }),
+        item.nrmCanvas.convertToBlob({ type: 'image/png' }),
+        item.haoCanvas.convertToBlob({ type: 'image/png' }),
+      ]);
+      await idbPutSynthTile(item.key, {
+        albedo: albBlob,
+        normal: nrmBlob,
+        heightAo: haoBlob,
+      });
+    }
+  } catch {
+    // Non-fatal background cache write
+  } finally {
+    persisting = false;
+    if (persistQueue.length > 0) {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        void drainPersistQueue();
+      }, 120);
+    }
+  }
+}
+
+function schedulePersist(item: PendingPersistItem) {
+  if (persistQueue.length >= 6) {
+    persistQueue.shift();
+  }
+  persistQueue.push(item);
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+  }
+  // Wait until burst synthesis finishes before burning CPU on PNG/WebP encoding!
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void drainPersistQueue();
+  }, 350);
+}
+
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
 ctx.onmessage = async (ev: MessageEvent<TileSynthWorkerRequest>) => {
@@ -82,6 +138,12 @@ ctx.onmessage = async (ev: MessageEvent<TileSynthWorkerRequest>) => {
       tileCache.delete(msg.tileId);
     }
     return;
+  }
+
+  // Pause background blob encoding while active synthesis jobs are arriving
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
   }
 
   try {
@@ -139,24 +201,19 @@ ctx.onmessage = async (ev: MessageEvent<TileSynthWorkerRequest>) => {
     // Deliver GPU-ready ImageBitmaps immediately for zero-latency paint!
     ctx.postMessage(resp, [albedo, normal, heightAo]);
 
-    // Persist synthesized bitmaps into IndexedDB asynchronously off-thread (never blocks paint or main thread!)
-    if (msg.synthCacheKey && msg.canvasSize <= 2048 && typeof albCanvas.convertToBlob === 'function') {
-      void (async () => {
-        try {
-          const [albBlob, nrmBlob, haoBlob] = await Promise.all([
-            albCanvas.convertToBlob({ type: 'image/webp', quality: 0.92 }),
-            nrmCanvas.convertToBlob({ type: 'image/png' }),
-            haoCanvas.convertToBlob({ type: 'image/png' }),
-          ]);
-          await idbPutSynthTile(msg.synthCacheKey!, {
-            albedo: albBlob,
-            normal: nrmBlob,
-            heightAo: haoBlob,
-          });
-        } catch {
-          // Non-fatal background cache write
-        }
-      })();
+    // Queue IndexedDB persistence ONLY after burst synthesis settles (zero worker contention!)
+    if (msg.synthCacheKey && msg.canvasSize <= 1024 && typeof albCanvas.convertToBlob === 'function') {
+      schedulePersist({
+        key: msg.synthCacheKey,
+        albCanvas,
+        nrmCanvas,
+        haoCanvas,
+      });
+    } else if (persistQueue.length > 0 && !persisting) {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        void drainPersistQueue();
+      }, 350);
     }
   } catch (err) {
     const resp: TileSynthWorkerResponse = {
