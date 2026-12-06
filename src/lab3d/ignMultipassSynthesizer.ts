@@ -519,6 +519,8 @@ interface CoastalEnvField {
   beachMask: Uint8Array;
   /** 1 = official DDTM 33 Cadastre Ostréicole oyster concession polygon */
   oysterMask: Uint8Array;
+  /** 1 = coastal tidal basin, oyster port, estey or maritime reservoir (rises & drains with SHOM tide) */
+  coastalBasinMask: Uint8Array;
   /** Distance seaward from shoreline in meters (0 on land, up to 260 m offshore) */
   shoreDistM: Float32Array;
   /** Real fused SHOM Litto3D + HOMONIM + IGN LiDAR HD elevation in meters above ZH (null outside Arcachon) */
@@ -546,6 +548,7 @@ function buildCoastalEnvironmentField(
   const oceanMask = new Uint8Array(total);
   const beachMask = new Uint8Array(total);
   const oysterMask = new Uint8Array(total);
+  const coastalBasinMask = new Uint8Array(total);
   const shoreDistM = new Float32Array(total);
   const spanM = dsm.spanM;
   const halfM = spanM * 0.5;
@@ -610,28 +613,45 @@ function buildCoastalEnvironmentField(
   }
 
   // Official water polygons (R channel — overrides forest/marsh edges cleanly, carving out river islands via evenodd!)
+  // Also rasterize non-'bassin' water polygons onto a separate 1-channel mask so coastal ports ostréicoles,
+  // tidal basins, esteys & maritime reservoirs are never lost to 5x5 smoothing or overwritten with static blue!
+  const bc = createWorkCanvas(gridN, gridN);
+  const bctx = get2dCtx(bc);
+  bctx.fillStyle = '#000';
+  bctx.fillRect(0, 0, gridN, gridN);
+  bctx.fillStyle = '#fff';
+  bctx.strokeStyle = '#fff';
+  bctx.lineWidth = 1.25;
+
   vctx.fillStyle = 'rgb(255,0,0)';
   for (const wp of vectors.waterPolygons) {
     if (wp.ring.length < 3 || wp.kind === 'marsh') continue;
-    vctx.beginPath();
-    wp.ring.forEach(([x, z], i) => {
-      const [gx, gy] = toG(x, z);
-      if (i === 0) vctx.moveTo(gx, gy);
-      else vctx.lineTo(gx, gy);
-    });
-    vctx.closePath();
-    if (wp.holes) {
-      for (const hole of wp.holes) {
-        if (hole.length < 3) continue;
-        hole.forEach(([x, z], i) => {
-          const [gx, gy] = toG(x, z);
-          if (i === 0) vctx.moveTo(gx, gy);
-          else vctx.lineTo(gx, gy);
-        });
-        vctx.closePath();
+    const drawWp = (ctx: AnyCanvas2D) => {
+      ctx.beginPath();
+      wp.ring.forEach(([x, z], i) => {
+        const [gx, gy] = toG(x, z);
+        if (i === 0) ctx.moveTo(gx, gy);
+        else ctx.lineTo(gx, gy);
+      });
+      ctx.closePath();
+      if (wp.holes) {
+        for (const hole of wp.holes) {
+          if (hole.length < 3) continue;
+          hole.forEach(([x, z], i) => {
+            const [gx, gy] = toG(x, z);
+            if (i === 0) ctx.moveTo(gx, gy);
+            else ctx.lineTo(gx, gy);
+          });
+          ctx.closePath();
+        }
       }
+      ctx.fill('evenodd');
+    };
+    drawWp(vctx);
+    if (wp.kind !== 'bassin') {
+      drawWp(bctx);
+      bctx.stroke();
     }
-    vctx.fill('evenodd');
   }
 
   // Official DDTM 33 Cadastre Ostréicole polygons (B channel -> real parcs à huîtres!)
@@ -654,6 +674,7 @@ function buildCoastalEnvironmentField(
   }
 
   const vecData = vctx.getImageData(0, 0, gridN, gridN).data;
+  const basinVecData = bctx.getImageData(0, 0, gridN, gridN).data;
 
   // 2b. Sample fused SHOM Litto3D + HOMONIM bathymetry onto gridN × gridN (meters above ZH)
   let bathyZh: Float32Array | null = null;
@@ -722,8 +743,8 @@ function buildCoastalEnvironmentField(
     const tN = Math.max(0, Math.min(1, (wN - 6381568) / 98304));
     const atlanticCoastMaxE = 365500 + tN * 8400; // Sanguinet beach ~362k .. Hourtin beach ~371k (+buffer)
     if (wE <= atlanticCoastMaxE) return true;
-    // Bassin d'Arcachon & eastern salt marshes (Biganos / Audenge / Lanton / Andernos / Arès / Lège)
-    if (wE <= 386800 && wN >= 6394500 && wN <= 6421500) return true;
+    // Bassin d'Arcachon & eastern salt marshes / ports ostréicoles (Biganos / Le Teich / Audenge / Lanton / Andernos / Arès / Lège / Gujan)
+    if (wE <= 389500 && wN >= 6393000 && wN <= 6423500) return true;
     return false;
   };
   let tileHasCoastalZone = !hasRealCoords;
@@ -750,6 +771,7 @@ function buildCoastalEnvironmentField(
       const isVecWater = vecData[vi] > 128;
       const isVecLand = vecData[vi + 1] > 128;
       const isOysterPark = vecData[vi + 2] > 128;
+      const isPortOrBasinPoly = basinVecData[vi] > 128;
       if (isVecWater) isVecWaterArr[idx] = 1;
       if (isVecLand) {
         isVecLandArr[idx] = 1;
@@ -758,6 +780,11 @@ function buildCoastalEnvironmentField(
       const zZh = bathyZh ? bathyZh[idx] : NaN;
       if (isOysterPark && !isVecLand) {
         oysterMask[idx] = 1;
+      }
+      // Coastal tidal basins, oyster ports, esteys & maritime pools (low sea-level MNT <= 4.5 m IGN69;
+      // excludes elevated Landes freshwater lakes at +12..+21 m IGN69!)
+      if (allowSeaHeuristic && isPortOrBasinPoly && !isVecLand && mnt <= 4.5) {
+        coastalBasinMask[idx] = 1;
       }
 
       let r = 120;
@@ -821,8 +848,10 @@ function buildCoastalEnvironmentField(
 
       // Pure offshore Atlantic Ocean where IGN BD ORTHO returns solid white nodata & MNT sits at 0 m
       const isOffshoreNoDataSea = !isVecLand && isOrthoWhiteNoData && mnt <= 3.0;
+      // Only seed IGN water polygons that sit at tidal coastal elevation (<= 4.5 m IGN69), never high Landes lakes
+      const isCoastalTidalWater = isVecWater && mnt <= 4.5;
 
-      if (isVecWater || isRealIntertidal || isOffshoreNoDataSea) {
+      if (isCoastalTidalWater || isRealIntertidal || isOffshoreNoDataSea || (isOysterPark && !isVecLand)) {
         oceanMask[idx] = 1;
         queue[qTail++] = idx;
       } else if (!isVecLand && !isBrightMeadow) {
@@ -1010,6 +1039,13 @@ function buildCoastalEnvironmentField(
       oceanMask.set(tmp);
     }
 
+    // Re-stamp narrow coastal ports ostréicoles, oyster parks, esteys & tidal basins so the 5×5 majority smooth never erodes them!
+    for (let i = 0; i < total; i++) {
+      if (!oceanMask[i] && !isVecLandArr[i] && (oysterMask[i] === 1 || coastalBasinMask[i] === 1)) {
+        oceanMask[i] = 1;
+      }
+    }
+
     // Fast 2-pass Chamfer Euclidean distance transform for realistic nearshore ocean slope (0..380 m)
     const MAX_D = Math.max(240, cellM * 5.0);
     const diagM = cellM * 1.4142;
@@ -1075,7 +1111,7 @@ function buildCoastalEnvironmentField(
     }
   }
 
-  return { gridN, oceanMask, beachMask, oysterMask, shoreDistM, bathyZh, hasOcean, orthoRgba };
+  return { gridN, oceanMask, beachMask, oysterMask, coastalBasinMask, shoreDistM, bathyZh, hasOcean, orthoRgba };
 }
 
 /**
@@ -1149,24 +1185,45 @@ function buildStylizedOceanCanvases(
       const wx = -halfM + (ix + 0.5) * cellM;
       const sd = env.shoreDistM[i];
       const isOyster = env.oysterMask[i] === 1;
+      const isCoastalBasin = env.coastalBasinMask[i] === 1;
+      const mntHere = sampleGrid(dsm.mnt, dsm.size, spanM, wx, wz);
 
       // Determine physical topo-bathymetric elevation zZh (meters above Zéro Hydrographique)
       // Range encoded in heightAo.b [20..78] spans +4.6 m ZH (high spring beach) down to -3.4 m ZH (deep Atlantic ocean)!
       let zZh: number;
       if (bathyZh) {
         zZh = bathyZh[i];
+        // Coastal oyster ports, tidal swimming basins & esteys: if LiDAR/Litto3D hit the high-water surface or
+        // adjacent quay walls (zZh > 2.2 m ZH), carve into realistic intertidal basin bed (+0.85..+2.25 m ZH)
+        // so water genuinely fills at mid/high tide and visibly drops/drains at low tide!
+        if (isCoastalBasin && zZh > 2.2) {
+          const mNorm = Number.isFinite(mntHere) ? Math.max(0, Math.min(2.5, mntHere - 0.3)) : 1.0;
+          zZh = Math.max(0.85, Math.min(2.25, 1.15 + mNorm * 0.44));
+        } else if (isOyster && zZh > 3.6) {
+          zZh = 2.6;
+        }
       } else {
         // Fallback when outside SHOM raster: blend real IGN LiDAR HD MNT (+1.98 m ZH datum) on intertidal foreshore
         // with smooth Aquitaine beach-to-ocean offshore slope so water levels never abruptly plunge to -3.4 m at a tile edge!
-        const mntHere = sampleGrid(dsm.mnt, dsm.size, spanM, wx, wz);
         const shelfSpan = Math.max(220, cellM * 4.2);
         const shoreFactor = Math.max(0, Math.min(1, 1 - sd / shelfSpan));
         const slopeEst = -3.4 + shoreFactor * shoreFactor * 7.4;
-        if (Number.isFinite(mntHere) && mntHere > 0.15 && mntHere < 4.0) {
+        if (isCoastalBasin) {
+          const mNorm = Number.isFinite(mntHere) ? Math.max(0, Math.min(2.5, mntHere - 0.3)) : 1.0;
+          zZh = Math.max(0.95, Math.min(2.35, 1.2 + mNorm * 0.44));
+        } else if (isOyster) {
+          zZh = Math.max(0.9, Math.min(2.8, Number.isFinite(mntHere) ? mntHere + 1.45 : 1.85));
+        } else if (Number.isFinite(mntHere) && mntHere > 0.15 && mntHere < 4.0) {
           zZh = Math.max(slopeEst, Math.min(4.6, mntHere + 1.98));
         } else {
           zZh = slopeEst;
         }
+      }
+
+      // Never paint raw semi-transparent encoding color rgb(42, gEnc, 192) onto dry land above spring high water!
+      // Semi-transparent encoding bytes drop below the shader's isMarineAlbedo threshold and create a purple shoreline fringe.
+      if (bathyZh && zZh > 4.42 && !isCoastalBasin && !isOyster) {
+        continue;
       }
 
       // Encode ultra-fine piecewise intertidal Z_ZH into albedo.g (2.4 cm resolution over +4.60 m .. -0.20 m ZH!)
@@ -1182,22 +1239,12 @@ function buildStylizedOceanCanvases(
       const r = 42;
       const g = Math.max(0, Math.min(255, gEnc));
       const b = 192;
-      let alpha = 255;
-      if (bathyZh) {
-        if (zZh > 4.10) {
-          const f = Math.max(0, Math.min(1, (4.55 - zZh) / 0.45));
-          alpha = Math.round(f * f * (3 - 2 * f) * 255);
-        }
-      } else if (sd < Math.max(6.0, cellM)) {
-        const f = sd / Math.max(6.0, cellM);
-        alpha = Math.round(f * f * (3 - 2 * f) * 255);
-      }
 
       const p = i * 4;
       aD[p] = r;
       aD[p + 1] = g;
       aD[p + 2] = b;
-      aD[p + 3] = alpha;
+      aD[p + 3] = 255;
 
       // Encode actual local surface elevation + exact Z_ZH bathymetry (inverted so high shore is close to 20, deep ocean is 78!)
       const mntSmoothHere = smoothMnt
@@ -1222,13 +1269,13 @@ function buildStylizedOceanCanvases(
       hD[p] = hByte;
       hD[p + 1] = 250;
       hD[p + 2] = depthB;
-      hD[p + 3] = alpha > 24 ? 255 : 0;
+      hD[p + 3] = 255;
 
       // Flat calm water normal (+Y upward)
       nD[p] = 128;
       nD[p + 1] = 255;
       nD[p + 2] = 128;
-      nD[p + 3] = alpha;
+      nD[p + 3] = 255;
     }
   }
 
@@ -2132,8 +2179,54 @@ export function synthesizeIgnVectorMultipass(params: {
       // - lake (Hourtin-Carcans, Lacanau, Cazaux-Sanguinet, Lac de Bordeaux, grandes sablières): deep freshwater pine-blue (#2b637f)
       // - river (La Leyre, Jalles, canaux, rivières claires): tannic forest emerald-teal (#366f69)
       // - pond (petits étangs/bassins): calm blue-teal (#37707e)
-      // - bassin (Bassin d'Arcachon & Océan Atlantique): preserve oceanPasses's 2.4 cm ultra-fine gEnc albedo encoding!
-      const isTidalMarine = wp.kind === 'bassin' && coastalEnv.hasOcean;
+      // - bassin (Bassin d'Arcachon & Océan Atlantique) AND coastal tidal basins/ports ostréicoles/parcs à huîtres/esteys:
+      //   preserve oceanPasses's 2.4 cm ultra-fine gEnc SHOM bathymetry so water level genuinely drops & rises with the tide!
+      let isTidalMarine = wp.kind === 'bassin' && coastalEnv.hasOcean;
+      if (!isTidalMarine && coastalEnv.hasOcean) {
+        const step = Math.max(1, Math.floor(wp.ring.length / 10));
+        let sumX = 0;
+        let sumZ = 0;
+        let sampleCnt = 0;
+        let tidalHits = 0;
+        let minMnt = Infinity;
+        for (let i = 0; i < wp.ring.length; i += step) {
+          const [rx, rz] = wp.ring[i];
+          sumX += rx;
+          sumZ += rz;
+          const m = sampleGrid(dsm.mnt, dsm.size, spanM, rx, rz);
+          if (m < minMnt) minMnt = m;
+          const gix = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((rx + halfM) / spanM) * coastalEnv.gridN)));
+          const giz = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((rz + halfM) / spanM) * coastalEnv.gridN)));
+          const ci = giz * coastalEnv.gridN + gix;
+          if (
+            coastalEnv.oceanMask[ci] === 1 ||
+            coastalEnv.coastalBasinMask[ci] === 1 ||
+            coastalEnv.oysterMask[ci] === 1
+          ) {
+            tidalHits++;
+          }
+          sampleCnt++;
+        }
+        if (sampleCnt > 0) {
+          const cx = sumX / sampleCnt;
+          const cz = sumZ / sampleCnt;
+          const cMnt = sampleGrid(dsm.mnt, dsm.size, spanM, cx, cz);
+          if (cMnt < minMnt) minMnt = cMnt;
+          const cgix = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((cx + halfM) / spanM) * coastalEnv.gridN)));
+          const cgiz = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((cz + halfM) / spanM) * coastalEnv.gridN)));
+          const cci = cgiz * coastalEnv.gridN + cgix;
+          if (
+            coastalEnv.oceanMask[cci] === 1 ||
+            coastalEnv.coastalBasinMask[cci] === 1 ||
+            coastalEnv.oysterMask[cci] === 1
+          ) {
+            tidalHits++;
+          }
+          if (minMnt <= 4.3 && cMnt <= 4.8 && tidalHits > 0) {
+            isTidalMarine = true;
+          }
+        }
+      }
       if (!isTidalMarine) {
         if (wp.kind === 'estuary') {
           aCtx.fillStyle = '#8e7648';
@@ -2149,18 +2242,18 @@ export function synthesizeIgnVectorMultipass(params: {
         aCtx.fill('evenodd');
       }
 
-      // Subtle bank/shoreline contour strictly for interior edges (never clipped tile bbox borders!)
+      // Subtle bank/shoreline contour strictly for interior non-tidal lakes/ponds (never clipped tile borders or tidal basins!)
       const insideAll = wp.ring.every(
         ([x, z]) => Math.abs(x) < halfM - 3 && Math.abs(z) < halfM - 3,
       );
-      if (insideAll && (wp.kind === 'pond' || wp.kind === 'lake')) {
+      if (!isTidalMarine && insideAll && (wp.kind === 'pond' || wp.kind === 'lake')) {
         aCtx.strokeStyle = 'rgba(212, 196, 164, 0.72)';
         aCtx.lineWidth = Math.max(1.1, scale * 1.0);
         aCtx.stroke();
         aCtx.strokeStyle = 'rgba(28, 54, 64, 0.48)';
         aCtx.lineWidth = INK_HAIR;
         aCtx.stroke();
-      } else if (wp.kind === 'estuary' && spanM <= 4096) {
+      } else if (!isTidalMarine && wp.kind === 'estuary' && spanM <= 4096) {
         // Crisp warm stone-silt bank edge along Garonne/Dordogne quays & islands
         aCtx.strokeStyle = 'rgba(96, 79, 48, 0.45)';
         aCtx.lineWidth = Math.max(0.8, scale * 0.7);
@@ -2183,7 +2276,7 @@ export function synthesizeIgnVectorMultipass(params: {
       nCtx.fill('evenodd');
 
       // Encode heightAo.b:
-      // - Tidal ocean/Bassin ('bassin' inside coastalEnv): preserve real SHOM Litto3D bathymetry [20..78]!
+      // - Tidal ocean/Bassin & coastal tidal basins/ports ('isTidalMarine'): preserve real SHOM Litto3D bathymetry [20..114]!
       // - Inland water ('estuary' / 'lake' / 'river' / 'pond'): write dedicated inland-water byte 10 so WebGL preserves
       //   our exact Garonne ochre / Lake slate-blue / River emerald-teal pigment while still rendering animated ripples & reflections!
       if (!isTidalMarine) {
@@ -2218,7 +2311,13 @@ export function synthesizeIgnVectorMultipass(params: {
 
   aCtx.lineCap = 'round';
   aCtx.lineJoin = 'round';
-  const isInsideAnyWaterPoly = (x: number, z: number): boolean => {
+  const isInsideAnyWaterOrTidal = (x: number, z: number): boolean => {
+    if (coastalEnv.hasOcean) {
+      const gix = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((x + halfM) / spanM) * coastalEnv.gridN)));
+      const giz = Math.max(0, Math.min(coastalEnv.gridN - 1, Math.floor(((z + halfM) / spanM) * coastalEnv.gridN)));
+      const ci = giz * coastalEnv.gridN + gix;
+      if (coastalEnv.oceanMask[ci] === 1 || coastalEnv.coastalBasinMask[ci] === 1) return true;
+    }
     for (let wi = 0; wi < vectors.waterPolygons.length; wi++) {
       const wp = vectors.waterPolygons[wi];
       if (wp.kind === 'marsh' || wp.ring.length < 3) continue;
@@ -2228,11 +2327,11 @@ export function synthesizeIgnVectorMultipass(params: {
   };
   for (const w of vectors.waterways) {
     if (w.points.length < 2) continue;
-    // Clip out segments running inside wide rivers/lakes (e.g. Garonne, Bassin) so no streak crosses water!
+    // Clip out segments running inside wide rivers/lakes/tidal flats (e.g. Garonne, Bassin, esteys on mudflats) so no static green line crosses uncovered sand!
     const dryRuns: Array<Array<[number, number]>> = [];
     let currentRun: Array<[number, number]> = [];
     for (const pt of w.points) {
-      if (isInsideAnyWaterPoly(pt[0], pt[1])) {
+      if (isInsideAnyWaterOrTidal(pt[0], pt[1])) {
         if (currentRun.length >= 2) dryRuns.push(currentRun);
         currentRun = [];
       } else {

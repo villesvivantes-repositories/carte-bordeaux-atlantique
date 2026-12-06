@@ -36,6 +36,7 @@ jobs:
         env:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          VITE_PUBLIC_VIEWER: 'true'
         run: npm run build
 
       - name: Upload Pages artifact

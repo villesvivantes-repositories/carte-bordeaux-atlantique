@@ -6,11 +6,14 @@ import {
   type DecodedDsmPack,
   type VectorLayerPackClient,
 } from './ignMultipassSynthesizer';
+import { idbPutSynthTile } from './tileIndexedDbCache';
 
 export interface WorkerRegisterTileMsg {
   type: 'synth';
   jobId: number;
   tileId: string;
+  /** Optional persistent IndexedDB cache key for synthesized multipass bitmaps */
+  synthCacheKey?: string;
   /** Only sent when this worker does not yet hold the tile's raw payload */
   payload?: {
     dsm: DecodedDsmPack;
@@ -49,7 +52,7 @@ interface CachedWorkerTile {
   orthoBitmap: ImageBitmap | null;
 }
 
-const MAX_WORKER_TILE_CACHE = 36;
+const MAX_WORKER_TILE_CACHE = 40;
 const tileCache = new Map<string, CachedWorkerTile>();
 
 function touchOrStoreTile(tileId: string, entry: CachedWorkerTile) {
@@ -133,7 +136,28 @@ ctx.onmessage = async (ev: MessageEvent<TileSynthWorkerRequest>) => {
       normal,
       heightAo,
     };
+    // Deliver GPU-ready ImageBitmaps immediately for zero-latency paint!
     ctx.postMessage(resp, [albedo, normal, heightAo]);
+
+    // Persist synthesized bitmaps into IndexedDB asynchronously off-thread (never blocks paint or main thread!)
+    if (msg.synthCacheKey && msg.canvasSize <= 2048 && typeof albCanvas.convertToBlob === 'function') {
+      void (async () => {
+        try {
+          const [albBlob, nrmBlob, haoBlob] = await Promise.all([
+            albCanvas.convertToBlob({ type: 'image/webp', quality: 0.92 }),
+            nrmCanvas.convertToBlob({ type: 'image/png' }),
+            haoCanvas.convertToBlob({ type: 'image/png' }),
+          ]);
+          await idbPutSynthTile(msg.synthCacheKey!, {
+            albedo: albBlob,
+            normal: nrmBlob,
+            heightAo: haoBlob,
+          });
+        } catch {
+          // Non-fatal background cache write
+        }
+      })();
+    }
   } catch (err) {
     const resp: TileSynthWorkerResponse = {
       jobId: msg.jobId,

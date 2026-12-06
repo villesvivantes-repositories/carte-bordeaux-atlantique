@@ -228,10 +228,14 @@ export function isInArcachonBathyEnvelope(centerE: number, centerN: number, span
   );
 }
 
+const missingCdnUrls = new Set<string>();
+const EMPTY_BATHY_SENTINEL = new ArrayBuffer(4);
+
 /**
  * Dual-source fetch helpers:
- * - When VITE_TILE_CDN_BASE is configured (GitHub Pages + Bunny.net CDN), fetches static pre-baked tiles from Bunny.net!
- * - When running locally / on Cloud Run (or if a tile isn't on Bunny yet), seamlessly falls back to live /api/* endpoints.
+ * - When VITE_TILE_CDN_BASE is configured (GitHub Pages + Bunny.net CDN), fetches static pre-baked tiles
+ *   directly from Bunny.net WITHOUT wasting round-trips or 450 ms retries against nonexistent /api/* routes!
+ * - When running locally / on Cloud Run (VITE_TILE_CDN_BASE empty), fetches live /api/* endpoints.
  */
 export async function fetchTileDsmBuffer(
   centerE: number,
@@ -246,20 +250,20 @@ export async function fetchTileDsmBuffer(
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}&v=2`;
   if (cdn) {
     const cdnUrl = `${cdn}/dsm/${spanM}/${centerE}_${centerN}.bin`;
-    try {
-      const r = await fetch(cdnUrl, { signal });
-      if (r.ok) {
-        const buf = await r.arrayBuffer();
-        void idbPutTile(cacheKey, buf);
-        return buf;
-      }
-    } catch (e) {
-      if (signal?.aborted) throw e;
+    if (missingCdnUrls.has(cdnUrl)) throw new Error('DSM absent du CDN');
+    const r = await fetch(cdnUrl, { signal });
+    if (!r.ok) {
+      if (r.status === 404) missingCdnUrls.add(cdnUrl);
+      throw new Error(`Erreur CDN MNT/LiDAR (${r.status})`);
     }
+    const buf = await r.arrayBuffer();
+    void idbPutTile(cacheKey, buf);
+    return buf;
   }
+
+  const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}&v=2`;
   const r = await fetch(apiUrl, { signal });
   if (!r.ok) throw new Error(`Erreur MNT/LiDAR (${r.status})`);
   const buf = await r.arrayBuffer();
@@ -279,9 +283,9 @@ export async function fetchTileVectorsJson(
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=15`;
   if (cdn) {
     const cdnUrl = `${cdn}/vectors/${centerE}_${centerN}.json`;
+    if (missingCdnUrls.has(cdnUrl)) return EMPTY_VECTOR_PACK;
     try {
       const r = await fetch(cdnUrl, { signal });
       if (r.ok) {
@@ -289,10 +293,15 @@ export async function fetchTileVectorsJson(
         void idbPutTile(cacheKey, json);
         return json;
       }
+      if (r.status === 404) missingCdnUrls.add(cdnUrl);
+      return EMPTY_VECTOR_PACK;
     } catch (e) {
       if (signal?.aborted) throw e;
+      return EMPTY_VECTOR_PACK;
     }
   }
+
+  const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=15`;
   const r = await fetch(apiUrl, { signal });
   if (!r.ok) throw new Error(`Erreur vecteurs (${r.status})`);
   const json = (await r.json()) as VectorLayerPackClient;
@@ -319,9 +328,9 @@ export async function fetchTileRegionalAtlas(
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/hydro-water?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=4`;
   if (cdn) {
     const cdnUrl = `${cdn}/hydro/${spanM}/${centerE}_${centerN}.json`;
+    if (missingCdnUrls.has(cdnUrl)) return empty;
     try {
       const r = await fetch(cdnUrl, { signal });
       if (r.ok) {
@@ -334,10 +343,15 @@ export async function fetchTileRegionalAtlas(
         void idbPutTile(cacheKey, res);
         return res;
       }
+      if (r.status === 404) missingCdnUrls.add(cdnUrl);
+      return empty;
     } catch (e) {
       if (signal?.aborted) throw e;
+      return empty;
     }
   }
+
+  const apiUrl = `/api/ign/hydro-water?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=4`;
   try {
     const r = await fetch(apiUrl, { signal });
     if (!r.ok) return empty;
@@ -365,24 +379,39 @@ export async function fetchTileBathyBuffer(
   if (!isInArcachonBathyEnvelope(centerE, centerN, spanM)) return null;
   const cacheKey = `bathy_v1_${spanM}_${size}_${centerE}_${centerN}`;
   const cached = await idbGetTile<ArrayBuffer>(cacheKey);
-  if (cached && cached.byteLength > 16) return cached;
+  if (cached) {
+    // 4-byte sentinel means confirmed no-bathy inland tile -> return immediately with 0 network latency!
+    return cached.byteLength > 16 ? cached : null;
+  }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/shom/bathy?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
   if (cdn) {
     const cdnUrl = `${cdn}/bathy/${spanM}/${centerE}_${centerN}.bin`;
+    if (missingCdnUrls.has(cdnUrl)) return null;
     try {
       const r = await fetch(cdnUrl, { signal });
       if (r.ok) {
         const buf = await r.arrayBuffer();
-        if (buf.byteLength > 16) void idbPutTile(cacheKey, buf);
-        return buf;
+        if (buf.byteLength > 16) {
+          void idbPutTile(cacheKey, buf);
+          return buf;
+        }
+        void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
+        return null;
       }
+      if (r.status === 404) {
+        missingCdnUrls.add(cdnUrl);
+        void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
+      }
+      return null;
     } catch (e) {
       if (signal?.aborted) throw e;
+      return null;
     }
   }
+
+  const apiUrl = `/api/shom/bathy?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
   const half = spanM * 0.5;
   const inBassinCore =
     centerE + half >= 358000 &&
@@ -396,8 +425,8 @@ export async function fetchTileBathyBuffer(
       if (r.ok) {
         const buf = await r.arrayBuffer();
         if (buf.byteLength > 16 || !inBassinCore || attempt === 1) {
-          if (buf.byteLength > 16) void idbPutTile(cacheKey, buf);
-          return buf;
+          void idbPutTile(cacheKey, buf.byteLength > 16 ? buf : EMPTY_BATHY_SENTINEL);
+          return buf.byteLength > 16 ? buf : null;
         }
       }
     } catch (e) {
@@ -441,14 +470,13 @@ export async function loadTileOrthoImage(
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   const cdn = getTileCdnBase();
-  const apiUrl = `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=${px}`;
-  const fallbackApiUrl =
-    px > 1024 ? `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=1024` : apiUrl;
-
   const fetchBlob = async (url: string): Promise<Blob | null> => {
     try {
       const r = await fetch(url, { signal });
-      if (!r.ok) return null;
+      if (!r.ok) {
+        if (r.status === 404 && cdn && url.startsWith(cdn)) missingCdnUrls.add(url);
+        return null;
+      }
       const blob = await r.blob();
       return blob.size > 1024 ? blob : null;
     } catch (e) {
@@ -458,15 +486,21 @@ export async function loadTileOrthoImage(
   };
 
   if (cdn) {
-    const cdnBlob = await fetchBlob(`${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`);
-    if (cdnBlob) {
-      const img = await decodeBlobToImage(cdnBlob);
-      if (img) {
-        void idbPutTile(cacheKey, cdnBlob);
-        return img;
-      }
+    const cdnUrl = `${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`;
+    if (missingCdnUrls.has(cdnUrl)) return null;
+    const cdnBlob = await fetchBlob(cdnUrl);
+    if (!cdnBlob) return null;
+    const img = await decodeBlobToImage(cdnBlob);
+    if (img) {
+      void idbPutTile(cacheKey, cdnBlob);
+      return img;
     }
+    return null;
   }
+
+  const apiUrl = `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=${px}`;
+  const fallbackApiUrl =
+    px > 1024 ? `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=1024` : apiUrl;
   const firstBlob = await fetchBlob(apiUrl);
   if (firstBlob) {
     const img = await decodeBlobToImage(firstBlob);
@@ -530,46 +564,100 @@ export interface GeocodeResultClient {
   label: string;
   centerE: number;
   centerN: number;
+  kind?: 'housenumber' | 'street' | 'locality' | 'municipality';
+}
+
+interface BanFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    label?: string;
+    x?: number;
+    y?: number;
+    type?: string;
+    city?: string;
+  };
 }
 
 /**
- * Searches French addresses, villages & beaches inside the 80×80 km Gironde zone.
- * Works both with the local backend (/api/geo/geocode) AND directly on static GitHub Pages via public BAN API!
+ * Searches real French street addresses, villages & beaches inside the 82×98 km Gironde zone.
+ * Queries official IGN Géoplateforme BAN (data.geopf.fr/geocodage) with api-adresse.data.gouv.fr fallback,
+ * and automatically retries with Gironde bias when a generic street name returns out-of-area hits.
  */
 export async function searchGirondePlace(query: string): Promise<GeocodeResultClient[]> {
   const q = query.trim();
   if (q.length < 2) return [];
 
-  // Try official French public BAN geocoder (CORS-enabled, 0 EUR, works directly on GitHub Pages!)
-  try {
-    const url = `https://api-adresse.data.gouv.fr/search/?q=${encodeURIComponent(q)}&lat=44.78&lon=-0.95&limit=6`;
-    const r = await fetch(url);
-    if (r.ok) {
-      const json = (await r.json()) as {
-        features?: Array<{
-          geometry?: { coordinates?: [number, number] };
-          properties?: { label?: string };
-        }>;
-      };
-      const out: GeocodeResultClient[] = [];
-      for (const f of json.features ?? []) {
-        const coords = f.geometry?.coordinates;
-        const label = f.properties?.label;
-        if (!coords || !label) continue;
-        const { easting, northing } = wgs84ToLambert93Client(coords[1], coords[0]);
-        if (
-          easting >= GIRONDE_BOUNDS.eMin &&
-          easting <= GIRONDE_BOUNDS.eMax &&
-          northing >= GIRONDE_BOUNDS.nMin &&
-          northing <= GIRONDE_BOUNDS.nMax
-        ) {
-          out.push({ label, centerE: easting, centerN: northing });
+  const endpoints = [
+    'https://data.geopf.fr/geocodage/search/',
+    'https://api-adresse.data.gouv.fr/search/',
+  ];
+
+  const fetchBan = async (searchText: string, limit: number): Promise<BanFeature[]> => {
+    for (const base of endpoints) {
+      try {
+        const url = `${base}?q=${encodeURIComponent(searchText)}&lat=44.78&lon=-0.95&limit=${limit}`;
+        const r = await fetch(url);
+        if (r.ok) {
+          const json = (await r.json()) as { features?: BanFeature[] };
+          if (Array.isArray(json.features)) return json.features;
         }
+      } catch {
+        // Try next official BAN endpoint
       }
-      return out;
     }
-  } catch {
-    // ignore
+    return [];
+  };
+
+  const toGirondeResults = (features: BanFeature[]): GeocodeResultClient[] => {
+    const out: GeocodeResultClient[] = [];
+    const seen = new Set<string>();
+    for (const f of features) {
+      const label = f.properties?.label;
+      if (!label || seen.has(label)) continue;
+      let easting = Number(f.properties?.x);
+      let northing = Number(f.properties?.y);
+      if (!Number.isFinite(easting) || !Number.isFinite(northing)) {
+        const coords = f.geometry?.coordinates;
+        if (!coords) continue;
+        const conv = wgs84ToLambert93Client(coords[1], coords[0]);
+        easting = conv.easting;
+        northing = conv.northing;
+      } else {
+        easting = Math.round(easting);
+        northing = Math.round(northing);
+      }
+      if (
+        easting >= GIRONDE_BOUNDS.eMin &&
+        easting <= GIRONDE_BOUNDS.eMax &&
+        northing >= GIRONDE_BOUNDS.nMin &&
+        northing <= GIRONDE_BOUNDS.nMax
+      ) {
+        seen.add(label);
+        const rawType = f.properties?.type;
+        const kind =
+          rawType === 'housenumber' || rawType === 'street' || rawType === 'locality' || rawType === 'municipality'
+            ? rawType
+            : undefined;
+        out.push({ label, centerE: easting, centerN: northing, kind });
+      }
+    }
+    return out;
+  };
+
+  const primary = toGirondeResults(await fetchBan(q, 15));
+  if (primary.length >= 3 || /\b(33\d{3}|gironde|bordeaux|arcachon|ferret|lege|lège|lacanau|hourtin|porge|blaye|pessac|andernos|biganos|sanguinet)\b/i.test(q)) {
+    return primary.slice(0, 7);
   }
-  return [];
+
+  // Generic street/place query (e.g. "12 rue Gambetta") -> also query explicitly scoped to Gironde (33)
+  const scoped = toGirondeResults(await fetchBan(`${q} Gironde`, 12));
+  const merged: GeocodeResultClient[] = [...primary];
+  const seenLabels = new Set(primary.map((r) => r.label));
+  for (const item of scoped) {
+    if (!seenLabels.has(item.label)) {
+      seenLabels.add(item.label);
+      merged.push(item);
+    }
+  }
+  return merged.slice(0, 7);
 }

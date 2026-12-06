@@ -10,6 +10,7 @@ import type { TileSynthWorkerRequest, TileSynthWorkerResponse } from './tileSynt
 
 export interface TileSynthJobInput {
   tileId: string;
+  synthCacheKey?: string;
   dsm: DecodedDsmPack;
   vectors: VectorLayerPackClient;
   bathy: DecodedBathyPack | null;
@@ -33,15 +34,6 @@ interface WorkerSlot {
   worker: Worker;
   knownTiles: Set<string>;
   inFlight: number;
-}
-
-function hashTileId(id: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) {
-    h ^= id.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
 }
 
 function supportsOffscreenWorker2D(): boolean {
@@ -73,7 +65,7 @@ export class TileSynthWorkerPool {
     if (!this.enabled) return;
 
     const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-    const count = Math.max(2, Math.min(4, poolSize ?? hw - 1));
+    const count = Math.max(2, Math.min(8, poolSize ?? hw - 1));
     for (let i = 0; i < count; i++) {
       try {
         const w = new Worker(new URL('./tileSynth.worker.ts', import.meta.url), { type: 'module' });
@@ -145,8 +137,16 @@ export class TileSynthWorkerPool {
       });
     }
 
-    // Route same tileId to same worker so SHARED_TILE_PREP_CACHE hits across rotations & 2K/4K upgrades!
-    const slot = this.slots[hashTileId(input.tileId) % this.slots.length];
+    // Prefer worker that already holds this tile's decoded payload; otherwise pick the least-busy worker for full parallelism!
+    let slot = this.slots.find((s) => s.knownTiles.has(input.tileId));
+    if (!slot) {
+      slot = this.slots[0];
+      for (let i = 1; i < this.slots.length; i++) {
+        if (this.slots[i].inFlight < slot.inFlight) {
+          slot = this.slots[i];
+        }
+      }
+    }
     const sendPayload = !slot.knownTiles.has(input.tileId);
 
     const runAttempt = async (includePayload: boolean): Promise<MultipassOrientationBitmaps> => {
@@ -173,6 +173,7 @@ export class TileSynthWorkerPool {
         type: 'synth',
         jobId,
         tileId: input.tileId,
+        synthCacheKey: input.synthCacheKey,
         ...(includePayload
           ? {
               payload: {
@@ -193,8 +194,8 @@ export class TileSynthWorkerPool {
 
       if (includePayload) {
         slot.knownTiles.add(input.tileId);
-        // Mirror worker's 36-tile LRU bound locally so we re-send if evicted
-        if (slot.knownTiles.size > 34) {
+        // Mirror worker's 40-tile LRU bound locally so we re-send if evicted
+        if (slot.knownTiles.size > 38) {
           const oldest = slot.knownTiles.values().next().value;
           if (oldest) slot.knownTiles.delete(oldest);
         }

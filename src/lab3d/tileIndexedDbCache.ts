@@ -1,12 +1,18 @@
 /**
- * Persistent bounded IndexedDB cache for raw IGN/SHOM tile payloads (DSM, vectors, regional atlas, bathy, ortho).
- * Makes page reloads and returning to previously visited sectors near-instant (5-15 ms from local SSD instead of network).
+ * Persistent bounded IndexedDB cache for BOTH:
+ * 1. Raw IGN/SHOM tile payloads ('blobs' store: DSM, vectors, regional atlas, bathy, ortho)
+ * 2. Pre-synthesized GPU-ready multipass bitmaps ('synth' store: albedo WebP + normal PNG + heightAo PNG)
+ *
+ * Caching synthesized multipass bitmaps on local SSD skips heavy CPU Canvas2D rasterization on page reload
+ * and when revisiting sectors (restores a tile in ~4 ms via createImageBitmap instead of ~300-800 ms synthesis).
  */
 
-const DB_NAME = 'carto_gironde_tiles_v15';
+const DB_NAME = 'carto_gironde_tiles_v16';
 const DB_VERSION = 1;
-const STORE_NAME = 'blobs';
-const MAX_ENTRIES = 520;
+const BLOB_STORE = 'blobs';
+const SYNTH_STORE = 'synth';
+const MAX_BLOB_ENTRIES = 2400;
+const MAX_SYNTH_ENTRIES = 320;
 
 interface CachedRecord {
   key: string;
@@ -14,8 +20,15 @@ interface CachedRecord {
   value: ArrayBuffer | Blob | unknown;
 }
 
+export interface CachedSynthBlobs {
+  albedo: Blob;
+  normal: Blob;
+  heightAo: Blob;
+}
+
 let dbPromise: Promise<IDBDatabase | null> | null = null;
-let writeCount = 0;
+let blobWriteCount = 0;
+let synthWriteCount = 0;
 
 function openTileDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -26,8 +39,12 @@ function openTileDb(): Promise<IDBDatabase | null> {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+        if (!db.objectStoreNames.contains(BLOB_STORE)) {
+          const store = db.createObjectStore(BLOB_STORE, { keyPath: 'key' });
+          store.createIndex('by_ts', 'ts');
+        }
+        if (!db.objectStoreNames.contains(SYNTH_STORE)) {
+          const store = db.createObjectStore(SYNTH_STORE, { keyPath: 'key' });
           store.createIndex('by_ts', 'ts');
         }
       };
@@ -45,8 +62,8 @@ export async function idbGetTile<T>(key: string): Promise<T | null> {
   if (!db) return null;
   return new Promise<T | null>((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(key);
+      const tx = db.transaction(BLOB_STORE, 'readonly');
+      const req = tx.objectStore(BLOB_STORE).get(key);
       req.onsuccess = () => {
         const rec = req.result as CachedRecord | undefined;
         resolve(rec ? (rec.value as T) : null);
@@ -58,15 +75,38 @@ export async function idbGetTile<T>(key: string): Promise<T | null> {
   });
 }
 
-async function pruneOldEntries(db: IDBDatabase): Promise<void> {
+export async function idbGetSynthTile(key: string): Promise<CachedSynthBlobs | null> {
+  const db = await openTileDb();
+  if (!db) return null;
+  return new Promise<CachedSynthBlobs | null>((resolve) => {
+    try {
+      const tx = db.transaction(SYNTH_STORE, 'readonly');
+      const req = tx.objectStore(SYNTH_STORE).get(key);
+      req.onsuccess = () => {
+        const rec = req.result as CachedRecord | undefined;
+        const val = rec?.value as Partial<CachedSynthBlobs> | undefined;
+        if (val && val.albedo instanceof Blob && val.normal instanceof Blob && val.heightAo instanceof Blob) {
+          resolve(val as CachedSynthBlobs);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function pruneOldEntries(db: IDBDatabase, storeName: string, maxEntries: number): Promise<void> {
   try {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
     const countReq = store.count();
     countReq.onsuccess = () => {
       const total = countReq.result;
-      if (total <= MAX_ENTRIES) return;
-      let toDelete = total - Math.floor(MAX_ENTRIES * 0.85);
+      if (total <= maxEntries) return;
+      let toDelete = total - Math.floor(maxEntries * 0.85);
       const idx = store.index('by_ts');
       const cursorReq = idx.openCursor();
       cursorReq.onsuccess = () => {
@@ -86,12 +126,28 @@ export async function idbPutTile(key: string, value: ArrayBuffer | Blob | unknow
   const db = await openTileDb();
   if (!db) return;
   try {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const tx = db.transaction(BLOB_STORE, 'readwrite');
     const rec: CachedRecord = { key, ts: Date.now(), value };
-    tx.objectStore(STORE_NAME).put(rec);
-    writeCount++;
-    if (writeCount % 40 === 0) {
-      void pruneOldEntries(db);
+    tx.objectStore(BLOB_STORE).put(rec);
+    blobWriteCount++;
+    if (blobWriteCount % 50 === 0) {
+      void pruneOldEntries(db, BLOB_STORE, MAX_BLOB_ENTRIES);
+    }
+  } catch {
+    // Ignore quota exceeded / private browsing mode errors gracefully
+  }
+}
+
+export async function idbPutSynthTile(key: string, blobs: CachedSynthBlobs): Promise<void> {
+  const db = await openTileDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(SYNTH_STORE, 'readwrite');
+    const rec: CachedRecord = { key, ts: Date.now(), value: blobs };
+    tx.objectStore(SYNTH_STORE).put(rec);
+    synthWriteCount++;
+    if (synthWriteCount % 25 === 0) {
+      void pruneOldEntries(db, SYNTH_STORE, MAX_SYNTH_ENTRIES);
     }
   } catch {
     // Ignore quota exceeded / private browsing mode errors gracefully

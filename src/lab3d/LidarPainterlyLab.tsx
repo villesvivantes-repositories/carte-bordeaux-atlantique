@@ -49,6 +49,7 @@ import {
 } from './ignMultipassSynthesizer';
 import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
 import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
+import { idbGetSynthTile } from './tileIndexedDbCache';
 import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
 import { createBlockDiagramController, type BlockDiagramController } from './blockDiagramSkirt';
 import {
@@ -712,9 +713,32 @@ function makePassTexture(source: MultipassBitmapSource): THREE.Texture {
   return tex;
 }
 
+const SYNTH_IDB_VERSION = 's3';
+
+// Dev-only studio calibration tool (IA + Panoramax): active in AI Studio / local dev, stripped from public GitHub Pages builds.
+const ENABLE_DEV_STUDIO_TOOLS =
+  import.meta.env.VITE_PUBLIC_VIEWER !== 'true' &&
+  !(import.meta.env.PROD && Boolean(import.meta.env.VITE_TILE_CDN_BASE));
+
+function addDaysToDateStr(dateStr: string, deltaDays: number): string {
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return dateStr;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function makeSynthIdbKey(tileId: string, orient: MapOrientation, px: number): string {
+  return `${SYNTH_IDB_VERSION}|${tileId}|${orient}|${px}`;
+}
+
 function getCanvasPxForLod(lod: PyramidLodLevel, zoom = 0.5): number {
-  if (lod === 0) return 1536;
-  if (lod === 1) return 2048;
+  // 768px on LOD 0 (5×6 tiles = 3840px wide across Gironde -> sharper than 1:1 on desktop/Retina while 4× faster to synthesize!)
+  if (lod === 0) return 768;
+  // 1024px on LOD 1 (4× faster regional display; LOD 2 takes over seamlessly on closer zoom)
+  if (lod === 1) return 1024;
   // Direct 2048×2048 dalle témoin master resolution when zoomed in; fast 1024px -> immediate 2048px promotion on intermediate zoom!
   return zoom >= 0.55 ? 2048 : 1024;
 }
@@ -767,6 +791,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
   const [isFree3D, setIsFree3D] = useState<boolean>(false);
+  const [canEnterFree3D, setCanEnterFree3D] = useState<boolean>(initialPlace.zoom >= LOD2_ENTER_ZOOM);
   const [projection3D, setProjection3D] = useState<CameraProjectionMode>('persp');
   const [nav3DMode, setNav3DMode] = useState<Navigation3DMode>('orbit');
   const [shomTides, setShomTides] = useState<ShomArcachonTidesClient | null>(null);
@@ -780,12 +805,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [loading3D, setLoading3D] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Interactive AI + Panoramax Ligne Claire test state
+  // Dev-only IA + Panoramax visual refinement modal state (never rendered on public GitHub Pages)
   const [stylizeOpen, setStylizeOpen] = useState<boolean>(false);
   const [stylizeBusy, setStylizeBusy] = useState<boolean>(false);
   const [stylizeError, setStylizeError] = useState<string | null>(null);
-  const [stylizeSplit, setStylizeSplit] = useState<number>(50);
   const [stylizeBeforeUrl, setStylizeBeforeUrl] = useState<string | null>(null);
+  const [stylizeSplit, setStylizeSplit] = useState<number>(52);
   const [stylizeResult, setStylizeResult] = useState<{
     beforeUrl: string;
     afterUrl: string;
@@ -824,18 +849,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
   const syncUniformsRef = useRef<() => void>(() => {});
   const applyHourToGpuRef = useRef<
-    (targetHour: number, oceanSec?: number) => { elevationDeg: number; tideHeightM: number; tideTrend: string }
+    (targetHour: number, oceanSec?: number, targetDate?: string) => { elevationDeg: number; tideHeightM: number; tideTrend: string }
   >(() => ({ elevationDeg: 30, tideHeightM: 2.5, tideTrend: '·' }));
   const hourRef = useRef<number>(hour);
+  const solarDateRef = useRef<string>(solarDate);
   const playingSunRef = useRef<boolean>(playingSun);
   playingSunRef.current = playingSun;
   if (!playingSun) {
     hourRef.current = hour;
+    solarDateRef.current = solarDate;
   }
-  const daylightWindowRef = useRef<{ sunriseHour: number; sunsetHour: number }>({
-    sunriseHour: 7.0,
-    sunsetHour: 19.0,
-  });
+  const dateInputRef = useRef<HTMLInputElement | null>(null);
   const hourInputRef = useRef<HTMLInputElement | null>(null);
   const hourLabelRef = useRef<HTMLSpanElement | null>(null);
   const tideLabelRef = useRef<HTMLSpanElement | null>(null);
@@ -844,6 +868,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const prevOrientationRef = useRef<MapOrientation>(orientation);
   const isFree3DRef = useRef<boolean>(isFree3D);
   isFree3DRef.current = isFree3D;
+  const canEnterFree3DRef = useRef<boolean>(canEnterFree3D);
+  canEnterFree3DRef.current = canEnterFree3D;
 
   const oceanTimeRef = useRef<number>(0);
   const cloudOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -981,6 +1007,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           if (e.lod === 0) e.mesh.visible = false;
         }
       }
+    }
+
+    const allow3D = zoomRef.current >= LOD2_ENTER_ZOOM;
+    if (allow3D !== canEnterFree3DRef.current) {
+      canEnterFree3DRef.current = allow3D;
+      setCanEnterFree3D(allow3D);
     }
 
     if (blockDiagramRef.current) {
@@ -1176,16 +1208,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, []);
 
   const applyHourToGpu = useCallback(
-    (targetHour: number, oceanSec?: number) => {
+    (targetHour: number, oceanSec?: number, targetDate?: string) => {
       const entries = tileEntriesRef.current;
       const uvSpanMeters =
         orientation === 'PLAN'
           ? CANONICAL_HD_SPAN_M / 0.94
           : (CANONICAL_HD_SPAN_M * 1.4142) / 0.95;
 
+      const activeDate = targetDate ?? solarDateRef.current ?? solarDate;
       const geo = lambert93ToWgs84(focusCoords.e, focusCoords.n);
       const sun = computeSunUniforms(
-        solarDate,
+        activeDate,
         targetHour,
         geo.latDeg,
         geo.lonDeg,
@@ -1193,7 +1226,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         uvSpanMeters,
         GLOBAL_MAX_ELEV_SPAN,
       );
-      const tide = computeArcachonTide(solarDate, targetHour, shomTides, focusCoords.e, focusCoords.n);
+      const tide = computeArcachonTide(activeDate, targetHour, shomTides, focusCoords.e, focusCoords.n);
 
       for (const entry of entries) {
         const u = entry.uniforms;
@@ -1372,12 +1405,6 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     [focusCoords.e, focusCoords.n],
   );
 
-  const daylightWindow = useMemo(
-    () => computeDaylightWindow(solarDate, solarGeo.latDeg, solarGeo.lonDeg),
-    [solarDate, solarGeo.latDeg, solarGeo.lonDeg],
-  );
-  daylightWindowRef.current = daylightWindow;
-
   const solarReadout = useMemo(
     () => computeSunUniforms(solarDate, hour, solarGeo.latDeg, solarGeo.lonDeg, orientation, 256, 34),
     [solarDate, hour, solarGeo.latDeg, solarGeo.lonDeg, orientation],
@@ -1416,43 +1443,44 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return () => window.clearInterval(timer);
   }, [liveNowMode]);
 
-  // Silky 60 FPS GPU-direct sunrise-to-sunset & accelerated tide animation loop (ZERO React re-renders, ZERO time jumps!)
+  // Silky 60 FPS continuous 24h multi-day sun & SHOM tide animation loop (advances seamlessly across midnight to the next day!)
   useEffect(() => {
     if (!playingSun) return;
     let raf = 0;
     let last = performance.now();
     let smoothDt = 1 / 60;
 
-    const initWin = daylightWindowRef.current;
-    let curH = hourRef.current;
-    if (!Number.isFinite(curH) || curH < initWin.sunriseHour || curH >= initWin.sunsetHour - 0.06) {
-      curH = initWin.sunriseHour;
-    }
+    let curH = Number.isFinite(hourRef.current) ? ((hourRef.current % 24) + 24) % 24 : 12.0;
+    let curDate = solarDateRef.current || getFrenchNow().dateStr;
     hourRef.current = curH;
+    solarDateRef.current = curDate;
+
+    // 24 full hours in ~20 seconds (continuous day -> sunset -> night -> dawn -> next calendar day, zero jumps!)
+    const HOURS_PER_SEC = 1.2;
 
     const tick = (now: number) => {
       const rawDt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
       last = now;
-      // Exponentially smooth frame dt to absorb any transient GC/tile-upload micro-stutter
       smoothDt = smoothDt * 0.72 + rawDt * 0.28;
 
-      const { sunriseHour, sunsetHour } = daylightWindowRef.current;
-      const daySpan = Math.max(4.0, sunsetHour - sunriseHour);
-      // Full sunrise -> sunset sweep in ~18 seconds (continuous accelerated sun + smooth tidal rise/fall)
-      const hoursPerSec = daySpan / 18.0;
-      curH += smoothDt * hoursPerSec;
-      if (curH > sunsetHour) {
-        curH = sunriseHour + (curH - sunsetHour) % daySpan;
-      } else if (curH < sunriseHour) {
-        curH = sunriseHour;
+      curH += smoothDt * HOURS_PER_SEC;
+      if (curH >= 24.0) {
+        const extraDays = Math.floor(curH / 24.0);
+        curH -= extraDays * 24.0;
+        curDate = addDaysToDateStr(curDate, extraDays);
+        solarDateRef.current = curDate;
+        if (dateInputRef.current) {
+          dateInputRef.current.value = curDate;
+        }
+        setSolarDate(curDate);
       }
       hourRef.current = curH;
       oceanTimeRef.current += smoothDt * 1.65;
       advanceCloudDrift(smoothDt, 2.4);
 
-      const readout = applyHourToGpuRef.current(curH, oceanTimeRef.current);
+      const readout = applyHourToGpuRef.current(curH, oceanTimeRef.current, curDate);
 
-      // Direct DOM updates at 60 FPS so React never re-renders or resets controls during playback
+      // Direct DOM updates at 60 FPS so React never re-renders or stutters during playback
       if (hourInputRef.current) {
         hourInputRef.current.value = curH.toFixed(2);
       }
@@ -1469,6 +1497,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return () => {
       cancelAnimationFrame(raf);
       setHour(Number(hourRef.current.toFixed(2)));
+      setSolarDate(solarDateRef.current);
     };
   }, [playingSun]);
 
@@ -1622,6 +1651,64 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return job;
   }, []);
 
+  const storeSynthBitmapsInRam = useCallback((synthKey: string, bitmaps: MultipassOrientationBitmaps) => {
+    // Keep RAM/VRAM lean while retaining preloaded dropdown places in RAM for instant switching
+    const MAX_SYNTH_CACHE = 240;
+    if (synthTileCacheRef.current.size >= MAX_SYNTH_CACHE) {
+      const activeBitmaps = new Set<MultipassBitmapSource>();
+      for (const entry of tileEntriesRef.current) {
+        for (const tex of entry.textures) {
+          if (tex.image) activeBitmaps.add(tex.image as MultipassBitmapSource);
+        }
+      }
+      for (const [k, oldBm] of synthTileCacheRef.current) {
+        if (synthTileCacheRef.current.size < MAX_SYNTH_CACHE) break;
+        if (
+          activeBitmaps.has(oldBm.albedo) ||
+          activeBitmaps.has(oldBm.normal) ||
+          activeBitmaps.has(oldBm.heightAo)
+        ) {
+          continue;
+        }
+        synthTileCacheRef.current.delete(k);
+        closeMultipassBitmaps(oldBm);
+      }
+    }
+    synthTileCacheRef.current.set(synthKey, bitmaps);
+  }, []);
+
+  /**
+   * Instant cache lookup (RAM LRU -> persistent IndexedDB synthesized blobs) that bypasses BOTH
+   * network fetches AND heavy CPU Canvas2D rasterization on page reloads / returning to visited sectors!
+   */
+  const tryLoadCachedSynthBitmaps = useCallback(
+    async (tileId: string, orient: MapOrientation, px: number): Promise<MultipassOrientationBitmaps | null> => {
+      const synthKey = `${tileId}|${orient}|${px}`;
+      const ramHit = synthTileCacheRef.current.get(synthKey);
+      if (ramHit) {
+        synthTileCacheRef.current.delete(synthKey);
+        synthTileCacheRef.current.set(synthKey, ramHit);
+        return ramHit;
+      }
+      if (typeof createImageBitmap !== 'function') return null;
+      const blobs = await idbGetSynthTile(makeSynthIdbKey(tileId, orient, px));
+      if (!blobs) return null;
+      try {
+        const [albedo, normal, heightAo] = await Promise.all([
+          createImageBitmap(blobs.albedo, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+          createImageBitmap(blobs.normal, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+          createImageBitmap(blobs.heightAo, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+        ]);
+        const bitmaps: MultipassOrientationBitmaps = { albedo, normal, heightAo };
+        storeSynthBitmapsInRam(synthKey, bitmaps);
+        return bitmaps;
+      } catch {
+        return null;
+      }
+    },
+    [storeSynthBitmapsInRam],
+  );
+
   const getOrSynthPyramidTile = useCallback(
     async (
       lt: LoadedPyramidTile,
@@ -1646,9 +1733,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       }
       const pool = synthPoolRef.current;
 
-      const job = pool
-        .synthesize({
+      const job = (async (): Promise<MultipassOrientationBitmaps> => {
+        // Check persistent SSD IndexedDB synthesized bitmap cache BEFORE launching CPU synthesis!
+        const idbHit = await tryLoadCachedSynthBitmaps(lt.spec.id, orient, px);
+        if (idbHit) return idbHit;
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+        const bitmaps = await pool.synthesize({
           tileId: lt.spec.id,
+          synthCacheKey: px <= 2048 ? makeSynthIdbKey(lt.spec.id, orient, px) : undefined,
           dsm: lt.dsm,
           vectors: lt.vectors,
           orthoImg: lt.orthoImg,
@@ -1660,41 +1753,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
           seamlessPadM,
           signal,
-        })
-        .then((bitmaps) => {
-          // Keep RAM/VRAM lean while retaining preloaded dropdown places in RAM for instant switching
-          const MAX_SYNTH_CACHE = 240;
-          if (synthTileCacheRef.current.size >= MAX_SYNTH_CACHE) {
-            const activeBitmaps = new Set<MultipassBitmapSource>();
-            for (const entry of tileEntriesRef.current) {
-              for (const tex of entry.textures) {
-                if (tex.image) activeBitmaps.add(tex.image as MultipassBitmapSource);
-              }
-            }
-            for (const [k, oldBm] of synthTileCacheRef.current) {
-              if (synthTileCacheRef.current.size < MAX_SYNTH_CACHE) break;
-              if (
-                activeBitmaps.has(oldBm.albedo) ||
-                activeBitmaps.has(oldBm.normal) ||
-                activeBitmaps.has(oldBm.heightAo)
-              ) {
-                continue;
-              }
-              synthTileCacheRef.current.delete(k);
-              closeMultipassBitmaps(oldBm);
-            }
-          }
-          synthTileCacheRef.current.set(synthKey, bitmaps);
-          return bitmaps;
-        })
-        .finally(() => {
-          inFlightSynthRef.current.delete(synthKey);
         });
+        storeSynthBitmapsInRam(synthKey, bitmaps);
+        return bitmaps;
+      })().finally(() => {
+        inFlightSynthRef.current.delete(synthKey);
+      });
 
       inFlightSynthRef.current.set(synthKey, job);
       return job;
     },
-    [],
+    [storeSynthBitmapsInRam, tryLoadCachedSynthBitmaps],
   );
 
   // Compute exact visible Lambert-93 bounding box & center from current viewport pan/zoom/orientation
@@ -1928,6 +1997,37 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         const idx = nextIdx++;
         if (idx >= queue.length) break;
         const spec = queue[idx];
+        const curZ0 = zoomRef.current;
+        const px0 = getCanvasPxForLod(spec.lod, curZ0);
+
+        // ZERO-LATENCY FAST PATH: restore pre-synthesized GPU bitmaps straight from RAM or local SSD IndexedDB (~4 ms!)
+        const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec.id, orient, px0);
+        if (cachedBitmaps) {
+          if (orientationRef.current !== orient) return;
+          const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
+          upsertTileEntry({
+            spec,
+            px: px0,
+            bitmaps: cachedBitmaps,
+            offsetU: off.u,
+            offsetV: off.v,
+            depthFwd: off.depthFwd,
+          });
+          setInitialLoading(false);
+          // Silently hydrate perimeter LOD 0 raw tiles from local IndexedDB for block-diagram cutaway accuracy
+          const isPerimeterLod0 = spec.lod === 0 && (spec.ix === 0 || spec.ix === 4 || spec.iy === 0 || spec.iy === 5);
+          if (isPerimeterLod0 && !rawTileCacheRef.current.has(spec.id)) {
+            void fetchPyramidTile(spec).then(() => {
+              if (blockDiagramRef.current && rawTileCacheRef.current.size !== blockProfileTileCountRef.current) {
+                blockProfileTileCountRef.current = rawTileCacheRef.current.size;
+                blockDiagramRef.current.updateProfilesFromTiles(rawTileCacheRef.current.values());
+                renderFrame();
+              }
+            });
+          }
+          continue;
+        }
+
         const lt = await fetchPyramidTile(spec);
         if (!lt) {
           if (visActiveIds.has(spec.id) && seq === streamSeqRef.current) {
@@ -2227,12 +2327,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         );
         if (shouldStop()) return;
         // Synthesize LOD 1 bitmaps off-thread while workers are idle so clicking a place skips synthesis wait!
+        const lod1Px = getCanvasPxForLod(1);
         for (const lt of loadedBatch) {
           if (!lt || shouldStop() || orientationRef.current !== curOrient) break;
-          const synthKey = `${lt.spec.id}|${curOrient}|2048`;
+          const synthKey = `${lt.spec.id}|${curOrient}|${lod1Px}`;
           if (!synthTileCacheRef.current.has(synthKey)) {
             try {
-              await getOrSynthPyramidTile(lt, curOrient, 2048);
+              await getOrSynthPyramidTile(lt, curOrient, lod1Px);
             } catch {
               // Ignore aborted preload synth
             }
@@ -3129,9 +3230,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             ))}
           </select>
 
-          <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0 hidden sm:block" />
+          <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
 
-          <div className="relative hidden sm:flex items-center">
+          <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2 pointer-events-none" />
             <input
               type="text"
@@ -3142,8 +3243,33 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 setSearchQuery(e.target.value);
                 setSearchOpen(true);
               }}
-              placeholder="Aller à une commune, plage, adresse…"
-              className="w-48 md:w-64 pl-7 pr-6 py-1 text-xs bg-[#F1F5F9]/80 dark:bg-[#1E2A36] text-[#141C24] dark:text-[#ECF2F8] placeholder:text-[#64748B] rounded-lg focus:outline-none focus:ring-1 focus:ring-[#1D5B79]"
+              onKeyDown={async (e) => {
+                if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  return;
+                }
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  let list = searchResults;
+                  if (list.length === 0 && searchQuery.trim().length >= 2) {
+                    setSearching(true);
+                    list = await searchGirondePlace(searchQuery);
+                    setSearchResults(list);
+                    setSearching(false);
+                  }
+                  if (list.length > 0) {
+                    const hit = list[0];
+                    setSearchQuery(hit.label);
+                    setSearchOpen(false);
+                    const targetZoom = hit.kind === 'housenumber' || hit.kind === 'street' ? 0.68 : 0.48;
+                    flyToCoordinates(hit.centerE, hit.centerN, targetZoom);
+                  } else {
+                    setSearchOpen(true);
+                  }
+                }
+              }}
+              placeholder="Adresse, rue, commune…"
+              className="w-36 sm:w-52 md:w-64 pl-7 pr-6 py-1 text-xs bg-[#F1F5F9]/80 dark:bg-[#1E2A36] text-[#141C24] dark:text-[#ECF2F8] placeholder:text-[#64748B] rounded-lg focus:outline-none focus:ring-1 focus:ring-[#1D5B79]"
             />
             {searchQuery && (
               <button
@@ -3158,10 +3284,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               </button>
             )}
 
-            {searchOpen && (searchResults.length > 0 || searching) && (
-              <div className="absolute top-full left-0 right-0 mt-1.5 bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-xl shadow-lg overflow-hidden z-30">
+            {searchOpen && searchQuery.trim().length >= 2 && (
+              <div className="absolute top-full left-0 min-w-[260px] right-0 mt-1.5 bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-xl shadow-lg overflow-hidden z-30">
                 {searching && searchResults.length === 0 ? (
-                  <div className="px-3 py-2 text-xs text-[#64748B]">Recherche…</div>
+                  <div className="px-3 py-2 text-xs text-[#64748B]">Recherche d'adresse…</div>
+                ) : searchResults.length === 0 ? (
+                  <div className="px-3 py-2 text-xs text-[#64748B]">
+                    Aucune adresse trouvée dans la zone Gironde
+                  </div>
                 ) : (
                   searchResults.map((res, i) => (
                     <button
@@ -3171,7 +3301,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                       onClick={() => {
                         setSearchQuery(res.label);
                         setSearchOpen(false);
-                        flyToCoordinates(res.centerE, res.centerN, 0.52);
+                        const targetZoom = res.kind === 'housenumber' || res.kind === 'street' ? 0.68 : 0.48;
+                        flyToCoordinates(res.centerE, res.centerN, targetZoom);
                       }}
                       className="w-full text-left px-3 py-2 text-xs text-[#141C24] dark:text-[#ECF2F8] hover:bg-[#EDF2F7] dark:hover:bg-[#1E2A36] truncate cursor-pointer border-b last:border-b-0 border-[#F1F5F9] dark:border-[#1E2A36]"
                     >
@@ -3217,16 +3348,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={handleRunStylizeTest}
-            disabled={stylizeBusy}
-            title="Tester la passe de stylisation IA Ligne Claire + façades Panoramax sur le cadrage affiché"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#C2592B] hover:bg-[#A64820] disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer transition-colors"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>IA + Panoramax</span>
-          </button>
+          {ENABLE_DEV_STUDIO_TOOLS && (
+            <button
+              type="button"
+              onClick={() => void handleRunStylizeTest()}
+              disabled={stylizeBusy}
+              title="Outil studio (dev uniquement) : affiner le rendu via IA + photos Panoramax"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{stylizeBusy ? 'IA…' : 'IA + Panoramax'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -3590,48 +3723,50 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               ))}
             </div>
 
-            <div className="flex items-center gap-0.5 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setIsFree3D((v) => !v)}
-                title={
-                  isFree3D
-                    ? 'Quitter la 3D libre et revenir à la carte isométrique'
-                    : 'Explorer le secteur centré en 3D temps réel (orbite 360°)'
-                }
-                className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                  isFree3D
-                    ? 'bg-[#1D5B79] text-white shadow-xs'
-                    : 'text-[#1D5B79] dark:text-[#7EC4E0] hover:bg-white/80 dark:hover:bg-[#141C24]'
-                }`}
-              >
-                {isFree3D ? <X className="w-3.5 h-3.5" /> : <Box className="w-3.5 h-3.5" />}
-                <span>{isFree3D ? 'Quitter 3D' : '3D Libre'}</span>
-              </button>
-              {isFree3D && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setNav3DMode((m) => (m === 'orbit' ? 'pan' : 'orbit'))}
-                    className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md shadow-xs whitespace-nowrap cursor-pointer transition-colors ${
-                      nav3DMode === 'pan'
-                        ? 'bg-[#D97706] text-white'
-                        : 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white'
-                    }`}
-                  >
-                    {nav3DMode === 'pan' ? <Hand className="w-3 h-3" /> : <Orbit className="w-3 h-3" />}
-                    <span>{nav3DMode === 'pan' ? 'Pan' : 'Orbite'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setProjection3D((p) => (p === 'persp' ? 'ortho' : 'persp'))}
-                    className="px-2 py-1 text-[11px] font-medium rounded-md bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs whitespace-nowrap cursor-pointer"
-                  >
-                    {projection3D === 'persp' ? 'Persp' : 'Iso'}
-                  </button>
-                </>
-              )}
-            </div>
+            {(canEnterFree3D || isFree3D) && (
+              <div className="flex items-center gap-0.5 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setIsFree3D((v) => !v)}
+                  title={
+                    isFree3D
+                      ? 'Quitter la 3D libre et revenir à la carte isométrique'
+                      : 'Explorer le secteur centré en 3D temps réel (orbite 360°)'
+                  }
+                  className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                    isFree3D
+                      ? 'bg-[#1D5B79] text-white shadow-xs'
+                      : 'text-[#1D5B79] dark:text-[#7EC4E0] hover:bg-white/80 dark:hover:bg-[#141C24]'
+                  }`}
+                >
+                  {isFree3D ? <X className="w-3.5 h-3.5" /> : <Box className="w-3.5 h-3.5" />}
+                  <span>{isFree3D ? 'Quitter 3D' : '3D Libre'}</span>
+                </button>
+                {isFree3D && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setNav3DMode((m) => (m === 'orbit' ? 'pan' : 'orbit'))}
+                      className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md shadow-xs whitespace-nowrap cursor-pointer transition-colors ${
+                        nav3DMode === 'pan'
+                          ? 'bg-[#D97706] text-white'
+                          : 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white'
+                      }`}
+                    >
+                      {nav3DMode === 'pan' ? <Hand className="w-3 h-3" /> : <Orbit className="w-3 h-3" />}
+                      <span>{nav3DMode === 'pan' ? 'Pan' : 'Orbite'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProjection3D((p) => (p === 'persp' ? 'ortho' : 'persp'))}
+                      className="px-2 py-1 text-[11px] font-medium rounded-md bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs whitespace-nowrap cursor-pointer"
+                    >
+                      {projection3D === 'persp' ? 'Persp' : 'Iso'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
@@ -3656,12 +3791,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             <label className="flex items-center gap-1 bg-[#EDF2F7] dark:bg-[#1E2A36] rounded-lg px-2 py-1 text-[11px] text-[#141C24] dark:text-[#ECF2F8]">
               <Calendar className="w-3 h-3 text-[#526273] shrink-0" />
               <input
+                ref={dateInputRef}
                 aria-label="Date solaire"
                 type="date"
                 value={solarDate}
                 onChange={(e) => {
                   if (e.target.value) {
                     setLiveNowMode(false);
+                    solarDateRef.current = e.target.value;
                     setSolarDate(e.target.value);
                   }
                 }}
@@ -3758,162 +3895,138 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         </div>
       </div>
 
-      {/* INTERACTIVE BEFORE / AFTER AI + PANORAMAX TEST MODAL */}
-      {stylizeOpen && (
-        <div className="fixed inset-0 z-50 bg-[#0F1722]/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
-            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#E2E8F0] dark:border-[#243140]">
-              <div className="flex items-center gap-2 min-w-0">
-                <Sparkles className="w-4 h-4 text-[#C2592B] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-[#141C24] dark:text-[#ECF2F8] truncate">
-                    Test Stylisation IA Ligne Claire + Panoramax
-                  </div>
-                  <div className="text-[11px] text-[#526273] dark:text-[#93A5B8] truncate">
-                    {stylizeResult?.label ||
-                      EXPLORER_PLACES.find((p) => p.id === selectedPlaceId)?.label ||
-                      `${Math.round(focusCoords.e)}E / ${Math.round(focusCoords.n)}N`}
-                    {stylizeResult
-                      ? ` · ${stylizeResult.panoramaxCount} photo(s) Panoramax · ${(stylizeResult.durationMs / 1000).toFixed(1)} s`
-                      : ''}
-                  </div>
-                </div>
+      {/* DEV-ONLY IA + PANORAMAX CALIBRATION MODAL (excluded from public GitHub Pages builds) */}
+      {ENABLE_DEV_STUDIO_TOOLS && stylizeOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0F172A]/65 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !stylizeBusy && setStylizeOpen(false)}
+        >
+          <div
+            className="w-full max-w-[920px] max-h-[92vh] overflow-y-auto bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-2xl shadow-2xl p-4 sm:p-5 space-y-4 text-[#141C24] dark:text-[#ECF2F8]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-[#E2E8F0] dark:border-[#243140] pb-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#B45309]" />
+                <h2 className="text-sm font-semibold">
+                  Affinage Studio IA + Panoramax (mode développement uniquement)
+                </h2>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {stylizeResult && (
-                  <a
-                    href={stylizeResult.afterUrl}
-                    download={`test_ia_panoramax_${selectedPlaceId}.png`}
-                    className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#EDF2F7] dark:bg-[#1E2A36] text-[#141C24] dark:text-[#ECF2F8] hover:bg-[#E2E8F0] cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Télécharger</span>
-                  </a>
-                )}
-                <button
-                  type="button"
-                  onClick={handleRunStylizeTest}
-                  disabled={stylizeBusy}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[#C2592B] text-white hover:bg-[#A64820] disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${stylizeBusy ? 'animate-spin' : ''}`} />
-                  <span>Relancer</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStylizeOpen(false)}
-                  className="p-1.5 text-[#526273] hover:text-[#141C24] dark:hover:text-white rounded-lg cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setStylizeOpen(false)}
+                className="p-1 text-[#64748B] hover:text-[#141C24] dark:hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            <div className="p-4 overflow-y-auto space-y-3">
-              {stylizeError && (
-                <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-3 py-2 rounded-xl text-xs">
-                  {stylizeError}
-                </div>
-              )}
-
-              <div
-                className="relative w-full aspect-square max-h-[62vh] mx-auto rounded-xl overflow-hidden bg-[#E6E0D4] border border-[#D8E0E8] dark:border-[#283544] select-none cursor-ew-resize"
-                onPointerDown={(e) => {
-                  if (!stylizeResult) return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-                  setStylizeSplit(pct);
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                }}
-                onPointerMove={(e) => {
-                  if (!stylizeResult || e.buttons === 0) return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-                  setStylizeSplit(pct);
-                }}
-              >
-                {(stylizeResult?.beforeUrl || stylizeBeforeUrl) && (
+            {stylizeBusy && (
+              <div className="py-10 flex flex-col items-center justify-center gap-3 text-xs text-[#526273] dark:text-[#93A5B8]">
+                <div className="w-6 h-6 border-2 border-[#B45309] border-t-transparent rounded-full animate-spin" />
+                <span>Récupération des photos Panoramax et génération de l'aperçu comparatif…</span>
+                {stylizeBeforeUrl && (
                   <img
-                    src={stylizeResult?.beforeUrl || stylizeBeforeUrl || ''}
-                    alt="Avant (LiDAR HD + BD TOPO)"
-                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                    draggable={false}
+                    src={stylizeBeforeUrl}
+                    alt="Capture de la vue courante"
+                    className="w-48 h-48 object-cover rounded-xl border border-[#D8E0E8] dark:border-[#283544] opacity-75"
                   />
                 )}
+              </div>
+            )}
 
-                {stylizeResult && (
-                  <>
+            {stylizeError && (
+              <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] px-3.5 py-2.5 rounded-xl text-xs">
+                {stylizeError}
+              </div>
+            )}
+
+            {stylizeResult && !stylizeBusy && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#526273] dark:text-[#93A5B8]">
+                  <span>
+                    {stylizeResult.label} · {stylizeResult.panoramaxCount} photo(s) Panoramax ·{' '}
+                    {(stylizeResult.durationMs / 1000).toFixed(1)} s
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleRunStylizeTest()}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EDF2F7] dark:bg-[#1E2A36] text-[#141C24] dark:text-white font-medium hover:bg-[#E2E8F0] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Relancer</span>
+                    </button>
+                    <a
+                      href={stylizeResult.afterUrl}
+                      download={`affinage_ia_${selectedPlaceId}.png`}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1D5B79] text-white font-medium hover:bg-[#174A63]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Télécharger PNG</span>
+                    </a>
+                  </div>
+                </div>
+
+                <div className="relative w-full aspect-square max-h-[62vh] mx-auto rounded-xl overflow-hidden border border-[#D8E0E8] dark:border-[#283544] bg-[#E6E0D4]">
+                  <img
+                    src={stylizeResult.beforeUrl}
+                    alt="Rendu WebGL actuel"
+                    className="absolute inset-0 w-full h-full object-contain"
+                  />
+                  <div
+                    className="absolute inset-0 overflow-hidden"
+                    style={{ clipPath: `inset(0 0 0 ${stylizeSplit}%)` }}
+                  >
                     <img
                       src={stylizeResult.afterUrl}
-                      alt="Après (IA Ligne Claire + Panoramax)"
-                      className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                      style={{ clipPath: `inset(0 0 0 ${stylizeSplit}%)` }}
-                      draggable={false}
-                    />
-                    <div
-                      className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(0,0,0,0.65)] pointer-events-none"
-                      style={{ left: `${stylizeSplit}%` }}
-                    >
-                      <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-7 h-7 rounded-full bg-white text-[#141C24] shadow-md flex items-center justify-center text-[11px] font-bold">
-                        ↔
-                      </div>
-                    </div>
-                    <div className="absolute top-2.5 left-2.5 px-2 py-1 rounded-md bg-[#141C24]/75 text-white text-[11px] font-medium pointer-events-none">
-                      Avant · LiDAR + BD TOPO
-                    </div>
-                    <div className="absolute top-2.5 right-2.5 px-2 py-1 rounded-md bg-[#C2592B]/90 text-white text-[11px] font-medium pointer-events-none">
-                      Après · IA + Panoramax
-                    </div>
-                  </>
-                )}
-
-                {stylizeBusy && (
-                  <div className="absolute inset-0 bg-[#141C24]/45 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-white px-6 text-center">
-                    <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    <div className="text-sm font-semibold">
-                      Collecte Panoramax &amp; stylisation Ligne Claire 2K en cours…
-                    </div>
-                    <div className="text-xs text-white/80">
-                      Alignement pixel 1:1 sur la géométrie LiDAR HD du cadrage actuel (~15–30 s)
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {stylizeResult && (
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-medium text-[#526273] dark:text-[#93A5B8]">
-                      Rideau Avant / Après
-                    </span>
-                    <input
-                      aria-label="Curseur Avant / Après"
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={Math.round(stylizeSplit)}
-                      onChange={(e) => setStylizeSplit(Number(e.target.value))}
-                      className="w-36 accent-[#C2592B] cursor-pointer"
+                      alt="Rendu affiné IA + Panoramax"
+                      className="w-full h-full object-contain"
                     />
                   </div>
-                  {stylizeResult.panoramaxThumbs.length > 0 && (
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] text-[#526273] dark:text-[#93A5B8]">
-                        Références rue Panoramax :
-                      </span>
-                      {stylizeResult.panoramaxThumbs.map((src, i) => (
+                  <div
+                    className="absolute top-0 bottom-0 w-0.5 bg-white shadow"
+                    style={{ left: `${stylizeSplit}%` }}
+                  />
+                  <span className="absolute top-2 left-2 px-2 py-0.5 text-[11px] font-semibold bg-black/65 text-white rounded">
+                    WebGL actuel
+                  </span>
+                  <span className="absolute top-2 right-2 px-2 py-0.5 text-[11px] font-semibold bg-[#B45309]/90 text-white rounded">
+                    IA + Panoramax
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3 text-xs">
+                  <span className="text-[#526273] whitespace-nowrap">Comparaison</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={stylizeSplit}
+                    onChange={(e) => setStylizeSplit(Number(e.target.value))}
+                    className="w-full accent-[#B45309]"
+                  />
+                </div>
+
+                {stylizeResult.panoramaxThumbs.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#526273]">
+                      Références terrain Panoramax utilisées :
+                    </div>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {stylizeResult.panoramaxThumbs.map((src, idx) => (
                         <img
-                          key={i}
+                          key={idx}
                           src={src}
-                          alt={`Façade Panoramax ${i + 1}`}
-                          className="w-12 h-9 object-cover rounded-md border border-[#D8E0E8] dark:border-[#283544]"
+                          alt={`Panoramax ${idx + 1}`}
+                          className="h-16 w-24 object-cover rounded-lg border border-[#D8E0E8] dark:border-[#283544] shrink-0"
                         />
                       ))}
                     </div>
-                  )}
-                </div>
-              )}
-            </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

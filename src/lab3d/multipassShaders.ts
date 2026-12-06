@@ -838,8 +838,28 @@ export function createMultipassPainterlyMaterial(
           shoreFoam = clamp(primaryEdge + secondSwash, 0.0, 1.0) * smoothstep(0.32, 0.70, foamCell) * tidalCov;
           tidalSurfaceCol = mix(tidalSurfaceCol, vec3(0.95, 0.97, 0.97), shoreFoam * 0.56);
 
-          // Blend cleanly into dry land albedo along the 1-texel shoreline mask
-          albSrgb = mix(albSrgb, tidalSurfaceCol, tidalCov);
+          // Blend cleanly into dry land albedo along the 1-texel shoreline mask WITHOUT bleeding raw encoding rgb(42, gEnc, 192)!
+          vec3 cleanLandAlb = albSrgb;
+          if (tidalCov < 0.98) {
+            vec2 tc0 = floor(sampleUv / max(uTexelSize, vec2(1e-5)) - 0.5);
+            vec2 u00 = clamp((tc0 + vec2(0.5, 0.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+            vec2 u10 = clamp((tc0 + vec2(1.5, 0.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+            vec2 u01 = clamp((tc0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+            vec2 u11 = clamp((tc0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
+            vec3 a00 = texture2D(uAlbedoMap, u00).rgb;
+            vec3 a10 = texture2D(uAlbedoMap, u10).rgb;
+            vec3 a01 = texture2D(uAlbedoMap, u01).rgb;
+            vec3 a11 = texture2D(uAlbedoMap, u11).rgb;
+            float l00 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u00).b, a00).x;
+            float l10 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u10).b, a10).x;
+            float l01 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u01).b, a01).x;
+            float l11 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u11).b, a11).x;
+            float lSum = l00 + l10 + l01 + l11;
+            if (lSum > 0.5) {
+              cleanLandAlb = (a00 * l00 + a10 * l10 + a01 * l01 + a11 * l11) / lSum;
+            }
+          }
+          albSrgb = mix(cleanLandAlb, tidalSurfaceCol, smoothstep(0.08, 0.92, tidalCov));
           isSubmergedTidal = subMask * tidalCov;
           isUncoveredWet = (1.0 - subMask) * tidalCov;
         }
