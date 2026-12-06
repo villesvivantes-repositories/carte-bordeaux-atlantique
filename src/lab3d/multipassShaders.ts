@@ -326,10 +326,10 @@ export function createMultipassPainterlyMaterial(
         vec2 uv01 = clamp((i0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
         vec2 uv11 = clamp((i0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
 
-        vec4 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b, texture2D(uAlbedoMap, uv00).rgb);
-        vec4 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b, texture2D(uAlbedoMap, uv10).rgb);
-        vec4 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b, texture2D(uAlbedoMap, uv01).rgb);
-        vec4 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b, texture2D(uAlbedoMap, uv11).rgb);
+        vec4 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b, texture2D(uAlbedoMap, uv00, -10.0).rgb);
+        vec4 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b, texture2D(uAlbedoMap, uv10, -10.0).rgb);
+        vec4 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b, texture2D(uAlbedoMap, uv01, -10.0).rgb);
+        vec4 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b, texture2D(uAlbedoMap, uv11, -10.0).rgb);
 
         float w00 = (1.0 - f.x) * (1.0 - f.y);
         float w10 = f.x * (1.0 - f.y);
@@ -625,16 +625,18 @@ export function createMultipassPainterlyMaterial(
           float eDR = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(dOff.x, -dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
           float eDL = step(texture2D(uHeightAoMap, clamp(sampleUv + vec2(-dOff.x, -dOff.y), vec2(0.0), vec2(1.0))).g, 0.68);
           onTileOuterEdge = clamp(eR + eL + eU + eD + eUR + eUL + eDR + eDL, 0.0, 1.0);
-          if (onTileOuterEdge > 0.5 && rawAo < 0.92) {
-            rawAo = max(rawAo, 0.95);
+          if (onTileOuterEdge > 0.5) {
+            if (rawAo < 0.92) rawAo = max(rawAo, 0.95);
+            // Sample crisp mip-0 along outer diamond edge so #000 background outside tile never bleeds into seams at high mip levels
+            albSrgb = texture2D(uAlbedoMap, sampleUv, -10.0).rgb;
           }
         }
         float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
         float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
 
         // All-Zoom Crisp Edge-Aware Sharpening (keeps real IGN BD ORTHO razor-sharp at wide zoom-out AND close-up!)
-        if (uDaMode < 2.5) {
-          float sharpAmt = mix(0.28, 0.46, max(zoomT, regionalT * 0.90));
+        if (uDaMode < 2.5 && onTileOuterEdge < 0.5) {
+          float sharpAmt = mix(0.24, 0.44, max(zoomT, regionalT * 0.90));
           vec2 sOff = uTexelSize * mix(0.58, 0.38, zoomT);
           vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
           vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
@@ -652,6 +654,10 @@ export function createMultipassPainterlyMaterial(
         float oysterCov = bathyInfo.z;
         float inlandCov = abs(bathyInfo.w);
         float isSiltyEstuary = bathyInfo.w < -0.05 ? 1.0 : 0.0;
+        // Prevent mipmap marine-encoding bleed onto dry land right along the coastline when zoomed out
+        if (tidalCov <= 0.005 && inlandCov < 0.25 && (albSrgb.b - albSrgb.r) > 0.14 && albSrgb.b > 0.36) {
+          albSrgb = texture2D(uAlbedoMap, sampleUv, -10.0).rgb;
+        }
         // Eliminate faint 1-px diagonal tile border hairline when tidal foreshore touches the outer diamond clip
         if (tidalCov > 0.08 && onTileOuterEdge > 0.5) {
           tidalCov = 1.0;
@@ -846,10 +852,10 @@ export function createMultipassPainterlyMaterial(
             vec2 u10 = clamp((tc0 + vec2(1.5, 0.5)) * uTexelSize, vec2(0.001), vec2(0.999));
             vec2 u01 = clamp((tc0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
             vec2 u11 = clamp((tc0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
-            vec3 a00 = texture2D(uAlbedoMap, u00).rgb;
-            vec3 a10 = texture2D(uAlbedoMap, u10).rgb;
-            vec3 a01 = texture2D(uAlbedoMap, u01).rgb;
-            vec3 a11 = texture2D(uAlbedoMap, u11).rgb;
+            vec3 a00 = texture2D(uAlbedoMap, u00, -10.0).rgb;
+            vec3 a10 = texture2D(uAlbedoMap, u10, -10.0).rgb;
+            vec3 a01 = texture2D(uAlbedoMap, u01, -10.0).rgb;
+            vec3 a11 = texture2D(uAlbedoMap, u11, -10.0).rgb;
             float l00 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u00).b, a00).x;
             float l10 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u10).b, a10).x;
             float l01 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u01).b, a01).x;
