@@ -11,6 +11,7 @@ import {
   Download,
   Flame,
   Hand,
+  Info,
   MapPin,
   Minus,
   Orbit,
@@ -80,6 +81,7 @@ import {
   type PyramidTileSpec,
 } from './tileDataSource';
 import type { MapOrientation } from '../shared/types';
+import { AboutModal } from './AboutModal';
 
 export interface LidarPainterlyLabProps {
   initialCenterE?: number;
@@ -804,6 +806,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [loading3D, setLoading3D] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [aboutOpen, setAboutOpen] = useState<boolean>(false);
 
   // Dev-only IA + Panoramax visual refinement modal state (never rendered on public GitHub Pages)
   const [stylizeOpen, setStylizeOpen] = useState<boolean>(false);
@@ -3370,6 +3373,16 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             <Camera className="w-3.5 h-3.5" />
             <span>PNG</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setAboutOpen(true)}
+            title="À propos, sources de données, crédits Villes Vivantes et licence CC BY-SA 4.0"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#141C24] dark:text-[#ECF2F8] hover:bg-[#EDF2F7] dark:hover:bg-[#1E2A36] rounded-lg whitespace-nowrap cursor-pointer"
+          >
+            <Info className="w-3.5 h-3.5 text-[#1D5B79] dark:text-[#7EC4E0]" />
+            <span className="hidden sm:inline">À propos</span>
+          </button>
         </div>
       </header>
 
@@ -4030,6 +4043,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           </div>
         </div>
       )}
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
     </div>
   );
 }

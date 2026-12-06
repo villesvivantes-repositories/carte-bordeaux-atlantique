@@ -2,6 +2,8 @@
 
 Explorateur cartographique isométrique et 3D temps réel du territoire **Bordeaux – Bassin d'Arcachon – Estuaire de la Gironde – Côte Atlantique**, rendu en style **ligne claire** (WebGL / Three.js) avec ombres solaires astronomiques, marées dynamiques, nuages volumétriques, bloc-diagramme topographique/bathymétrique et scénario territorial **Post-incendie 2026**.
 
+Conception et réalisation : **[Villes Vivantes](https://villesvivantes.com/)** · Licence : **[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.fr)**
+
 ---
 
 ## Emprise géographique & référentiels
@@ -78,7 +80,7 @@ L'application repose exclusivement sur des données publiques et ouvertes, combi
 | **CSTB — BDNB** (Base de Données Nationale des Bâtiments) | `api.bdnb.io/v1/bdnb/donnees/batiment_groupe_complet/bbox` | Matériaux de façades et toitures, années de construction et validation de hauteurs sur le bâti détaillé (LOD 2) | Licence Ouverte 2.0 (Etalab) |
 | **OpenStreetMap** | `api.openstreetmap.org/api/0.6/map.json` & Overpass API (`overpass-api.de`) | Enrichissement des tags architecturaux (formes/matériaux de toitures, hauteurs, aménagements urbains) | ODbL 1.0 (© Contributeurs OpenStreetMap) |
 | **Bordeaux Métropole Open Data** *(optionnel)* | WFS `data.bordeaux-metropole.fr/wfs` — `bm:to_eqbat_s` (nécessite `BORDEAUX_METROPOLE_WFS_KEY`) | Qualification complémentaire des équipements publics et bâtiments patrimoniaux métropolitains | Licence Ouverte 2.0 (Bordeaux Métropole) |
-| **IGN / DINUM — Base Adresse Nationale (BAN)** | `api-adresse.data.gouv.fr/search/` | Barre de recherche de lieux, communes et adresses en Gironde | Licence Ouverte 2.0 (Etalab) |
+| **IGN / DINUM — Base Adresse Nationale (BAN)** | `data.geopf.fr/geocodage/search/` & `api-adresse.data.gouv.fr/search/` | Barre de recherche d'adresses réelles, rues, lieux et communes en Gironde | Licence Ouverte 2.0 (Etalab) |
 | **Panoramax** *(studio interne uniquement)* | `api.panoramax.xyz/api/search` | Repérage photographique au niveau de la rue dans les outils studio | Licences libres / CC-BY-SA |
 
 ---
@@ -119,3 +121,10 @@ Le workflow `.github/workflows/deploy-pages.yml` compile automatiquement l'explo
 - **DDTM 33 / Géo-IDE** : Cadastre ostréicole de la Gironde — *Licence Ouverte v2.0*.
 - **OpenStreetMap** : *© Les contributeurs d'OpenStreetMap (ODbL)*.
 - **BAN** : Base Adresse Nationale — *Licence Ouverte v2.0*.
+
+---
+
+## Crédits & Licence
+
+- **Crédit** : **[Villes Vivantes](https://villesvivantes.com/)**
+- **Licence** : Ce projet et ses rendus cartographiques sont mis à disposition selon les termes de la licence **[Creative Commons Attribution - Partage dans les Mêmes Conditions 4.0 International (CC BY-SA 4.0)](https://creativecommons.org/licenses/by-sa/4.0/deed.fr)**, sous réserve des licences respectives des données sources publiques listées ci-dessus.
