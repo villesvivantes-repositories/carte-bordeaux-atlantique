@@ -4,17 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: 'Étape de pré-génération'
+        description: 'Mode de pré-génération'
         required: true
-        default: 'etape-1-lod0-lod1'
+        default: 'tout-auto-nuit'
         type: choice
         options:
+          - tout-auto-nuit
           - etape-1-lod0-lod1
           - etape-2-hd-bande-1-sud
           - etape-2-hd-bande-2-centre-sud
           - etape-2-hd-bande-3-centre-nord
           - etape-2-hd-bande-4-nord
-          - hd-deja-presents-uniquement
+          - rattrapage-complet-hd
       force:
         description: 'Recalculer même les dalles déjà en ligne'
         required: false
@@ -22,76 +23,150 @@ on:
         type: boolean
 
 jobs:
-  bake-overview-regional:
-    if: ${{ inputs.stage == 'etape-1-lod0-lod1' || inputs.stage == 'hd-deja-presents-uniquement' }}
+  # ============================================================================
+  # MODE 1 CLIC : TOUTE LA GIRONDE AUTOMATIQUE CETTE NUIT (0 intervention!)
+  # Chaîne automatiquement : LOD0+1 -> Bande 1 -> Bande 2 -> Bande 3 -> Bande 4 -> Rattrapage final
+  # 10 runners × concurrence 2 = 20 appels IGN max en parallèle (zéro saturation IGN/BDNB!)
+  # ============================================================================
+  nuit-0-lod0-lod1:
+    if: ${{ inputs.stage == 'tout-auto-nuit' || inputs.stage == 'etape-1-lod0-lod1' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 120
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
-
-      - name: Pré-générer LOD 0 + LOD 1 (ou HD existants) vers Bunny Storage
+      - run: npm install --legacy-peer-deps
+      - name: Vérifier / pré-générer LOD 0 + LOD 1 (510 dalles)
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
-          STAGE: ${{ inputs.stage }}
           FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
-        run: |
-          if [ "$STAGE" = "hd-deja-presents-uniquement" ]; then
-            npm run bake:bunny -- --lods=2 --existing-raw-only --upload --concurrency=4 $FORCE_FLAG
-          else
-            npm run bake:bunny -- --lods=0,1 --upload --concurrency=4 $FORCE_FLAG
-          fi
+        run: npm run bake:bunny -- --lods=0,1 --upload --concurrency=3 $FORCE_FLAG
 
-  bake-full-hd-band:
-    if: ${{ startsWith(inputs.stage, 'etape-2-hd-bande-') }}
+  nuit-1-bande-sud:
+    if: ${{ always() && !cancelled() && (inputs.stage == 'tout-auto-nuit' || inputs.stage == 'etape-2-hd-bande-1-sud') }}
+    needs: [nuit-0-lod0-lod1]
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
-
-      - name: Pré-générer la bande HD 512 m (tranche ${{ matrix.shard }}/16)
+      - run: npm install --legacy-peer-deps
+      - name: Bande 1 Sud (lignes 0..47 · tranche ${{ matrix.shard }}/10)
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
-          STAGE: ${{ inputs.stage }}
-          SHARD: ${{ matrix.shard }}
-          BAKE_MAX_MINUTES: '290'
+          BAKE_MAX_MINUTES: '300'
           FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
-        run: |
-          # La grille HD 512 m Gironde compte 192 lignes (0 à 191), découpées en 4 bandes de 48 lignes × 16 runners parallèles (~480 dalles/runner)
-          if [ "$STAGE" = "etape-2-hd-bande-1-sud" ]; then
-            ROW_START=0; ROW_END=47
-          elif [ "$STAGE" = "etape-2-hd-bande-2-centre-sud" ]; then
-            ROW_START=48; ROW_END=95
-          elif [ "$STAGE" = "etape-2-hd-bande-3-centre-nord" ]; then
-            ROW_START=96; ROW_END=143
-          else
-            ROW_START=144; ROW_END=191
-          fi
-          npm run bake:bunny -- --lods=2 --row-start="$ROW_START" --row-end="$ROW_END" --shard="$SHARD/16" --upload --upload-raw --concurrency=3 $FORCE_FLAG
+        run: npm run bake:bunny -- --lods=2 --row-start=0 --row-end=47 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2 $FORCE_FLAG
+
+  nuit-2-bande-centre-sud:
+    if: ${{ always() && !cancelled() && (inputs.stage == 'tout-auto-nuit' || inputs.stage == 'etape-2-hd-bande-2-centre-sud') }}
+    needs: [nuit-1-bande-sud]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Bande 2 Centre-Sud (lignes 48..95 · tranche ${{ matrix.shard }}/10)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          BAKE_MAX_MINUTES: '300'
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: npm run bake:bunny -- --lods=2 --row-start=48 --row-end=95 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2 $FORCE_FLAG
+
+  nuit-3-bande-centre-nord:
+    if: ${{ always() && !cancelled() && (inputs.stage == 'tout-auto-nuit' || inputs.stage == 'etape-2-hd-bande-3-centre-nord') }}
+    needs: [nuit-2-bande-centre-sud]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Bande 3 Centre-Nord (lignes 96..143 · tranche ${{ matrix.shard }}/10)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          BAKE_MAX_MINUTES: '300'
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: npm run bake:bunny -- --lods=2 --row-start=96 --row-end=143 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2 $FORCE_FLAG
+
+  nuit-4-bande-nord:
+    if: ${{ always() && !cancelled() && (inputs.stage == 'tout-auto-nuit' || inputs.stage == 'etape-2-hd-bande-4-nord') }}
+    needs: [nuit-3-bande-centre-nord]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Bande 4 Nord (lignes 144..191 · tranche ${{ matrix.shard }}/10)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          BAKE_MAX_MINUTES: '300'
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: npm run bake:bunny -- --lods=2 --row-start=144 --row-end=191 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2 $FORCE_FLAG
+
+  nuit-5-rattrapage-final:
+    if: ${{ always() && !cancelled() && (inputs.stage == 'tout-auto-nuit' || inputs.stage == 'rattrapage-complet-hd') }}
+    needs: [nuit-4-bande-nord]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Passe de rattrapage finale (toute la Gironde 0..191 · tranche ${{ matrix.shard }}/10)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+          BAKE_MAX_MINUTES: '300'
+        run: npm run bake:bunny -- --lods=2 --row-start=0 --row-end=191 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2

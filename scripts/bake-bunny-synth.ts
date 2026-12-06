@@ -207,16 +207,23 @@ async function listBunnyDirectory(bunny: BunnyConfig, dirRel: string): Promise<S
   const url = `https://${bunny.host}/${bunny.zone}/${cleanDir ? `${cleanDir}/` : ''}`;
   const found = new Set<string>();
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      signal: AbortSignal.timeout(30_000),
-      headers: {
-        AccessKey: bunny.accessKey,
-        Accept: 'application/json',
+    const entries = await withRetry(
+      `Bunny LIST ${cleanDir || '/'}`,
+      async () => {
+        const res = await fetch(url, {
+          method: 'GET',
+          signal: AbortSignal.timeout(90_000),
+          headers: {
+            AccessKey: bunny.accessKey,
+            Accept: 'application/json',
+          },
+        });
+        if (res.status === 404) return [] as Array<{ ObjectName?: string; IsDirectory?: boolean; Length?: number }>;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as Array<{ ObjectName?: string; IsDirectory?: boolean; Length?: number }>;
       },
-    });
-    if (!res.ok) return found;
-    const entries = (await res.json()) as Array<{ ObjectName?: string; IsDirectory?: boolean; Length?: number }>;
+      3,
+    );
     if (Array.isArray(entries)) {
       for (const e of entries) {
         if (!e.IsDirectory && e.ObjectName && (e.Length ?? 0) > 0) {
@@ -225,7 +232,7 @@ async function listBunnyDirectory(bunny: BunnyConfig, dirRel: string): Promise<S
       }
     }
   } catch {
-    // Directory may not exist yet or timed out
+    // Directory may not exist yet or temporarily unreachable
   }
   return found;
 }
@@ -591,6 +598,66 @@ async function main() {
 
     const runStartedMs = Date.now();
     const maxRunMs = Number(process.env.BAKE_MAX_MINUTES || 0) > 0 ? Number(process.env.BAKE_MAX_MINUTES) * 60_000 : Infinity;
+    const failedJobs: BakeJob[] = [];
+
+    const processSingleJob = async (job: BakeJob, missingOrients: MapOrientation[]) => {
+      await withTileTimeout(
+        (async () => {
+          const raw = await loadRawTileInputs(job, cdnBase, bunny, remoteRawExisting, opts);
+          if (!raw) {
+            oceanSkipped++;
+            return;
+          }
+
+          const isCoastal = Boolean(raw.bathy) || raw.dsm.minMnt <= 2.5;
+          const albQuality = isCoastal ? 91 : 86;
+          const seamlessPadM = 1.8 * job.tileScale;
+
+          // Shared terrain/ortho/coastal prep is automatically cached across all 5 orientations inside synthesizeIgnVectorMultipass!
+          for (const orient of missingOrients) {
+            const bitmaps = synthesizeIgnVectorMultipass({
+              dsm: raw.dsm,
+              vectors: raw.vectors,
+              orthoImg: raw.orthoImg,
+              bathy: raw.bathy,
+              orientation: orient,
+              reliefScale: 1.35,
+              canvasSize: job.px,
+              globalMinMnt: GLOBAL_MIN_MNT,
+              globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+              seamlessPadM,
+            });
+
+            const [albBuf, nrmBuf, haoBuf] = await Promise.all([
+              encodeCanvasToWebp(bitmaps.albedo as AnyCanvas, albQuality),
+              encodeCanvasToWebp(bitmaps.normal as AnyCanvas, 84),
+              encodeCanvasToLosslessPng(bitmaps.heightAo as AnyCanvas),
+            ]);
+
+            const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
+            await Promise.all([
+              saveOutputFile(opts.outDir, rel.albedo, albBuf, 'image/webp', bunny, opts.upload),
+              saveOutputFile(opts.outDir, rel.normal, nrmBuf, 'image/webp', bunny, opts.upload),
+              saveOutputFile(opts.outDir, rel.heightAo, haoBuf, 'image/png', bunny, opts.upload),
+            ]);
+            uploadedBytes += albBuf.byteLength + nrmBuf.byteLength + haoBuf.byteLength;
+          }
+        })(),
+        150_000,
+        `LOD ${job.lod} (${job.centerE},${job.centerN})`,
+      );
+    };
+
+    const getMissingOrients = (job: BakeJob) =>
+      opts.orientations.filter((orient) => {
+        if (opts.force) return true;
+        const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
+        return !(
+          remoteSynthExisting.has(rel.albedo) &&
+          remoteSynthExisting.has(rel.normal) &&
+          remoteSynthExisting.has(rel.heightAo)
+        );
+      });
 
     const worker = async () => {
       while (true) {
@@ -599,17 +666,7 @@ async function main() {
         if (cur >= jobs.length) break;
         const job = jobs[cur];
 
-        // Determine which orientations are still missing for this tile
-        const missingOrients = opts.orientations.filter((orient) => {
-          if (opts.force) return true;
-          const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
-          return !(
-            remoteSynthExisting.has(rel.albedo) &&
-            remoteSynthExisting.has(rel.normal) &&
-            remoteSynthExisting.has(rel.heightAo)
-          );
-        });
-
+        const missingOrients = getMissingOrients(job);
         if (missingOrients.length === 0) {
           skipped++;
           done++;
@@ -617,55 +674,12 @@ async function main() {
         }
 
         try {
-          await withTileTimeout(
-            (async () => {
-              const raw = await loadRawTileInputs(job, cdnBase, bunny, remoteRawExisting, opts);
-              if (!raw) {
-                oceanSkipped++;
-                return;
-              }
-
-              const isCoastal = Boolean(raw.bathy) || raw.dsm.minMnt <= 2.5;
-              const albQuality = isCoastal ? 91 : 86;
-              const seamlessPadM = 1.8 * job.tileScale;
-
-              // Shared terrain/ortho/coastal prep is automatically cached across all 5 orientations inside synthesizeIgnVectorMultipass!
-              for (const orient of missingOrients) {
-                const bitmaps = synthesizeIgnVectorMultipass({
-                  dsm: raw.dsm,
-                  vectors: raw.vectors,
-                  orthoImg: raw.orthoImg,
-                  bathy: raw.bathy,
-                  orientation: orient,
-                  reliefScale: 1.35,
-                  canvasSize: job.px,
-                  globalMinMnt: GLOBAL_MIN_MNT,
-                  globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
-                  seamlessPadM,
-                });
-
-                const [albBuf, nrmBuf, haoBuf] = await Promise.all([
-                  encodeCanvasToWebp(bitmaps.albedo as AnyCanvas, albQuality),
-                  encodeCanvasToWebp(bitmaps.normal as AnyCanvas, 84),
-                  encodeCanvasToLosslessPng(bitmaps.heightAo as AnyCanvas),
-                ]);
-
-                const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
-                await Promise.all([
-                  saveOutputFile(opts.outDir, rel.albedo, albBuf, 'image/webp', bunny, opts.upload),
-                  saveOutputFile(opts.outDir, rel.normal, nrmBuf, 'image/webp', bunny, opts.upload),
-                  saveOutputFile(opts.outDir, rel.heightAo, haoBuf, 'image/png', bunny, opts.upload),
-                ]);
-                uploadedBytes += albBuf.byteLength + nrmBuf.byteLength + haoBuf.byteLength;
-              }
-            })(),
-            120_000,
-            `LOD ${job.lod} (${job.centerE},${job.centerN})`,
-          );
+          await processSingleJob(job, missingOrients);
         } catch (err) {
           errors++;
+          failedJobs.push(job);
           console.warn(
-            `  ⚠ Échec LOD ${job.lod} (${job.centerE},${job.centerN}):`,
+            `  ⚠ Échec LOD ${job.lod} (${job.centerE},${job.centerN}) [sera retenté en fin de tranche]:`,
             err instanceof Error ? err.message : String(err),
           );
         }
@@ -686,8 +700,29 @@ async function main() {
     };
 
     await Promise.all(Array.from({ length: Math.min(opts.concurrency, jobs.length) }, () => worker()));
+
+    // Calm sequential retry pass for any tiles that hit a transient IGN/Bunny timeout during the main burst
+    if (failedJobs.length > 0 && Date.now() - runStartedMs < maxRunMs) {
+      console.log(`  ↻ Rattrapage automatique de ${failedJobs.length} dalle(s) en erreur transitoire...`);
+      let recovered = 0;
+      for (const job of failedJobs) {
+        if (Date.now() - runStartedMs > maxRunMs) break;
+        await new Promise((r) => setTimeout(r, 800));
+        try {
+          await processSingleJob(job, opts.orientations);
+          recovered++;
+        } catch (err) {
+          console.warn(
+            `  ✗ Toujours en échec (${job.centerE},${job.centerN}):`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+      console.log(`  ✓ Rattrapage terminé : ${recovered}/${failedJobs.length} récupérée(s).`);
+    }
+
     if (Date.now() - runStartedMs > maxRunMs) {
-      console.log(`⏱ Budget temps atteint (${process.env.BAKE_MAX_MINUTES} min) — arrêt propre, relancez le workflow pour continuer exactement ici.`);
+      console.log(`⏱ Budget temps atteint (${process.env.BAKE_MAX_MINUTES} min) — arrêt propre, la suite reprendra exactement ici.`);
     }
   }
 
