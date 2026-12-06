@@ -56,11 +56,11 @@ jobs:
   bake-full-hd-band:
     if: ${{ startsWith(inputs.stage, 'etape-2-hd-bande-') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -73,7 +73,7 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Pré-générer la bande HD 512 m (tranche ${{ matrix.shard }}/10)
+      - name: Pré-générer la bande HD 512 m (tranche ${{ matrix.shard }}/16)
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
@@ -81,9 +81,10 @@ jobs:
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
           STAGE: ${{ inputs.stage }}
           SHARD: ${{ matrix.shard }}
+          BAKE_MAX_MINUTES: '290'
           FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
         run: |
-          # La grille HD 512 m Gironde compte 192 lignes (0 à 191), découpées en 4 bandes de 48 lignes × 10 runners parallèles
+          # La grille HD 512 m Gironde compte 192 lignes (0 à 191), découpées en 4 bandes de 48 lignes × 16 runners parallèles (~480 dalles/runner)
           if [ "$STAGE" = "etape-2-hd-bande-1-sud" ]; then
             ROW_START=0; ROW_END=47
           elif [ "$STAGE" = "etape-2-hd-bande-2-centre-sud" ]; then
@@ -93,4 +94,4 @@ jobs:
           else
             ROW_START=144; ROW_END=191
           fi
-          npm run bake:bunny -- --lods=2 --row-start="$ROW_START" --row-end="$ROW_END" --shard="$SHARD/10" --upload --upload-raw --concurrency=3 $FORCE_FLAG
+          npm run bake:bunny -- --lods=2 --row-start="$ROW_START" --row-end="$ROW_END" --shard="$SHARD/16" --upload --upload-raw --concurrency=3 $FORCE_FLAG

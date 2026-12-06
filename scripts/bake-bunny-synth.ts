@@ -209,6 +209,7 @@ async function listBunnyDirectory(bunny: BunnyConfig, dirRel: string): Promise<S
   try {
     const res = await fetch(url, {
       method: 'GET',
+      signal: AbortSignal.timeout(30_000),
       headers: {
         AccessKey: bunny.accessKey,
         Accept: 'application/json',
@@ -224,7 +225,7 @@ async function listBunnyDirectory(bunny: BunnyConfig, dirRel: string): Promise<S
       }
     }
   } catch {
-    // Directory may not exist yet
+    // Directory may not exist yet or timed out
   }
   return found;
 }
@@ -241,6 +242,7 @@ async function uploadToBunny(
   await withRetry(`Bunny PUT ${cleanRel}`, async () => {
     const res = await fetch(url, {
       method: 'PUT',
+      signal: AbortSignal.timeout(25_000),
       headers: {
         AccessKey: bunny.accessKey,
         'Content-Type': contentType,
@@ -254,7 +256,9 @@ async function uploadToBunny(
 async function fetchFromCdnBuffer(cdnBase: string, relPath: string): Promise<Buffer | null> {
   if (!cdnBase) return null;
   try {
-    const res = await fetch(`${cdnBase}/${relPath}`);
+    const res = await fetch(`${cdnBase}/${relPath}`, {
+      signal: AbortSignal.timeout(12_000),
+    });
     if (!res.ok) return null;
     const ab = await res.arrayBuffer();
     return ab.byteLength > 64 ? Buffer.from(ab) : null;
@@ -396,96 +400,101 @@ async function loadRawTileInputs(
     return null;
   }
 
-  // 2. Ortho JPG (CDN first -> live IGN fallback)
-  let orthoBuf = await fetchFromCdnBuffer(cdnBase, orthoRel);
-  if (!orthoBuf) {
-    try {
-      orthoBuf = await withRetry(`Ortho ${spanM} ${cE}_${cN}`, () =>
-        getIgnLidarOrthoBuffer({ centerE: cE, centerN: cN, spanM, px: orthoPx }),
-      );
-      if (opts.uploadRaw && bunny && orthoBuf && !rawExisting.has(orthoRel)) {
-        await uploadToBunny(bunny, orthoRel, orthoBuf, 'image/jpeg');
-      }
-    } catch {
-      orthoBuf = null;
-    }
-  }
-  let orthoImg: AnyOrthoImage | null = null;
-  if (orthoBuf && orthoBuf.byteLength > 1024) {
-    try {
-      orthoImg = (await loadImage(orthoBuf)) as unknown as AnyOrthoImage;
-    } catch {
-      orthoImg = null;
-    }
-  }
-
-  // 3. Bathy (when in coastal zone)
-  let bathy: DecodedBathyPack | null = null;
-  if (hasBathy) {
-    let bathyBuf = await fetchFromCdnBuffer(cdnBase, bathyRel);
-    if (!bathyBuf) {
-      try {
-        bathyBuf = await withRetry(`Bathy ${spanM} ${cE}_${cN}`, () =>
-          getShomLitto3dBathyPack({ centerE: cE, centerN: cN, spanM, size: bathySize }),
-        );
-        if (opts.uploadRaw && bunny && bathyBuf && !rawExisting.has(bathyRel)) {
-          await uploadToBunny(bunny, bathyRel, bathyBuf, 'application/octet-stream');
+  // Fetch ortho, bathy, and vectors/hydro IN PARALLEL (~2.5x faster per cold tile!)
+  const [orthoImg, bathy, vectors] = await Promise.all([
+    // 2. Ortho JPG (CDN first -> live IGN fallback)
+    (async (): Promise<AnyOrthoImage | null> => {
+      let orthoBuf = await fetchFromCdnBuffer(cdnBase, orthoRel);
+      if (!orthoBuf) {
+        try {
+          orthoBuf = await withRetry(`Ortho ${spanM} ${cE}_${cN}`, () =>
+            getIgnLidarOrthoBuffer({ centerE: cE, centerN: cN, spanM, px: orthoPx }),
+          );
+          if (opts.uploadRaw && bunny && orthoBuf && !rawExisting.has(orthoRel)) {
+            await uploadToBunny(bunny, orthoRel, orthoBuf, 'image/jpeg');
+          }
+        } catch {
+          orthoBuf = null;
         }
-      } catch {
-        bathyBuf = null;
       }
-    }
-    if (bathyBuf && bathyBuf.byteLength > 32) {
-      bathy = decodeShomBathyPack(bufferToArrayBuffer(bathyBuf));
-    }
-  }
-
-  // 4. Vectors (LOD 2) or Regional Hydro/Atlas (LOD 0/1)
-  let vectors: VectorLayerPackClient = EMPTY_VECTOR_PACK;
-  if (lod === 2) {
-    let vecBuf = await fetchFromCdnBuffer(cdnBase, vecRel);
-    if (!vecBuf) {
-      const vecObj = await withRetry(`Vectors ${cE}_${cN}`, () =>
-        getIgnLidarVectorLayersPack({ centerE: cE, centerN: cN, spanM: CANONICAL_HD_SPAN_M }),
-      );
-      vecBuf = Buffer.from(JSON.stringify(vecObj), 'utf-8');
-      if (opts.uploadRaw && bunny && !rawExisting.has(vecRel)) {
-        await uploadToBunny(bunny, vecRel, vecBuf, 'application/json');
-      }
-      vectors = vecObj as VectorLayerPackClient;
-    } else {
-      vectors = JSON.parse(vecBuf.toString('utf-8')) as VectorLayerPackClient;
-    }
-  } else {
-    let hydroBuf = await fetchFromCdnBuffer(cdnBase, hydroRel);
-    if (!hydroBuf) {
-      try {
-        const hydroObj = await withRetry(`Hydro ${spanM} ${cE}_${cN}`, () =>
-          getIgnHydroWaterPack({ centerE: cE, centerN: cN, spanM }),
-        );
-        hydroBuf = Buffer.from(JSON.stringify(hydroObj), 'utf-8');
-        if (opts.uploadRaw && bunny && !rawExisting.has(hydroRel)) {
-          await uploadToBunny(bunny, hydroRel, hydroBuf, 'application/json');
+      if (orthoBuf && orthoBuf.byteLength > 1024) {
+        try {
+          return (await loadImage(orthoBuf)) as unknown as AnyOrthoImage;
+        } catch {
+          return null;
         }
-        vectors = {
-          ...EMPTY_VECTOR_PACK,
-          waterPolygons: hydroObj.waterPolygons ?? [],
-          landCoverPolygons: hydroObj.landCoverPolygons ?? [],
-          regionalRoads: hydroObj.regionalRoads ?? [],
-        };
-      } catch {
-        vectors = EMPTY_VECTOR_PACK;
       }
-    } else {
+      return null;
+    })(),
+
+    // 3. Bathy (when in coastal zone)
+    (async (): Promise<DecodedBathyPack | null> => {
+      if (!hasBathy) return null;
+      let bathyBuf = await fetchFromCdnBuffer(cdnBase, bathyRel);
+      if (!bathyBuf) {
+        try {
+          bathyBuf = await withRetry(`Bathy ${spanM} ${cE}_${cN}`, () =>
+            getShomLitto3dBathyPack({ centerE: cE, centerN: cN, spanM, size: bathySize }),
+          );
+          if (opts.uploadRaw && bunny && bathyBuf && !rawExisting.has(bathyRel)) {
+            await uploadToBunny(bunny, bathyRel, bathyBuf, 'application/octet-stream');
+          }
+        } catch {
+          bathyBuf = null;
+        }
+      }
+      if (bathyBuf && bathyBuf.byteLength > 32) {
+        return decodeShomBathyPack(bufferToArrayBuffer(bathyBuf));
+      }
+      return null;
+    })(),
+
+    // 4. Vectors (LOD 2) or Regional Hydro/Atlas (LOD 0/1)
+    (async (): Promise<VectorLayerPackClient> => {
+      if (lod === 2) {
+        let vecBuf = await fetchFromCdnBuffer(cdnBase, vecRel);
+        if (!vecBuf) {
+          const vecObj = await withRetry(`Vectors ${cE}_${cN}`, () =>
+            getIgnLidarVectorLayersPack({ centerE: cE, centerN: cN, spanM: CANONICAL_HD_SPAN_M }),
+          );
+          vecBuf = Buffer.from(JSON.stringify(vecObj), 'utf-8');
+          if (opts.uploadRaw && bunny && !rawExisting.has(vecRel)) {
+            await uploadToBunny(bunny, vecRel, vecBuf, 'application/json');
+          }
+          return vecObj as VectorLayerPackClient;
+        }
+        return JSON.parse(vecBuf.toString('utf-8')) as VectorLayerPackClient;
+      }
+
+      let hydroBuf = await fetchFromCdnBuffer(cdnBase, hydroRel);
+      if (!hydroBuf) {
+        try {
+          const hydroObj = await withRetry(`Hydro ${spanM} ${cE}_${cN}`, () =>
+            getIgnHydroWaterPack({ centerE: cE, centerN: cN, spanM }),
+          );
+          hydroBuf = Buffer.from(JSON.stringify(hydroObj), 'utf-8');
+          if (opts.uploadRaw && bunny && !rawExisting.has(hydroRel)) {
+            await uploadToBunny(bunny, hydroRel, hydroBuf, 'application/json');
+          }
+          return {
+            ...EMPTY_VECTOR_PACK,
+            waterPolygons: hydroObj.waterPolygons ?? [],
+            landCoverPolygons: hydroObj.landCoverPolygons ?? [],
+            regionalRoads: hydroObj.regionalRoads ?? [],
+          };
+        } catch {
+          return EMPTY_VECTOR_PACK;
+        }
+      }
       const hydroObj = JSON.parse(hydroBuf.toString('utf-8')) as Partial<VectorLayerPackClient>;
-      vectors = {
+      return {
         ...EMPTY_VECTOR_PACK,
         waterPolygons: hydroObj.waterPolygons ?? [],
         landCoverPolygons: hydroObj.landCoverPolygons ?? [],
         regionalRoads: hydroObj.regionalRoads ?? [],
       };
-    }
-  }
+    })(),
+  ]);
 
   if (opts.skipDeepOcean && lod === 2 && isPureDeepOceanTile(dsm, vectors, bathy)) {
     return null;
@@ -565,8 +574,27 @@ async function main() {
     let uploadedBytes = 0;
     const t0 = Date.now();
 
+    const withTileTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`Timeout (${ms / 1000}s) sur ${label}`)), ms);
+        p.then(
+          (v) => {
+            clearTimeout(t);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(t);
+            reject(e);
+          },
+        );
+      });
+
+    const runStartedMs = Date.now();
+    const maxRunMs = Number(process.env.BAKE_MAX_MINUTES || 0) > 0 ? Number(process.env.BAKE_MAX_MINUTES) * 60_000 : Infinity;
+
     const worker = async () => {
       while (true) {
+        if (Date.now() - runStartedMs > maxRunMs) break;
         const cur = nextIdx++;
         if (cur >= jobs.length) break;
         const job = jobs[cur];
@@ -589,46 +617,51 @@ async function main() {
         }
 
         try {
-          const raw = await loadRawTileInputs(job, cdnBase, bunny, remoteRawExisting, opts);
-          if (!raw) {
-            oceanSkipped++;
-            done++;
-            continue;
-          }
+          await withTileTimeout(
+            (async () => {
+              const raw = await loadRawTileInputs(job, cdnBase, bunny, remoteRawExisting, opts);
+              if (!raw) {
+                oceanSkipped++;
+                return;
+              }
 
-          const isCoastal = Boolean(raw.bathy) || raw.dsm.minMnt <= 2.5;
-          const albQuality = isCoastal ? 91 : 86;
-          const seamlessPadM = 1.8 * job.tileScale;
+              const isCoastal = Boolean(raw.bathy) || raw.dsm.minMnt <= 2.5;
+              const albQuality = isCoastal ? 91 : 86;
+              const seamlessPadM = 1.8 * job.tileScale;
 
-          // Shared terrain/ortho/coastal prep is automatically cached across all 5 orientations inside synthesizeIgnVectorMultipass!
-          for (const orient of missingOrients) {
-            const bitmaps = synthesizeIgnVectorMultipass({
-              dsm: raw.dsm,
-              vectors: raw.vectors,
-              orthoImg: raw.orthoImg,
-              bathy: raw.bathy,
-              orientation: orient,
-              reliefScale: 1.35,
-              canvasSize: job.px,
-              globalMinMnt: GLOBAL_MIN_MNT,
-              globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
-              seamlessPadM,
-            });
+              // Shared terrain/ortho/coastal prep is automatically cached across all 5 orientations inside synthesizeIgnVectorMultipass!
+              for (const orient of missingOrients) {
+                const bitmaps = synthesizeIgnVectorMultipass({
+                  dsm: raw.dsm,
+                  vectors: raw.vectors,
+                  orthoImg: raw.orthoImg,
+                  bathy: raw.bathy,
+                  orientation: orient,
+                  reliefScale: 1.35,
+                  canvasSize: job.px,
+                  globalMinMnt: GLOBAL_MIN_MNT,
+                  globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+                  seamlessPadM,
+                });
 
-            const [albBuf, nrmBuf, haoBuf] = await Promise.all([
-              encodeCanvasToWebp(bitmaps.albedo as AnyCanvas, albQuality),
-              encodeCanvasToWebp(bitmaps.normal as AnyCanvas, 84),
-              encodeCanvasToLosslessPng(bitmaps.heightAo as AnyCanvas),
-            ]);
+                const [albBuf, nrmBuf, haoBuf] = await Promise.all([
+                  encodeCanvasToWebp(bitmaps.albedo as AnyCanvas, albQuality),
+                  encodeCanvasToWebp(bitmaps.normal as AnyCanvas, 84),
+                  encodeCanvasToLosslessPng(bitmaps.heightAo as AnyCanvas),
+                ]);
 
-            const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
-            await Promise.all([
-              saveOutputFile(opts.outDir, rel.albedo, albBuf, 'image/webp', bunny, opts.upload),
-              saveOutputFile(opts.outDir, rel.normal, nrmBuf, 'image/webp', bunny, opts.upload),
-              saveOutputFile(opts.outDir, rel.heightAo, haoBuf, 'image/png', bunny, opts.upload),
-            ]);
-            uploadedBytes += albBuf.byteLength + nrmBuf.byteLength + haoBuf.byteLength;
-          }
+                const rel = buildPrebakedSynthRelPaths(job.spanM, orient, job.px, job.centerE, job.centerN);
+                await Promise.all([
+                  saveOutputFile(opts.outDir, rel.albedo, albBuf, 'image/webp', bunny, opts.upload),
+                  saveOutputFile(opts.outDir, rel.normal, nrmBuf, 'image/webp', bunny, opts.upload),
+                  saveOutputFile(opts.outDir, rel.heightAo, haoBuf, 'image/png', bunny, opts.upload),
+                ]);
+                uploadedBytes += albBuf.byteLength + nrmBuf.byteLength + haoBuf.byteLength;
+              }
+            })(),
+            120_000,
+            `LOD ${job.lod} (${job.centerE},${job.centerN})`,
+          );
         } catch (err) {
           errors++;
           console.warn(
@@ -638,18 +671,24 @@ async function main() {
         }
 
         done++;
-        if (done % 10 === 0 || done === jobs.length) {
+        if (done % 5 === 0 || done === jobs.length) {
           const elapsedSec = Math.max(1, (Date.now() - t0) / 1000);
           const pct = ((done / jobs.length) * 100).toFixed(1);
           const mb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+          const processedActive = Math.max(1, done - skipped);
+          const remaining = Math.max(0, jobs.length - done);
+          const etaMin = ((elapsedSec / processedActive) * remaining / 60).toFixed(0);
           console.log(
-            `  [${pct}%] ${done}/${jobs.length} dalles · ${skipped} déjà prêtes · ${oceanSkipped} haute mer · ${errors} erreurs · ${mb} Mo · ${elapsedSec.toFixed(0)}s`,
+            `  [${pct}%] ${done}/${jobs.length} dalles · ${skipped} déjà prêtes · ${oceanSkipped} haute mer · ${errors} err · ${mb} Mo · ${elapsedSec.toFixed(0)}s (reste ~${etaMin} min)`,
           );
         }
       }
     };
 
     await Promise.all(Array.from({ length: Math.min(opts.concurrency, jobs.length) }, () => worker()));
+    if (Date.now() - runStartedMs > maxRunMs) {
+      console.log(`⏱ Budget temps atteint (${process.env.BAKE_MAX_MINUTES} min) — arrêt propre, relancez le workflow pour continuer exactement ici.`);
+    }
   }
 
   console.log('\n✅ Pré-génération terminée !');
