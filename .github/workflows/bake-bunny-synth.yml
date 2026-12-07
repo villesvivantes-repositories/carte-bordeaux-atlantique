@@ -16,6 +16,7 @@ on:
           - etape-2-hd-bande-3-centre-nord
           - etape-2-hd-bande-4-nord
           - rattrapage-complet-hd
+          - recalculer-ponts-bordeaux
       force:
         description: 'Recalculer même les dalles déjà en ligne'
         required: false
@@ -170,3 +171,26 @@ jobs:
           VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
           BAKE_MAX_MINUTES: '300'
         run: npm run bake:bunny -- --lods=2 --row-start=0 --row-end=191 --shard="${{ matrix.shard }}/10" --upload --upload-raw --concurrency=2
+
+  recalculer-ponts-bordeaux:
+    if: ${{ inputs.stage == 'recalculer-ponts-bordeaux' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Recalculer les dalles HD des ponts de Bordeaux (Aquitaine, Chaban, Pierre, Mitterrand · tranche ${{ matrix.shard }}/4)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          VITE_TILE_CDN_BASE: https://bordeaux-atlantique.b-cdn.net
+        run: npm run bake:bunny -- --lods=2 --row-start=70 --row-end=89 --col-start=128 --col-end=135 --shard="${{ matrix.shard }}/4" --upload --upload-raw --concurrency=3 --force
+

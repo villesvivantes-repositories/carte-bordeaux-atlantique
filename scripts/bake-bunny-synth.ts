@@ -65,6 +65,8 @@ interface CliOptions {
   shardCount: number;
   rowStart: number | null;
   rowEnd: number | null;
+  colStart: number | null;
+  colEnd: number | null;
   concurrency: number;
   upload: boolean;
   uploadRaw: boolean;
@@ -140,6 +142,10 @@ Options:
   const rowEndRaw = getVal('--row-end=');
   const rowStart = rowStartRaw !== undefined ? Number(rowStartRaw) : null;
   const rowEnd = rowEndRaw !== undefined ? Number(rowEndRaw) : null;
+  const colStartRaw = getVal('--col-start=');
+  const colEndRaw = getVal('--col-end=');
+  const colStart = colStartRaw !== undefined ? Number(colStartRaw) : null;
+  const colEnd = colEndRaw !== undefined ? Number(colEndRaw) : null;
   const limitRaw = getVal('--limit=');
   const limit = limitRaw !== undefined ? Math.max(1, Number(limitRaw)) : null;
 
@@ -154,6 +160,8 @@ Options:
     shardCount,
     rowStart: rowStart !== null && Number.isFinite(rowStart) ? rowStart : null,
     rowEnd: rowEnd !== null && Number.isFinite(rowEnd) ? rowEnd : null,
+    colStart: colStart !== null && Number.isFinite(colStart) ? colStart : null,
+    colEnd: colEnd !== null && Number.isFinite(colEnd) ? colEnd : null,
     concurrency,
     upload: args.has('--upload'),
     uploadRaw: args.has('--upload-raw'),
@@ -286,10 +294,12 @@ function buildJobsForLod(lod: 0 | 1 | 2, opts: CliOptions): BakeJob[] {
   const rows = Math.round(GIRONDE_BOUNDS.spanN / spanM);
   const rStart = lod === 2 && opts.rowStart !== null ? Math.max(0, opts.rowStart) : 0;
   const rEnd = lod === 2 && opts.rowEnd !== null ? Math.min(rows - 1, opts.rowEnd) : rows - 1;
+  const cStart = lod === 2 && opts.colStart !== null ? Math.max(0, opts.colStart) : 0;
+  const cEnd = lod === 2 && opts.colEnd !== null ? Math.min(cols - 1, opts.colEnd) : cols - 1;
 
   const jobs: BakeJob[] = [];
   for (let iy = rStart; iy <= rEnd; iy++) {
-    for (let ix = 0; ix < cols; ix++) {
+    for (let ix = cStart; ix <= cEnd; ix++) {
       jobs.push({
         lod,
         spanM,

@@ -436,7 +436,7 @@ export function createMultipassPainterlyMaterial(
         bool isWaterSurf = (uPackVersion < 0.5 && isSubmergedWater > 0.5);
 
         float grazingT = smoothstep(0.58, 0.08, uSunDir.y);
-        float reachCap = uTransparentBg > 0.5 ? 0.044 : 0.45;
+        float reachCap = uTransparentBg > 0.5 ? (isWaterSurf ? 0.088 : 0.044) : 0.45;
         float maxUvDist = clamp(1.0 / slope, 0.020, reachCap);
 
         float refTexel = uTransparentBg > 0.5 ? max(uTexelSize.x, 1.0 / 1536.0) : uTexelSize.x;

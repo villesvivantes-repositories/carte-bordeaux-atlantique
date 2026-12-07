@@ -729,7 +729,7 @@ function makePassTexture(
   return tex;
 }
 
-const SYNTH_IDB_VERSION = 's4';
+const SYNTH_IDB_VERSION = 's5';
 
 // Dev-only studio calibration tool (IA + Panoramax): active in AI Studio / local dev, stripped from public GitHub Pages builds.
 const ENABLE_DEV_STUDIO_TOOLS =

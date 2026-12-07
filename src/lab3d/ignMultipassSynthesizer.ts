@@ -6136,11 +6136,48 @@ export function synthesizeIgnVectorMultipass(params: {
       }
     };
 
+    const deckNormal = encodeNormalRgb(0, 1, 0);
+    const flankNormal = encodeNormalRgb(midSt.nx * visSide, 0.08, midSt.nz * visSide);
+
+    const fillVerticalHeightQuad3D = (
+      pBot0: [number, number, number],
+      pBot1: [number, number, number],
+      pTop1: [number, number, number],
+      pTop0: [number, number, number],
+      refGroundY: number,
+      aoBot = 212,
+      aoTop = 234,
+    ) => {
+      const s0 = proj(pBot0[0], pBot0[1], pBot0[2]);
+      const s1 = proj(pBot1[0], pBot1[1], pBot1[2]);
+      const s2 = proj(pTop1[0], pTop1[1], pTop1[2]);
+      const s3 = proj(pTop0[0], pTop0[1], pTop0[2]);
+      const hBot = encodeShadowHByte(refGroundY, Math.max(0.2, (pBot0[1] + pBot1[1]) * 0.5 - refGroundY), 2);
+      const hTop = encodeShadowHByte(refGroundY, Math.max(0.4, (pTop0[1] + pTop1[1]) * 0.5 - refGroundY), 4);
+      const grad = hCtx.createLinearGradient(
+        (s0[0] + s1[0]) * 0.5,
+        (s0[1] + s1[1]) * 0.5,
+        (s2[0] + s3[0]) * 0.5,
+        (s2[1] + s3[1]) * 0.5,
+      );
+      grad.addColorStop(0, `rgb(${hBot},${aoBot},128)`);
+      grad.addColorStop(1, `rgb(${hTop},${aoTop},128)`);
+      hCtx.beginPath();
+      hCtx.moveTo(s0[0], s0[1]);
+      hCtx.lineTo(s1[0], s1[1]);
+      hCtx.lineTo(s2[0], s2[1]);
+      hCtx.lineTo(s3[0], s3[1]);
+      hCtx.closePath();
+      hCtx.fillStyle = grad;
+      hCtx.fill();
+    };
+
     // 8a. Bridge Piers (with pointed triangular cutwaters on Pont de Pierre & masonry bridges!)
     const sortedPiers = [...br.piers].sort((a, b) => depthOf(b.x, b.z) - depthOf(a.x, a.z));
     for (const p of sortedPiers) {
       const ht = p.thickM * 0.5;
       const pw = p.halfW;
+      const pierGroundY = p.botY + 1.4;
       const fx0 = p.x + p.nx * visSide * pw - p.tx * ht;
       const fz0 = p.z + p.nz * visSide * pw - p.tz * ht;
       const fx1 = p.x + p.nx * visSide * pw + p.tx * ht;
@@ -6166,14 +6203,34 @@ export function synthesizeIgnVectorMultipass(params: {
       const sz0 = sideSign > 0 ? fz1 : fz0;
       const sx1 = sideSign > 0 ? bx1 : bx0;
       const sz1 = sideSign > 0 ? bz1 : bz0;
+      const pierSideNormal = encodeNormalRgb(p.tx * sideSign, 0.05, p.tz * sideSign);
+      const pierFrontNormal = encodeNormalRgb(p.nx * visSide, 0.06, p.nz * visSide);
+
       fillQuad3D(
         aCtx,
-        [sx0, p.botY + 1.4, sz0],
-        [sx1, p.botY + 1.4, sz1],
+        [sx0, pierGroundY, sz0],
+        [sx1, pierGroundY, sz1],
         [sx1, p.topY, sz1],
         [sx0, p.topY, sz0],
         pierColDark,
         'rgba(48, 38, 32, 0.55)',
+      );
+      fillQuad3D(
+        nCtx,
+        [sx0, pierGroundY, sz0],
+        [sx1, pierGroundY, sz1],
+        [sx1, p.topY, sz1],
+        [sx0, p.topY, sz0],
+        pierSideNormal,
+      );
+      fillVerticalHeightQuad3D(
+        [sx0, pierGroundY, sz0],
+        [sx1, pierGroundY, sz1],
+        [sx1, p.topY, sz1],
+        [sx0, p.topY, sz0],
+        pierGroundY,
+        204,
+        226,
       );
 
       if (p.pointedCutwater) {
@@ -6181,34 +6238,42 @@ export function synthesizeIgnVectorMultipass(params: {
         const tipX = p.x + p.nx * visSide * (pw + 2.8);
         const tipZ = p.z + p.nz * visSide * (pw + 2.8);
         const capY = Math.min(p.topY, p.botY + 1.5 + (p.topY - (p.botY + 1.5)) * 0.78);
+        const cutN1 = encodeNormalRgb(p.nx * visSide * 0.72 - p.tx * 0.68, 0.08, p.nz * visSide * 0.72 - p.tz * 0.68);
+        const cutN2 = encodeNormalRgb(p.nx * visSide * 0.72 + p.tx * 0.68, 0.08, p.nz * visSide * 0.72 + p.tz * 0.68);
         fillQuad3D(
           aCtx,
-          [fx0, p.botY + 1.4, fz0],
-          [tipX, p.botY + 1.4, tipZ],
+          [fx0, pierGroundY, fz0],
+          [tipX, pierGroundY, tipZ],
           [tipX, capY, tipZ],
           [fx0, capY, fz0],
           pierColLight,
           'rgba(48, 38, 32, 0.55)',
         );
+        fillQuad3D(nCtx, [fx0, pierGroundY, fz0], [tipX, pierGroundY, tipZ], [tipX, capY, tipZ], [fx0, capY, fz0], cutN1);
+        fillVerticalHeightQuad3D([fx0, pierGroundY, fz0], [tipX, pierGroundY, tipZ], [tipX, capY, tipZ], [fx0, capY, fz0], pierGroundY);
         fillQuad3D(
           aCtx,
-          [tipX, p.botY + 1.4, tipZ],
-          [fx1, p.botY + 1.4, fz1],
+          [tipX, pierGroundY, tipZ],
+          [fx1, pierGroundY, fz1],
           [fx1, capY, fz1],
           [tipX, capY, tipZ],
           pierColDark,
           'rgba(48, 38, 32, 0.55)',
         );
+        fillQuad3D(nCtx, [tipX, pierGroundY, tipZ], [fx1, pierGroundY, fz1], [fx1, capY, fz1], [tipX, capY, tipZ], cutN2);
+        fillVerticalHeightQuad3D([tipX, pierGroundY, tipZ], [fx1, pierGroundY, fz1], [fx1, capY, fz1], [tipX, capY, tipZ], pierGroundY);
       } else {
         fillQuad3D(
           aCtx,
-          [fx0, p.botY + 1.4, fz0],
-          [fx1, p.botY + 1.4, fz1],
+          [fx0, pierGroundY, fz0],
+          [fx1, pierGroundY, fz1],
           [fx1, p.topY, fz1],
           [fx0, p.topY, fz0],
           pierColLight,
           'rgba(48, 38, 32, 0.55)',
         );
+        fillQuad3D(nCtx, [fx0, pierGroundY, fz0], [fx1, pierGroundY, fz1], [fx1, p.topY, fz1], [fx0, p.topY, fz0], pierFrontNormal);
+        fillVerticalHeightQuad3D([fx0, pierGroundY, fz0], [fx1, pierGroundY, fz1], [fx1, p.topY, fz1], [fx0, p.topY, fz0], pierGroundY);
       }
     }
 
@@ -6234,24 +6299,101 @@ export function synthesizeIgnVectorMultipass(params: {
           archPtsTop.push(proj(ax, topY, az));
           archPtsBot.push(proj(ax, botY, az));
         }
-        aCtx.beginPath();
-        archPtsTop.forEach(([sx, sy], k) => (k === 0 ? aCtx.moveTo(sx, sy) : aCtx.lineTo(sx, sy)));
-        for (let k = archPtsBot.length - 1; k >= 0; k--) {
-          aCtx.lineTo(archPtsBot[k][0], archPtsBot[k][1]);
-        }
-        aCtx.closePath();
+        const traceArch = (ctx: AnyCanvas2D) => {
+          ctx.beginPath();
+          archPtsTop.forEach(([sx, sy], k) => (k === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy)));
+          for (let k = archPtsBot.length - 1; k >= 0; k--) {
+            ctx.lineTo(archPtsBot[k][0], archPtsBot[k][1]);
+          }
+          ctx.closePath();
+        };
+        traceArch(aCtx);
         aCtx.fillStyle = girderCol;
         aCtx.fill();
         aCtx.strokeStyle = 'rgba(54, 42, 34, 0.62)';
         aCtx.lineWidth = Math.max(0.6, INK_HAIR);
         aCtx.stroke();
+
+        traceArch(nCtx);
+        nCtx.fillStyle = flankNormal;
+        nCtx.fill();
+
+        const archGroundY = (pA.botY + pB.botY) * 0.5 + 1.4;
+        const archTopY = (pA.topY + pB.topY) * 0.5 + thick * 0.65;
+        const hArchBot = encodeShadowHByte(archGroundY, Math.max(0.5, springY - archGroundY), 2);
+        const hArchTop = encodeShadowHByte(archGroundY, Math.max(1.0, archTopY - archGroundY), 4);
+        const midIdx = Math.floor(archSteps * 0.5);
+        const aGrad = hCtx.createLinearGradient(
+          archPtsBot[midIdx][0],
+          archPtsBot[midIdx][1],
+          archPtsTop[midIdx][0],
+          archPtsTop[midIdx][1],
+        );
+        aGrad.addColorStop(0, `rgb(${hArchBot},216,128)`);
+        aGrad.addColorStop(1, `rgb(${hArchTop},234,128)`);
+        traceArch(hCtx);
+        hCtx.fillStyle = aGrad;
+        hCtx.fill();
       }
     }
 
-    // 8c. Elevated Box-Girder Side Fascia + Elevated Roadway Deck + Guardrails + Real Heightmap Shadows!
-    const deckNormal = encodeNormalRgb(0, 1, 0);
-    const flankNormal = encodeNormalRgb(midSt.nx * visSide, 0.08, midSt.nz * visSide);
+    // Helper to draw a single H-pylon or Chaban-Delmas tower leg (allows exact depth-sorting: back leg behind deck, front leg in front!)
+    const drawPylonLeg = (py: BridgeSpan3D['pylons'][number], sideSign: -1 | 1) => {
+      const lx = py.x + py.nx * sideSign * py.halfW;
+      const lz = py.z + py.nz * sideSign * py.halfW;
+      const pyGroundY = py.botY + 1.5;
+      const pyNormal = encodeNormalRgb(py.nx * visSide, 0.08, py.nz * visSide);
 
+      if (py.kind === 'aquitaine_h') {
+        // Concrete base pier from water up to deck, plus tapered steel H-leg above deck
+        const legW = 3.0;
+        const b0p: [number, number, number] = [lx - py.tx * legW * 0.56, pyGroundY, lz - py.tz * legW * 0.56];
+        const b1p: [number, number, number] = [lx + py.tx * legW * 0.56, pyGroundY, lz + py.tz * legW * 0.56];
+        const m1p: [number, number, number] = [lx + py.tx * legW * 0.44, py.deckY, lz + py.tz * legW * 0.44];
+        const m0p: [number, number, number] = [lx - py.tx * legW * 0.44, py.deckY, lz - py.tz * legW * 0.44];
+        const t1p: [number, number, number] = [lx + py.tx * legW * 0.30, py.topY, lz + py.tz * legW * 0.30];
+        const t0p: [number, number, number] = [lx - py.tx * legW * 0.30, py.topY, lz - py.tz * legW * 0.30];
+
+        fillQuad3D(aCtx, b0p, b1p, m1p, m0p, '#c8c4bc', '#3c4652', Math.max(0.75, INK_HAIR));
+        fillQuad3D(nCtx, b0p, b1p, m1p, m0p, pyNormal);
+        fillVerticalHeightQuad3D(b0p, b1p, m1p, m0p, pyGroundY, 212, 232);
+
+        fillQuad3D(aCtx, m0p, m1p, t1p, t0p, '#d6dce2', '#3c4652', Math.max(0.8, INK_HAIR));
+        fillQuad3D(nCtx, m0p, m1p, t1p, t0p, pyNormal);
+        fillVerticalHeightQuad3D(m0p, m1p, t1p, t0p, pyGroundY, 232, 246);
+      } else if (py.kind === 'chaban_twin') {
+        const rBot = 3.1;
+        const rTop = 1.6;
+        const b0p: [number, number, number] = [lx - py.tx * rBot, pyGroundY, lz - py.tz * rBot];
+        const b1p: [number, number, number] = [lx + py.tx * rBot, pyGroundY, lz + py.tz * rBot];
+        const t1p: [number, number, number] = [lx + py.tx * rTop, py.topY, lz + py.tz * rTop];
+        const t0p: [number, number, number] = [lx - py.tx * rTop, py.topY, lz - py.tz * rTop];
+
+        fillQuad3D(aCtx, b0p, b1p, t1p, t0p, '#f2f4f7', '#4a5562', Math.max(0.8, INK_HAIR));
+        fillQuad3D(nCtx, b0p, b1p, t1p, t0p, pyNormal);
+        fillVerticalHeightQuad3D(b0p, b1p, t1p, t0p, pyGroundY, 216, 246);
+
+        // Turquoise luminous LED/navigation ring near top of tower
+        const ringY = py.topY - 7.5;
+        const rA = proj(lx - py.tx * 1.9, ringY, lz - py.tz * 1.9);
+        const rB = proj(lx + py.tx * 1.9, ringY, lz + py.tz * 1.9);
+        aCtx.strokeStyle = '#26a69a';
+        aCtx.lineWidth = Math.max(1.5, scale * 0.9);
+        aCtx.beginPath();
+        aCtx.moveTo(rA[0], rA[1]);
+        aCtx.lineTo(rB[0], rB[1]);
+        aCtx.stroke();
+      }
+    };
+
+    // Draw FAR pylon legs (-visSide) BEFORE the deck so the deck naturally occludes their base!
+    const farSide = (visSide > 0 ? -1 : 1) as -1 | 1;
+    const nearSide = (visSide > 0 ? 1 : -1) as -1 | 1;
+    for (const py of br.pylons) {
+      drawPylonLeg(py, farSide);
+    }
+
+    // 8c. Elevated Box-Girder Side Fascia + Elevated Roadway Deck + Guardrails + Real Heightmap Shadows!
     for (let i = 0; i < sts.length - 1; i++) {
       const a = sts[i];
       const b = sts[i + 1];
@@ -6259,6 +6401,7 @@ export function synthesizeIgnVectorMultipass(params: {
       const aR: [number, number, number] = [a.x + a.nx * hw, a.deckY, a.z + a.nz * hw];
       const bR: [number, number, number] = [b.x + b.nx * hw, b.deckY, b.z + b.nz * hw];
       const bL: [number, number, number] = [b.x - b.nx * hw, b.deckY, b.z - b.nz * hw];
+      const segGroundY = (a.groundY + b.groundY) * 0.5;
 
       // Camera-facing vertical girder fascia wall
       const fa0: [number, number, number] = visSide > 0 ? aR : aL;
@@ -6280,6 +6423,15 @@ export function synthesizeIgnVectorMultipass(params: {
         [fa0[0], a.deckY + 0.35, fa0[2]],
         flankNormal,
       );
+      fillVerticalHeightQuad3D(
+        [fa0[0], a.deckY - thick, fa0[2]],
+        [fb0[0], b.deckY - thick, fb0[2]],
+        [fb0[0], b.deckY + 0.35, fb0[2]],
+        [fa0[0], a.deckY + 0.35, fa0[2]],
+        segGroundY,
+        220,
+        240,
+      );
 
       // Top elevated roadway deck (sidewalks + asphalt)
       fillQuad3D(aCtx, aL, aR, bR, bL, parapetCol);
@@ -6291,14 +6443,37 @@ export function synthesizeIgnVectorMultipass(params: {
       fillQuad3D(aCtx, rAL, rAR, rBR, rBL, roadCol);
       fillQuad3D(nCtx, aL, aR, bR, bL, deckNormal);
 
-      // Write REAL elevated bridge altitude into heightmap so WebGL solar raymarching casts true shadow onto Garonne!
-      const deckHByte = encodeShadowHByte((a.deckY + b.deckY) * 0.5, 0.5, 4);
+      // Write TRUE 1:1 elevated bridge height above ground/water into heightmap so WebGL solar raymarching casts true shadow onto Garonne!
+      const avgDeckY = (a.deckY + b.deckY) * 0.5;
+      const deckHByte = encodeShadowHByte(segGroundY, Math.max(0.5, avgDeckY - segGroundY), 4);
       fillQuad3D(hCtx, aL, aR, bR, bL, `rgb(${deckHByte},248,0)`);
 
-      // Centerline lane dashes & outer parapets
-      const cA = proj(a.x, a.deckY + 0.06, a.z);
-      const cB = proj(b.x, b.deckY + 0.06, b.z);
-      if (i % 2 === 0 && br.widthM >= 7.5) {
+      // Lane markings: continuous central barrier + twin lane dashes on wide motorway decks, else centerline dashes
+      const dashParity = Math.floor(a.distM / 10) % 2 === 0;
+      if (br.widthM >= 18 && !isStone) {
+        const mA = proj(a.x, a.deckY + 0.08, a.z);
+        const mB = proj(b.x, b.deckY + 0.08, b.z);
+        aCtx.strokeStyle = 'rgba(224, 228, 232, 0.78)';
+        aCtx.lineWidth = Math.max(0.9, scale * 0.24);
+        aCtx.beginPath();
+        aCtx.moveTo(mA[0], mA[1]);
+        aCtx.lineTo(mB[0], mB[1]);
+        aCtx.stroke();
+        if (dashParity) {
+          for (const laneOff of [-roadW * 0.5, roadW * 0.5]) {
+            const lA = proj(a.x + a.nx * laneOff, a.deckY + 0.07, a.z + a.nz * laneOff);
+            const lB = proj(b.x + b.nx * laneOff, b.deckY + 0.07, b.z + b.nz * laneOff);
+            aCtx.strokeStyle = 'rgba(250, 246, 236, 0.62)';
+            aCtx.lineWidth = Math.max(0.55, scale * 0.13);
+            aCtx.beginPath();
+            aCtx.moveTo(lA[0], lA[1]);
+            aCtx.lineTo(lB[0], lB[1]);
+            aCtx.stroke();
+          }
+        }
+      } else if (dashParity && br.widthM >= 7.5) {
+        const cA = proj(a.x, a.deckY + 0.06, a.z);
+        const cB = proj(b.x, b.deckY + 0.06, b.z);
         aCtx.strokeStyle = 'rgba(250, 246, 236, 0.72)';
         aCtx.lineWidth = Math.max(0.7, scale * 0.16);
         aCtx.beginPath();
@@ -6306,6 +6481,7 @@ export function synthesizeIgnVectorMultipass(params: {
         aCtx.lineTo(cB[0], cB[1]);
         aCtx.stroke();
       }
+
       for (const s of [-1, 1]) {
         const gA = proj(a.x + a.nx * s * hw, a.deckY + 0.95, a.z + a.nz * s * hw);
         const gB = proj(b.x + b.nx * s * hw, b.deckY + 0.95, b.z + b.nz * s * hw);
@@ -6318,7 +6494,8 @@ export function synthesizeIgnVectorMultipass(params: {
       }
     }
 
-    // 8d. Monumental Superstructures: Suspension Cables + Hangers + H-Pylons (Pont d'Aquitaine) & Lift Towers (Chaban-Delmas)
+    // 8d. Monumental Superstructures: Suspension Cables + Hangers + Front Pylon Legs + Portal Cross-Beams
+    const refRiverGroundY = midSt.groundY;
     for (const cab of br.cables) {
       if (cab.pts.length < 2) continue;
       aCtx.beginPath();
@@ -6327,46 +6504,52 @@ export function synthesizeIgnVectorMultipass(params: {
         if (k === 0) aCtx.moveTo(sx, sy);
         else aCtx.lineTo(sx, sy);
       });
-      aCtx.strokeStyle = cab.kind === 'main' ? '#46525e' : 'rgba(72, 82, 92, 0.56)';
+      aCtx.strokeStyle = cab.kind === 'main' ? '#46525e' : 'rgba(72, 82, 92, 0.48)';
       aCtx.lineWidth =
         cab.kind === 'main'
           ? Math.max(1.4, scale * 0.52)
-          : Math.max(0.55, scale * 0.16);
+          : Math.max(0.5, scale * 0.14);
       aCtx.stroke();
+
+      // Encode main suspension cables into heightmap so they cast fine aerial shadows
+      if (cab.kind === 'main') {
+        const cabLw = Math.max(1.5, scale * 0.55);
+        for (let k = 0; k < cab.pts.length - 1; k++) {
+          const pA = cab.pts[k];
+          const pB = cab.pts[k + 1];
+          const sA = proj(pA[0], pA[1], pA[2]);
+          const sB = proj(pB[0], pB[1], pB[2]);
+          const midY = (pA[1] + pB[1]) * 0.5;
+          const cabHByte = encodeShadowHByte(refRiverGroundY, Math.max(1.0, midY - refRiverGroundY), 6);
+          hCtx.strokeStyle = `rgb(${cabHByte},240,128)`;
+          hCtx.lineWidth = cabLw;
+          hCtx.beginPath();
+          hCtx.moveTo(sA[0], sA[1]);
+          hCtx.lineTo(sB[0], sB[1]);
+          hCtx.stroke();
+        }
+      }
     }
 
     for (const py of br.pylons) {
+      // Horizontal portal cross-beams on Aquitaine H-pylons (strictly above deck clearance!)
       if (py.kind === 'aquitaine_h') {
-        // Twin steel legs + 3 cross-beams of the iconic 102 m Pont d'Aquitaine H-pylons
-        const legW = 2.6;
-        const legs = [-1, 1].map((s) => ({
-          x: py.x + py.nx * s * py.halfW,
-          z: py.z + py.nz * s * py.halfW,
-        }));
-        for (const lg of legs) {
-          const b0 = proj(lg.x - py.tx * legW * 0.5, py.botY + 1.5, lg.z - py.tz * legW * 0.5);
-          const b1 = proj(lg.x + py.tx * legW * 0.5, py.botY + 1.5, lg.z + py.tz * legW * 0.5);
-          const t1 = proj(lg.x + py.tx * legW * 0.36, py.topY, lg.z + py.tz * legW * 0.36);
-          const t0 = proj(lg.x - py.tx * legW * 0.36, py.topY, lg.z - py.tz * legW * 0.36);
-          aCtx.beginPath();
-          aCtx.moveTo(b0[0], b0[1]);
-          aCtx.lineTo(b1[0], b1[1]);
-          aCtx.lineTo(t1[0], t1[1]);
-          aCtx.lineTo(t0[0], t0[1]);
-          aCtx.closePath();
-          aCtx.fillStyle = '#bcc6d0';
-          aCtx.fill();
-          aCtx.strokeStyle = '#3c4652';
-          aCtx.lineWidth = Math.max(0.8, INK_HAIR);
-          aCtx.stroke();
-        }
-        // Horizontal portal cross-beams
-        for (const frac of [0.64, 0.82, 0.97]) {
-          const by = py.botY + (py.topY - py.botY) * frac;
-          const p0 = proj(legs[0].x, by, legs[0].z);
-          const p1 = proj(legs[1].x, by, legs[1].z);
-          aCtx.strokeStyle = '#9aa6b2';
-          aCtx.lineWidth = Math.max(1.8, scale * 1.4);
+        const legFar = { x: py.x + py.nx * farSide * py.halfW, z: py.z + py.nz * farSide * py.halfW };
+        const legNear = { x: py.x + py.nx * nearSide * py.halfW, z: py.z + py.nz * nearSide * py.halfW };
+        const pyGroundY = py.botY + 1.5;
+        const clearBase = py.deckY + 9.0;
+        const beamHeights = [
+          clearBase,
+          clearBase + (py.topY - clearBase) * 0.50,
+          py.topY - 2.2,
+        ];
+        for (const by of beamHeights) {
+          if (by > py.topY) continue;
+          const p0 = proj(legFar.x, by, legFar.z);
+          const p1 = proj(legNear.x, by, legNear.z);
+          const beamLw = Math.max(1.8, scale * 1.45);
+          aCtx.strokeStyle = '#adb8c2';
+          aCtx.lineWidth = beamLw;
           aCtx.beginPath();
           aCtx.moveTo(p0[0], p0[1]);
           aCtx.lineTo(p1[0], p1[1]);
@@ -6374,42 +6557,26 @@ export function synthesizeIgnVectorMultipass(params: {
           aCtx.strokeStyle = '#3c4652';
           aCtx.lineWidth = Math.max(0.6, INK_HAIR * 0.8);
           aCtx.stroke();
-        }
-      } else if (py.kind === 'chaban_twin') {
-        // Iconic slender sculptural white tapered towers of Pont Chaban-Delmas + teal navigation collar
-        for (const s of [-1, 1]) {
-          const lx = py.x + py.nx * s * py.halfW;
-          const lz = py.z + py.nz * s * py.halfW;
-          const rBot = 3.1;
-          const rTop = 1.6;
-          const b0 = proj(lx - py.tx * rBot, py.botY + 1.5, lz - py.tz * rBot);
-          const b1 = proj(lx + py.tx * rBot, py.botY + 1.5, lz + py.tz * rBot);
-          const t1 = proj(lx + py.tx * rTop, py.topY, lz + py.tz * rTop);
-          const t0 = proj(lx - py.tx * rTop, py.topY, lz - py.tz * rTop);
-          aCtx.beginPath();
-          aCtx.moveTo(b0[0], b0[1]);
-          aCtx.lineTo(b1[0], b1[1]);
-          aCtx.lineTo(t1[0], t1[1]);
-          aCtx.lineTo(t0[0], t0[1]);
-          aCtx.closePath();
-          aCtx.fillStyle = '#f2f4f7';
-          aCtx.fill();
-          aCtx.strokeStyle = '#4a5562';
-          aCtx.lineWidth = Math.max(0.8, INK_HAIR);
-          aCtx.stroke();
 
-          // Turquoise luminous LED/navigation ring near top of tower
-          const ringY = py.topY - 7.5;
-          const rA = proj(lx - py.tx * 1.9, ringY, lz - py.tz * 1.9);
-          const rB = proj(lx + py.tx * 1.9, ringY, lz + py.tz * 1.9);
-          aCtx.strokeStyle = '#26a69a';
-          aCtx.lineWidth = Math.max(1.5, scale * 0.9);
-          aCtx.beginPath();
-          aCtx.moveTo(rA[0], rA[1]);
-          aCtx.lineTo(rB[0], rB[1]);
-          aCtx.stroke();
+          // Portal cross-beams cast shadow & catch sunlight in height/normal buffers
+          nCtx.strokeStyle = flankNormal;
+          nCtx.lineWidth = beamLw;
+          nCtx.beginPath();
+          nCtx.moveTo(p0[0], p0[1]);
+          nCtx.lineTo(p1[0], p1[1]);
+          nCtx.stroke();
+
+          const beamHByte = encodeShadowHByte(pyGroundY, Math.max(2.0, by - pyGroundY), 8);
+          hCtx.strokeStyle = `rgb(${beamHByte},238,128)`;
+          hCtx.lineWidth = beamLw;
+          hCtx.beginPath();
+          hCtx.moveTo(p0[0], p0[1]);
+          hCtx.lineTo(p1[0], p1[1]);
+          hCtx.stroke();
         }
       }
+      // Front pylon leg drawn over the deck and cross-beam joint
+      drawPylonLeg(py, nearSide);
     }
   };
 
