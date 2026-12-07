@@ -180,6 +180,13 @@ export const EXPLORER_PLACES: ExplorerPlace[] = [
     zoom: 0.50,
   },
   {
+    id: 'bordeaux-pont-de-pierre',
+    label: 'Bordeaux · Place de la Bourse & Pont de Pierre (Pilote 4K)',
+    centerE: 418304,
+    centerN: 6422016,
+    zoom: 0.76,
+  },
+  {
     id: 'pessac',
     label: 'Pessac · Métropole & Vignobles',
     centerE: 411136,
@@ -690,6 +697,112 @@ export async function fetchPrebakedSynthTile(
     return null;
   }
   return { albedo, normal, heightAo };
+}
+
+export const MINIWORLD_CDN_VERSION = 'v1';
+
+export interface MiniworldManifest {
+  version: string;
+  updatedAt: string | null;
+  orientations: Partial<Record<string, string[]>>;
+}
+
+export function makeMiniworldTileKey(ix: number, iy: number): string {
+  return `lod2_${ix}_${iy}`;
+}
+
+export interface MiniworldManifestLoaded {
+  byOrient: Map<string, Set<string>>;
+  revision: string;
+}
+
+/**
+ * Loads the Miniworld 4K tile availability manifest from Bunny CDN (primary durable storage)
+ * and merges any local dev tiles in /miniworld-tiles so both sources work seamlessly together.
+ */
+export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded> {
+  const result = new Map<string, Set<string>>();
+  let revision = '0';
+  const { cdn, hasApiFallback } = getFastCdnBase();
+  const bust = hasApiFallback ? `?t=${Date.now()}` : '';
+  const urls: string[] = [];
+  if (cdn) {
+    urls.push(`${cdn}/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
+  }
+  if (hasApiFallback || urls.length === 0) {
+    urls.push(`/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
+  }
+
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { cache: hasApiFallback ? 'no-cache' : 'default' });
+      if (!r.ok) continue;
+      const json = (await r.json()) as Partial<MiniworldManifest>;
+      if (json && json.orientations && typeof json.orientations === 'object') {
+        if (typeof json.updatedAt === 'string' && json.updatedAt.length > 0 && json.updatedAt > revision) {
+          revision = json.updatedAt;
+        }
+        for (const [orient, list] of Object.entries(json.orientations)) {
+          if (!Array.isArray(list)) continue;
+          let set = result.get(orient);
+          if (!set) {
+            set = new Set<string>();
+            result.set(orient, set);
+          }
+          for (const key of list) {
+            if (typeof key === 'string' && key.length > 0) set.add(key);
+          }
+        }
+      }
+    } catch {
+      // Try next source
+    }
+  }
+  return { byOrient: result, revision };
+}
+
+/**
+ * Fetches a 4K Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap.
+ * Prefers Bunny CDN (durable storage) with seamless local dev fallback; decodes 4K on desktop and 2048px on mobile.
+ */
+export async function loadMiniworldAlbedoBitmap(
+  tileKey: string,
+  orient: string,
+  signal?: AbortSignal,
+  revision?: string,
+): Promise<ImageBitmap | HTMLImageElement | null> {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const { cdn, hasApiFallback } = getFastCdnBase();
+  const q = hasApiFallback && revision ? `?v=${encodeURIComponent(revision)}` : '';
+  const rel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
+  const urls: string[] = [];
+  if (cdn) urls.push(`${cdn}/${rel}`);
+  if (hasApiFallback || urls.length === 0) urls.push(`/${rel}${q}`);
+
+  const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;
+
+  for (const url of urls) {
+    if (cdn && url.startsWith(cdn) && isCdnUrlKnownMissing(url)) continue;
+    try {
+      const r = await fetchWithRetry(url, signal, hasApiFallback ? 0 : 1);
+      if (!r.ok) {
+        if (r.status === 404 && cdn && url.startsWith(cdn)) markCdnUrlMissing(url);
+        continue;
+      }
+      const blob = await r.blob();
+      if (blob.size <= 512) continue;
+      if (typeof createImageBitmap === 'function') {
+        const opts: ImageBitmapOptions = isCompactMobile
+          ? { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' }
+          : { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
+        return await createImageBitmap(blob, opts);
+      }
+      return await decodeBlobToImage(blob);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+    }
+  }
+  return null;
 }
 
 /** Exact WGS84 -> EPSG:2154 Lambert-93 conversion for direct client-side address search on GitHub Pages! */

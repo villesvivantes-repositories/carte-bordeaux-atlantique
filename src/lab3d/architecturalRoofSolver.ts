@@ -827,7 +827,7 @@ function solveConvexHipRoof(
     }
   }
 
-  const tanPitch = Math.max(0.24, Math.min(0.85, ridgeH / Math.max(0.6, maxDist)));
+  const tanPitch = Math.max(0.05, Math.min(0.65, ridgeH / Math.max(0.6, maxDist)));
   const faces: RoofFace3D[] = [];
   const edges: RoofEdge3D[] = [];
   const edgeKeys = new Set<string>();
@@ -836,7 +836,7 @@ function solveConvexHipRoof(
     const pts3: Array<[number, number, number]> = ensureUpwardWinding(
       poly.map(([x, z]) => {
         const d = Math.max(0, plane.inNx * x + plane.inNz * z + plane.c);
-        return [x, eaveY + d * tanPitch, z] as [number, number, number];
+        return [x, eaveY + Math.min(ridgeH, d * tanPitch), z] as [number, number, number];
       }),
     );
 
@@ -935,12 +935,12 @@ function solveGableRoof(
   }
   const sMid = (sMin + sMax) * 0.5;
   const halfS = Math.max(0.5, (sMax - sMin) * 0.5);
-  const tanPitch = Math.max(0.18, Math.min(0.85, ridgeH / halfS));
-  const actualRidgeH = halfS * tanPitch;
+  const tanPitch = Math.max(0.05, Math.min(0.65, ridgeH / halfS));
+  const actualRidgeH = Math.min(ridgeH, halfS * tanPitch);
 
   const evalGableY = (x: number, z: number): number => {
     const distFromRidge = Math.abs(x * sx + z * sz - sMid);
-    return eaveY + Math.max(0, halfS - distFromRidge) * tanPitch;
+    return eaveY + Math.min(actualRidgeH, Math.max(0, halfS - distFromRidge) * tanPitch);
   };
 
   const eaveConvexParts = decomposeToConvexPolys(eaveRing);
@@ -1081,8 +1081,9 @@ function solveShedRoof(
     if (s > sMax) sMax = s;
   }
   const spanS = Math.max(0.8, sMax - sMin);
-  const tanPitch = Math.max(0.14, Math.min(0.55, ridgeH / spanS));
-  const evalShedY = (x: number, z: number) => eaveY + Math.max(0, x * sx + z * sz - sMin) * tanPitch;
+  const tanPitch = Math.max(0.04, Math.min(0.45, ridgeH / spanS));
+  const evalShedY = (x: number, z: number) =>
+    eaveY + Math.min(ridgeH, Math.max(0, x * sx + z * sz - sMin) * tanPitch);
 
   const eaveConvexParts = decomposeToConvexPolys(eaveRing);
   const faces: RoofFace3D[] = [];
@@ -1435,7 +1436,7 @@ export function solveArchitecturalRoof(
   for (const w of wings) {
     if (w.halfV > maxHalfV) maxHalfV = w.halfV;
   }
-  const tanPitch = Math.max(0.26, Math.min(0.85, ridgeH / maxHalfV));
+  const tanPitch = Math.max(0.05, Math.min(0.65, ridgeH / maxHalfV));
 
   const wingRoofs = wings.map((w) => buildWingRoof(w, eaveY, tanPitch));
 
@@ -1522,7 +1523,7 @@ export function solveArchitecturalRoof(
       // Emit surviving clean planar 3D faces (each piece is a convex polygon on `sl.plane`)
       for (const poly of clippedPieces) {
         const pts3: Array<[number, number, number]> = ensureUpwardWinding(
-          poly.map(([x, z]) => [x, evalPlane(sl.plane, x, z), z] as [number, number, number]),
+          poly.map(([x, z]) => [x, Math.min(eaveY + ridgeH, evalPlane(sl.plane, x, z)), z] as [number, number, number]),
         );
 
         let eaveVertCount = 0;

@@ -8,4 +8,5 @@ coverage/
 !.env.example
 .tile-cache/
 bunny-export/
-
+bunny-synth/
+miniworld-work/

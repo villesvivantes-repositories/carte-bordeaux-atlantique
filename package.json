@@ -11,14 +11,17 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "export:bunny": "tsx scripts/export-bunny-tiles.ts",
-    "bake:bunny": "tsx scripts/bake-bunny-synth.ts"
+    "bake:bunny": "tsx scripts/bake-bunny-synth.ts",
+    "bake:miniworld:bordeaux": "tsx scripts/bake-miniworld-bordeaux.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@napi-rs/canvas": "^1.2.1",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/google.maps": "^3.67.1",
     "@types/pg": "^8.23.1",
     "@types/three": "^0.187.0",
+    "@vis.gl/react-google-maps": "^1.10.2",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "drizzle-kit": "^0.31.11",

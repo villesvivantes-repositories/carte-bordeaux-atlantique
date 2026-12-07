@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three';
 import {
   Aperture,
-  Box,
   Calendar,
   Camera,
   Clock,
@@ -10,11 +9,11 @@ import {
   Compass,
   Download,
   Flame,
-  Hand,
+  Globe,
   Info,
+  Layers,
   MapPin,
   Minus,
-  Orbit,
   Pause,
   Play,
   Plus,
@@ -24,6 +23,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Upload,
   Waves,
   X,
 } from 'lucide-react';
@@ -59,11 +59,14 @@ import {
   type FreeOrbitTileInput,
   type Navigation3DMode,
 } from './FreeOrbit3DScene';
+import { Google3DMapView } from './Google3DMapView';
+import { renderIsometricOrthoLidarGuide } from './renderIsometricOrthoLidarGuide';
 import {
   CANONICAL_HD_SPAN_M,
   EMPTY_VECTOR_PACK,
   enumerateLodTilesInBounds,
   EXPLORER_PLACES,
+  fetchMiniworldManifest,
   fetchPrebakedSynthTile,
   fetchTidesJson,
   fetchTileBathyBuffer,
@@ -71,7 +74,9 @@ import {
   fetchTileRegionalAtlas,
   fetchTileVectorsJson,
   GIRONDE_BOUNDS,
+  loadMiniworldAlbedoBitmap,
   loadTileOrthoImage,
+  makeMiniworldTileKey,
   makePyramidTile,
   OVERVIEW_SPAN_M,
   REGIONAL_SPAN_M,
@@ -99,6 +104,7 @@ const LOD1_EXIT_ZOOM = 0.034;
 const LOD2_ENTER_ZOOM = 0.46;
 const LOD2_EXIT_ZOOM = 0.40;
 const FREE3D_MIN_ZOOM = 0.34;
+const CLOSEUP_HD_ZOOM = 0.90;
 
 function buildSymmetricLod2Grid(centerE: number, centerN: number, radius: number): PyramidTileSpec[] {
   const maxCols = Math.round(GIRONDE_BOUNDS.spanE / CANONICAL_HD_SPAN_M);
@@ -277,6 +283,8 @@ interface LoadedPyramidTile {
 interface WebGlTileEntry {
   tileId: string;
   lod: PyramidLodLevel;
+  ix: number;
+  iy: number;
   tileScale: number;
   centerE: number;
   centerN: number;
@@ -284,6 +292,7 @@ interface WebGlTileEntry {
   offsetU: number;
   offsetV: number;
   depthFwd: number;
+  isMiniworld: boolean;
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   uniforms: MultipassShaderUniforms;
@@ -858,8 +867,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
   const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
-  const [isFree3D, setIsFree3D] = useState<boolean>(initialUrlView?.is3D ?? false);
-  const [canEnterFree3D, setCanEnterFree3D] = useState<boolean>(initialPlace.zoom >= FREE3D_MIN_ZOOM);
+  const [isFree3D, setIsFree3D] = useState<boolean>(false);
+  const [isGoogle3D, setIsGoogle3D] = useState<boolean>(false);
+  const [canEnterFree3D, setCanEnterFree3D] = useState<boolean>(false);
   const [projection3D, setProjection3D] = useState<CameraProjectionMode>('persp');
   const [nav3DMode, setNav3DMode] = useState<Navigation3DMode>('orbit');
   const [shomTides, setShomTides] = useState<ShomArcachonTidesClient | null>(null);
@@ -874,19 +884,39 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [error, setError] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState<boolean>(false);
 
-  // Dev-only IA + Panoramax visual refinement modal state (never rendered on public GitHub Pages)
+  // Dev-only Miniworld + Project IA refinement modal state (never rendered on public GitHub Pages)
   const [stylizeOpen, setStylizeOpen] = useState<boolean>(false);
   const [stylizeBusy, setStylizeBusy] = useState<boolean>(false);
   const [stylizeError, setStylizeError] = useState<string | null>(null);
   const [stylizeBeforeUrl, setStylizeBeforeUrl] = useState<string | null>(null);
   const [stylizeSplit, setStylizeSplit] = useState<number>(52);
+  const [stylizeStylePreset, setStylizeStylePreset] = useState<'miniworld' | 'ligne-claire'>('miniworld');
+  const [stylizeUseIgnOrtho, setStylizeUseIgnOrtho] = useState<boolean>(true);
+  const [stylizeUsePanoramax, setStylizeUsePanoramax] = useState<boolean>(true);
+  const [stylizeNeutralLighting, setStylizeNeutralLighting] = useState<boolean>(true);
+  const [stylizeProjectImages, setStylizeProjectImages] = useState<string[]>([]);
+  const [stylizeProjectBrief, setStylizeProjectBrief] = useState<string>('');
   const [stylizeResult, setStylizeResult] = useState<{
     beforeUrl: string;
     afterUrl: string;
+    ignOrthoThumb: string | null;
+    spanM: number;
     panoramaxCount: number;
     panoramaxThumbs: string[];
     durationMs: number;
     label: string;
+    stylePreset: 'miniworld' | 'ligne-claire';
+    hasProject: boolean;
+    capturedPan: { x: number; y: number };
+    capturedZoom: number;
+    capturedOrient: MapOrientation;
+    capturedIs3D: boolean;
+  } | null>(null);
+  const [pilotOverlayMeta, setPilotOverlayMeta] = useState<{
+    label: string;
+    orientation: MapOrientation;
+    visible: boolean;
+    hasProject: boolean;
   } | null>(null);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -897,6 +927,16 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const quadGeoRef = useRef<THREE.PlaneGeometry | null>(null);
   const tileEntriesRef = useRef<WebGlTileEntry[]>([]);
+  const pilotOverlayRef = useRef<{
+    mesh: THREE.Mesh;
+    material: THREE.ShaderMaterial;
+    texture: THREE.Texture;
+    offsetU: number;
+    offsetV: number;
+    scale: number;
+    orientation: MapOrientation;
+    visible: boolean;
+  } | null>(null);
   const sceneRtRef = useRef<THREE.WebGLRenderTarget | null>(null);
   const cloudRtRef = useRef<THREE.WebGLRenderTarget | null>(null);
   const cloudSceneRef = useRef<THREE.Scene | null>(null);
@@ -941,6 +981,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   isFree3DRef.current = isFree3D;
   const canEnterFree3DRef = useRef<boolean>(canEnterFree3D);
   canEnterFree3DRef.current = canEnterFree3D;
+  const miniworldManifestRef = useRef<Map<string, Set<string>>>(new Map());
+  const miniworldRevisionRef = useRef<string>('0');
+  const miniworldBitmapCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
+  const miniworldInFlightRef = useRef<Map<string, Promise<ImageBitmap | HTMLImageElement | null>>>(new Map());
 
   const oceanTimeRef = useRef<number>(0);
   const cloudOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -1149,6 +1193,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       blockDiagramRef.current.uniforms.uTime.value = oceanTimeRef.current;
     }
 
+    if (pilotOverlayRef.current) {
+      const ov = pilotOverlayRef.current;
+      const container = mountRef.current;
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+      const aspect = w / Math.max(1, h);
+      ov.mesh.visible = ov.visible && orientationRef.current === ov.orientation;
+      ov.material.uniforms.uViewportAspect.value = aspect;
+      ov.material.uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
+      ov.material.uniforms.uZoom.value = zoomRef.current;
+    }
+
     const cloudU = cloudUniformsRef.current;
     const tiltU = tiltUniformsRef.current;
     const cloudScene = cloudSceneRef.current;
@@ -1272,6 +1328,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       return {
         tileId: item.spec.id,
         lod: item.spec.lod,
+        ix: item.spec.ix,
+        iy: item.spec.iy,
         tileScale: item.spec.tileScale,
         centerE: item.spec.centerE,
         centerN: item.spec.centerN,
@@ -1279,6 +1337,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         offsetU: item.offsetU,
         offsetV: item.offsetV,
         depthFwd: item.depthFwd,
+        isMiniworld: false,
         mesh,
         material,
         uniforms,
@@ -1286,6 +1345,75 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       };
     },
     [],
+  );
+
+  /**
+   * Swaps a LOD 2 tile's uAlbedoMap to its 2048x2048 Miniworld 2K diffuse WebP while preserving
+   * uHeightAoMap & uNormalMap 100% intact for real-time dynamic LiDAR shadows, SHOM tides, and relief.
+   */
+  const hydrateMiniworldAlbedoForEntry = useCallback(
+    (entry: WebGlTileEntry, orient: MapOrientation) => {
+      if (entry.lod !== 2 || entry.isMiniworld) return;
+      const avail = miniworldManifestRef.current.get(orient);
+      const tileKey = makeMiniworldTileKey(entry.ix, entry.iy);
+      if (!avail || !avail.has(tileKey)) return;
+
+      const cacheKey = `${orient}|${tileKey}`;
+      const applyBitmap = (bmp: ImageBitmap | HTMLImageElement | null) => {
+        if (!bmp) return;
+        if (orientationRef.current !== orient) return;
+        if (!tileEntriesRef.current.includes(entry)) return;
+        if (entry.isMiniworld) return;
+
+        const caps = rendererRef.current?.capabilities;
+        const isWebGL2 = caps?.isWebGL2 ?? true;
+        const maxAniso = Math.min(8, caps?.getMaxAnisotropy?.() ?? 4);
+        // Full-bleed Miniworld WebP has zero #000 outside the diamond (clipped cleanly by uHeightAoMap.g),
+        // so mipmaps + anisotropic filtering stay razor-sharp at all zooms with zero seam bleed!
+        const tMini = makePassTexture(bmp, true, maxAniso, isWebGL2);
+        const prevAlb = entry.textures[0];
+        entry.textures[0] = tMini;
+        entry.uniforms.uAlbedoMap.value = tMini;
+        entry.uniforms.uIsMiniworld.value = 1.0;
+        entry.isMiniworld = true;
+        if (prevAlb) prevAlb.dispose();
+        renderFrame();
+      };
+
+      const cached = miniworldBitmapCacheRef.current.get(cacheKey);
+      if (cached) {
+        applyBitmap(cached);
+        return;
+      }
+
+      let pending = miniworldInFlightRef.current.get(cacheKey);
+      if (!pending) {
+        pending = loadMiniworldAlbedoBitmap(tileKey, orient, undefined, miniworldRevisionRef.current)
+          .then((bmp) => {
+            if (bmp) {
+              // Keep bounded RAM LRU (~32 4K tiles max)
+              if (miniworldBitmapCacheRef.current.size >= 32) {
+                const oldestKey = miniworldBitmapCacheRef.current.keys().next().value;
+                if (oldestKey) {
+                  const oldest = miniworldBitmapCacheRef.current.get(oldestKey);
+                  miniworldBitmapCacheRef.current.delete(oldestKey);
+                  if (oldest && typeof ImageBitmap !== 'undefined' && oldest instanceof ImageBitmap) {
+                    oldest.close();
+                  }
+                }
+              }
+              miniworldBitmapCacheRef.current.set(cacheKey, bmp);
+            }
+            return bmp;
+          })
+          .finally(() => {
+            miniworldInFlightRef.current.delete(cacheKey);
+          });
+        miniworldInFlightRef.current.set(cacheKey, pending);
+      }
+      void pending.then(applyBitmap);
+    },
+    [renderFrame],
   );
 
   const upsertTileEntry = useCallback(
@@ -1315,8 +1443,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       scene.add(entry.mesh);
       sortAndAssignRenderOrders();
       syncUniformsRef.current();
+      hydrateMiniworldAlbedoForEntry(entry, orientationRef.current);
     },
-    [buildTileEntry, sortAndAssignRenderOrders],
+    [buildTileEntry, hydrateMiniworldAlbedoForEntry, sortAndAssignRenderOrders],
   );
 
   const removeTileEntryById = useCallback((tileId: string) => {
@@ -1517,6 +1646,28 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       cancelled = true;
     };
   }, [renderFrame]);
+
+  // Load Miniworld 4K tile availability manifest on mount (and refresh every 15 s in dev so newly baked tiles appear live!)
+  useEffect(() => {
+    let cancelled = false;
+    const syncManifest = () => {
+      void fetchMiniworldManifest().then((loaded) => {
+        if (cancelled) return;
+        miniworldManifestRef.current = loaded.byOrient;
+        miniworldRevisionRef.current = loaded.revision;
+        const curOrient = orientationRef.current;
+        for (const entry of tileEntriesRef.current) {
+          hydrateMiniworldAlbedoForEntry(entry, curOrient);
+        }
+      });
+    };
+    syncManifest();
+    const timer = ENABLE_DEV_STUDIO_TOOLS ? window.setInterval(syncManifest, 15_000) : null;
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [hydrateMiniworldAlbedoForEntry]);
 
   useEffect(() => {
     applyHourToGpu(playingSunRef.current ? hourRef.current : hour);
@@ -2272,6 +2423,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             void runViewportStreaming();
           }
         }, 1500);
+      } else if (zoomRef.current >= CLOSEUP_HD_ZOOM) {
+        scheduleHdPromotionRef.current();
       }
     }
   }, [
@@ -2292,6 +2445,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     streamAbortRef.current?.abort();
     hdPromoteAbortRef.current?.abort();
     isoPrewarmAbortRef.current?.abort();
+    if (hdPromoteTimerRef.current !== null) {
+      window.clearTimeout(hdPromoteTimerRef.current);
+      hdPromoteTimerRef.current = null;
+    }
     if (isoPrewarmTimerRef.current !== null) {
       window.clearTimeout(isoPrewarmTimerRef.current);
       isoPrewarmTimerRef.current = null;
@@ -2309,9 +2466,101 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     }, 110);
   };
 
-  // Native 1024 px Bunny CDN / IndexedDB textures are already crisp: disable destructive 2K/4K re-synthesis
-  // and background multi-angle worker saturation so 100% of CPU & bandwidth stays dedicated to instant navigation.
-  scheduleHdPromotionRef.current = () => {};
+  // Targeted close-up 2048 px sharpness booster: ONLY runs when zoomed close (<= 9 visible LOD 2 tiles) after idle!
+  // Keeps navigation at 100% instant 1024 px Bunny CDN speed while restoring razor-sharp 25 cm/px detail on close inspection.
+  scheduleHdPromotionRef.current = () => {
+    if (isFree3DRef.current || playingSunRef.current) return;
+    if (hdPromoteTimerRef.current !== null) {
+      window.clearTimeout(hdPromoteTimerRef.current);
+      hdPromoteTimerRef.current = null;
+    }
+    if (zoomRef.current < CLOSEUP_HD_ZOOM) return;
+    hdPromoteTimerRef.current = window.setTimeout(async () => {
+      hdPromoteTimerRef.current = null;
+      const zCheck = zoomRef.current;
+      if (hdPromoteBusyRef.current || isFree3DRef.current || playingSunRef.current || zCheck < CLOSEUP_HD_ZOOM) return;
+      const orientSnapshot = orientationRef.current;
+      const container = mountRef.current;
+      const vw = container?.clientWidth || window.innerWidth;
+      const vh = container?.clientHeight || window.innerHeight;
+      const aspect = vw / Math.max(1, vh);
+      const halfVisX = (aspect >= 1 ? 0.5 * aspect : 0.5) / Math.max(MIN_ZOOM, zCheck);
+      const halfVisY = (aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect)) / Math.max(MIN_ZOOM, zCheck);
+      const panX = panRef.current.x;
+      const panY = panRef.current.y;
+      const isPlanNow = orientSnapshot === 'PLAN';
+
+      const onScreenLod2 = tileEntriesRef.current
+        .filter((e) => {
+          if (e.lod !== 2) return false;
+          const halfU = e.tileScale * 0.54;
+          const halfV = e.tileScale * (isPlanNow ? 0.54 : 0.34);
+          return Math.abs(e.offsetU - panX) <= halfVisX + halfU && Math.abs(e.offsetV - panY) <= halfVisY + halfV;
+        })
+        .map((e) => ({
+          entry: e,
+          screenDist: Math.hypot(
+            (e.offsetU - panX) / Math.max(0.05, halfVisX),
+            (e.offsetV - panY) / Math.max(0.05, halfVisY),
+          ),
+        }))
+        .sort((a, b) => a.screenDist - b.screenDist);
+
+      if (onScreenLod2.length === 0 || onScreenLod2.length > 9) return;
+      const candidates = onScreenLod2.filter(({ entry }) => entry.px < 2048);
+      if (candidates.length === 0) return;
+
+      hdPromoteBusyRef.current = true;
+      hdPromoteAbortRef.current?.abort();
+      const promoteAbort = new AbortController();
+      hdPromoteAbortRef.current = promoteAbort;
+      try {
+        for (let i = 0; i < candidates.length; i += 2) {
+          if (
+            promoteAbort.signal.aborted ||
+            orientationRef.current !== orientSnapshot ||
+            zoomRef.current < CLOSEUP_HD_ZOOM - 0.08
+          ) {
+            break;
+          }
+          const batch = candidates.slice(i, i + 2);
+          await Promise.all(
+            batch.map(async ({ entry }, bIdx) => {
+              const spec: PyramidTileSpec = {
+                id: entry.tileId,
+                lod: 2,
+                ix: Math.round((entry.centerE - GIRONDE_BOUNDS.eMin - CANONICAL_HD_SPAN_M * 0.5) / CANONICAL_HD_SPAN_M),
+                iy: Math.round((entry.centerN - GIRONDE_BOUNDS.nMin - CANONICAL_HD_SPAN_M * 0.5) / CANONICAL_HD_SPAN_M),
+                centerE: entry.centerE,
+                centerN: entry.centerN,
+                spanM: CANONICAL_HD_SPAN_M,
+                tileScale: entry.tileScale,
+              };
+              const lt = rawTileCacheRef.current.get(entry.tileId) ?? (await fetchPyramidTile(spec));
+              if (!lt || promoteAbort.signal.aborted || orientationRef.current !== orientSnapshot) return;
+              try {
+                const bitmaps = await getOrSynthPyramidTile(lt, orientSnapshot, 2048, promoteAbort.signal, 240 + i + bIdx);
+                if (promoteAbort.signal.aborted || orientationRef.current !== orientSnapshot) return;
+                const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientSnapshot);
+                upsertTileEntry({
+                  spec: lt.spec,
+                  px: 2048,
+                  bitmaps,
+                  offsetU: off.u,
+                  offsetV: off.v,
+                  depthFwd: off.depthFwd,
+                });
+              } catch {
+                // Aborted on pan/zoom
+              }
+            }),
+          );
+        }
+      } finally {
+        hdPromoteBusyRef.current = false;
+      }
+    }, 550);
+  };
   scheduleIsoPrewarmRef.current = () => {};
   schedulePlacesPreloadRef.current = () => {};
 
@@ -2517,6 +2766,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       synthTileCacheRef.current.clear();
       quadGeo.dispose();
       quadGeoRef.current = null;
+      if (pilotOverlayRef.current) {
+        scene.remove(pilotOverlayRef.current.mesh);
+        pilotOverlayRef.current.material.dispose();
+        pilotOverlayRef.current.texture.dispose();
+        pilotOverlayRef.current = null;
+      }
       blockDiagramRef.current?.dispose();
       blockDiagramRef.current = null;
       renderer.dispose();
@@ -3175,18 +3430,253 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     return out.toDataURL('image/jpeg', 0.93);
   }, [isFree3D, renderFrame]);
 
+  const clearPilotOverlay = useCallback(() => {
+    const ov = pilotOverlayRef.current;
+    if (ov) {
+      sceneRef.current?.remove(ov.mesh);
+      ov.material.dispose();
+      ov.texture.dispose();
+      pilotOverlayRef.current = null;
+    }
+    setPilotOverlayMeta(null);
+    renderFrame();
+  }, [renderFrame]);
+
+  const togglePilotOverlayVisibility = useCallback(() => {
+    const ov = pilotOverlayRef.current;
+    if (!ov) return;
+    ov.visible = !ov.visible;
+    setPilotOverlayMeta((prev) => (prev ? { ...prev, visible: ov.visible } : null));
+    renderFrame();
+  }, [renderFrame]);
+
+  const pinStylizeResultToMap = useCallback(async () => {
+    if (!stylizeResult || stylizeResult.capturedIs3D) return;
+    const scene = sceneRef.current;
+    const quadGeo = quadGeoRef.current;
+    const renderer = rendererRef.current;
+    if (!scene || !quadGeo || !renderer) return;
+
+    const img = await new Promise<HTMLImageElement | null>((resolve) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => resolve(null);
+      el.src = stylizeResult.afterUrl;
+    });
+    if (!img) return;
+
+    // Remove previous pinned pilot overlay if any
+    if (pilotOverlayRef.current) {
+      scene.remove(pilotOverlayRef.current.mesh);
+      pilotOverlayRef.current.material.dispose();
+      pilotOverlayRef.current.texture.dispose();
+      pilotOverlayRef.current = null;
+    }
+
+    const texture = new THREE.Texture(img);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = true;
+    texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    texture.needsUpdate = true;
+
+    const tileScale = 1.0 / Math.max(0.004, stylizeResult.capturedZoom);
+    const container = mountRef.current;
+    const aspect =
+      (container?.clientWidth || window.innerWidth) /
+      Math.max(1, container?.clientHeight || window.innerHeight);
+
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: texture },
+        uViewportAspect: { value: aspect },
+        uPan: { value: new THREE.Vector2(panRef.current.x, panRef.current.y) },
+        uZoom: { value: zoomRef.current },
+        uTileOffset: { value: new THREE.Vector2(stylizeResult.capturedPan.x, stylizeResult.capturedPan.y) },
+        uTileScale: { value: tileScale },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: /* glsl */ `
+        uniform float uViewportAspect;
+        uniform vec2 uPan;
+        uniform float uZoom;
+        uniform vec2 uTileOffset;
+        uniform float uTileScale;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          vec2 worldUv = (uv - 0.5) * uTileScale + uTileOffset;
+          vec2 centered = (worldUv - uPan) * max(0.004, uZoom);
+          if (uViewportAspect >= 1.0) {
+            centered.x /= uViewportAspect;
+          } else {
+            centered.y *= max(0.2, uViewportAspect);
+          }
+          gl_Position = vec4(centered * 2.0, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        varying vec2 vUv;
+        void main() {
+          vec4 col = texture2D(uMap, vUv);
+          float edgeX = smoothstep(0.0, 0.025, vUv.x) * smoothstep(1.0, 0.975, vUv.x);
+          float edgeY = smoothstep(0.0, 0.025, vUv.y) * smoothstep(1.0, 0.975, vUv.y);
+          gl_FragColor = vec4(col.rgb, col.a * edgeX * edgeY);
+        }
+      `,
+    });
+
+    const mesh = new THREE.Mesh(quadGeo, material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 9500;
+    scene.add(mesh);
+
+    pilotOverlayRef.current = {
+      mesh,
+      material,
+      texture,
+      offsetU: stylizeResult.capturedPan.x,
+      offsetV: stylizeResult.capturedPan.y,
+      scale: tileScale,
+      orientation: stylizeResult.capturedOrient,
+      visible: true,
+    };
+    setPilotOverlayMeta({
+      label: stylizeResult.label,
+      orientation: stylizeResult.capturedOrient,
+      visible: true,
+      hasProject: stylizeResult.hasProject,
+    });
+    setStylizeOpen(false);
+    renderFrame();
+  }, [stylizeResult, renderFrame]);
+
+  const handleOpenStylizeStudio = useCallback(async () => {
+    setStylizeOpen(true);
+    setStylizeError(null);
+    // Temporarily hide pinned pilot overlay during capture so we always capture the clean base map
+    const prevVis = pilotOverlayRef.current?.visible ?? false;
+    if (pilotOverlayRef.current && prevVis) {
+      pilotOverlayRef.current.visible = false;
+      renderFrame();
+    }
+    const preview = await captureSquareCanvasDataUrl(1024);
+    if (pilotOverlayRef.current && prevVis) {
+      pilotOverlayRef.current.visible = true;
+      renderFrame();
+    }
+    if (preview) setStylizeBeforeUrl(preview);
+  }, [captureSquareCanvasDataUrl, renderFrame]);
+
+  const handleUploadProjectVisuals = useCallback(async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: string[] = [];
+    for (const file of Array.from(files).slice(0, 2)) {
+      if (!file.type.startsWith('image/')) continue;
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const rawUrl = typeof reader.result === 'string' ? reader.result : null;
+          if (!rawUrl) {
+            resolve(null);
+            return;
+          }
+          const img = new Image();
+          img.onload = () => {
+            const maxDim = 1280;
+            const ratio = Math.min(1, maxDim / Math.max(img.width, img.height));
+            const c = document.createElement('canvas');
+            c.width = Math.max(1, Math.round(img.width * ratio));
+            c.height = Math.max(1, Math.round(img.height * ratio));
+            const ctx = c.getContext('2d');
+            if (!ctx) {
+              resolve(rawUrl);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            resolve(c.toDataURL('image/jpeg', 0.90));
+          };
+          img.onerror = () => resolve(null);
+          img.src = rawUrl;
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (dataUrl) added.push(dataUrl);
+    }
+    if (added.length > 0) {
+      setStylizeProjectImages((prev) => [...prev, ...added].slice(0, 2));
+    }
+  }, []);
+
   const handleRunStylizeTest = useCallback(async () => {
     if (stylizeBusy) return;
     setStylizeOpen(true);
     setStylizeError(null);
     setStylizeBusy(true);
-    setStylizeSplit(52);
+    setStylizeSplit(50);
     try {
+      const capturedPan = { x: panRef.current.x, y: panRef.current.y };
+      const capturedZoom = zoomRef.current;
+      const capturedOrient = orientationRef.current;
+      const capturedIs3D = isFree3D;
+
+      const prevVis = pilotOverlayRef.current?.visible ?? false;
+      if (pilotOverlayRef.current && prevVis) {
+        pilotOverlayRef.current.visible = false;
+        renderFrame();
+      }
       const beforeUrl = await captureSquareCanvasDataUrl(1024);
+      if (pilotOverlayRef.current && prevVis) {
+        pilotOverlayRef.current.visible = true;
+        renderFrame();
+      }
       if (!beforeUrl) {
         throw new Error('Impossible de capturer la vue courante de la carte.');
       }
       setStylizeBeforeUrl(beforeUrl);
+      let guideUrl = beforeUrl;
+      let isOrthoLidarGuide = false;
+      let squareSpanM = Math.max(
+        120,
+        Math.min(
+          2000,
+          Math.round(
+            (() => {
+              const vis = computeVisibleBounds();
+              return Math.min(vis.eMax - vis.eMin, vis.nMax - vis.nMin);
+            })(),
+          ),
+        ),
+      );
+
+      if (stylizeUseIgnOrtho && !capturedIs3D) {
+        try {
+          const wOff = panUvToWorldOffset(capturedPan.x, capturedPan.y, capturedOrient);
+          const exactCenterE = GIRONDE_BOUNDS.originE + wOff.wx;
+          const exactCenterN = GIRONDE_BOUNDS.originN - wOff.wz;
+          const orthoGuide = await renderIsometricOrthoLidarGuide({
+            centerE: exactCenterE,
+            centerN: exactCenterN,
+            zoom: capturedZoom,
+            orientation: capturedOrient,
+            sunDir: solarReadout.sunDir,
+            neutralLighting: stylizeNeutralLighting,
+            outputPx: 1024,
+          });
+          guideUrl = orthoGuide.dataUrl;
+          isOrthoLidarGuide = true;
+          squareSpanM = orthoGuide.frustumWidthM;
+          setStylizeBeforeUrl(guideUrl);
+        } catch (guideErr) {
+          console.warn('[Miniworld] Fallback to map canvas capture:', guideErr);
+        }
+      }
+
       const activePlace =
         EXPLORER_PLACES.find((p) => p.id === selectedPlaceId)?.label ||
         `Secteur ${Math.round(focusCoords.e)}E / ${Math.round(focusCoords.n)}N`;
@@ -3195,31 +3685,50 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          baseImageDataUrl: beforeUrl,
+          baseImageDataUrl: guideUrl,
           centerE: focusCoords.e,
           centerN: focusCoords.n,
-          view: isFree3D ? '3D' : orientation,
+          spanM: squareSpanM,
+          view: capturedIs3D ? '3D' : capturedOrient,
           label: activePlace,
-          usePanoramax: true,
+          useIgnOrtho: stylizeUseIgnOrtho,
+          isOrthoLidarGuide,
+          neutralLighting: stylizeNeutralLighting,
+          usePanoramax: stylizeUsePanoramax,
+          stylePreset: stylizeStylePreset,
+          projectImages: stylizeProjectImages,
+          projectBrief: stylizeProjectBrief,
         }),
       });
       const data = (await resp.json()) as {
         dataUrl?: string;
+        ignOrthoThumb?: string | null;
+        spanM?: number;
         panoramaxCount?: number;
         panoramaxThumbs?: string[];
         durationMs?: number;
+        stylePreset?: 'miniworld' | 'ligne-claire';
+        hasProject?: boolean;
         error?: string;
       };
       if (!resp.ok || !data.dataUrl) {
         throw new Error(data.error || `Erreur serveur (${resp.status})`);
       }
       setStylizeResult({
-        beforeUrl,
+        beforeUrl: guideUrl,
         afterUrl: data.dataUrl,
+        ignOrthoThumb: data.ignOrthoThumb ?? null,
+        spanM: data.spanM ?? squareSpanM,
         panoramaxCount: data.panoramaxCount ?? 0,
         panoramaxThumbs: data.panoramaxThumbs ?? [],
         durationMs: data.durationMs ?? 0,
         label: activePlace,
+        stylePreset: data.stylePreset ?? stylizeStylePreset,
+        hasProject: Boolean(data.hasProject),
+        capturedPan,
+        capturedZoom,
+        capturedOrient,
+        capturedIs3D,
       });
     } catch (err) {
       setStylizeError(err instanceof Error ? err.message : String(err));
@@ -3229,11 +3738,19 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, [
     stylizeBusy,
     captureSquareCanvasDataUrl,
+    renderFrame,
+    computeVisibleBounds,
+    solarReadout.sunDir,
     selectedPlaceId,
     focusCoords.e,
     focusCoords.n,
     isFree3D,
-    orientation,
+    stylizeUseIgnOrtho,
+    stylizeNeutralLighting,
+    stylizeUsePanoramax,
+    stylizeStylePreset,
+    stylizeProjectImages,
+    stylizeProjectBrief,
   ]);
 
   const handleExportPng = () => {
@@ -3263,11 +3780,26 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         ref={mountRef}
         className={`w-full h-full cursor-grab active:cursor-grabbing ${isFree3D ? 'hidden' : 'block'}`}
       />
-      {isFree3D && (
+      {isFree3D && !isGoogle3D && (
         <div
           ref={mount3dRef}
           className="w-full h-full cursor-grab active:cursor-grabbing"
           title="Clic gauche : orbiter 360° · Clic droit : déplacer · Molette : zoomer"
+        />
+      )}
+
+      {isGoogle3D && (
+        <Google3DMapView
+          centerE={focusCoords.e}
+          centerN={focusCoords.n}
+          initialOrientation={orientation}
+          initialRangeM={Math.max(380, Math.min(2400, Math.round(680 / Math.max(0.25, zoomRef.current))))}
+          onExit={(lastCenter) => {
+            setIsGoogle3D(false);
+            if (lastCenter) {
+              flyToCoordinates(lastCenter.e, lastCenter.n, Math.max(zoomRef.current, 0.72));
+            }
+          }}
         />
       )}
 
@@ -3433,13 +3965,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           {ENABLE_DEV_STUDIO_TOOLS && (
             <button
               type="button"
-              onClick={() => void handleRunStylizeTest()}
+              onClick={() => void handleOpenStylizeStudio()}
               disabled={stylizeBusy}
-              title="Outil studio (dev uniquement) : affiner le rendu via IA + photos Panoramax"
+              title="Studio pilote Miniworld 2K & intégration de visuels de projets"
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>{stylizeBusy ? 'IA…' : 'IA + Panoramax'}</span>
+              <span>{stylizeBusy ? 'Génération 2K…' : 'Miniworld / Projet'}</span>
             </button>
           )}
 
@@ -3815,50 +4347,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               ))}
             </div>
 
-            {(canEnterFree3D || isFree3D) && (
-              <div className="flex items-center gap-0.5 bg-[#EDF2F7] dark:bg-[#1E2A36] p-0.5 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setIsFree3D((v) => !v)}
-                  title={
-                    isFree3D
-                      ? 'Quitter la 3D libre et revenir à la carte isométrique'
-                      : 'Explorer le secteur centré en 3D temps réel (orbite 360°)'
-                  }
-                  className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                    isFree3D
-                      ? 'bg-[#1D5B79] text-white shadow-xs'
-                      : 'text-[#1D5B79] dark:text-[#7EC4E0] hover:bg-white/80 dark:hover:bg-[#141C24]'
-                  }`}
-                >
-                  {isFree3D ? <X className="w-3.5 h-3.5" /> : <Box className="w-3.5 h-3.5" />}
-                  <span>{isFree3D ? 'Quitter 3D' : '3D Libre'}</span>
-                </button>
-                {isFree3D && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setNav3DMode((m) => (m === 'orbit' ? 'pan' : 'orbit'))}
-                      className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md shadow-xs whitespace-nowrap cursor-pointer transition-colors ${
-                        nav3DMode === 'pan'
-                          ? 'bg-[#D97706] text-white'
-                          : 'bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white'
-                      }`}
-                    >
-                      {nav3DMode === 'pan' ? <Hand className="w-3 h-3" /> : <Orbit className="w-3 h-3" />}
-                      <span>{nav3DMode === 'pan' ? 'Pan' : 'Orbite'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setProjection3D((p) => (p === 'persp' ? 'ortho' : 'persp'))}
-                      className="px-2 py-1 text-[11px] font-medium rounded-md bg-white dark:bg-[#141C24] text-[#141C24] dark:text-white shadow-xs whitespace-nowrap cursor-pointer"
-                    >
-                      {projection3D === 'persp' ? 'Persp' : 'Iso'}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (isFree3D) setIsFree3D(false);
+                setIsGoogle3D(true);
+              }}
+              title="Comparer avec la vue 3D photoréaliste Google Maps sur ce secteur (façades, toitures et monuments réels)"
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors cursor-pointer bg-[#EEF6FB] dark:bg-[#162736] text-[#1D5B79] dark:text-[#7EC4E0] border border-[#C6DFEE] dark:border-[#24455E] hover:bg-[#DCEEF9] dark:hover:bg-[#1E3548]"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Google 3D</span>
+            </button>
           </div>
 
           <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
@@ -3987,36 +4487,214 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         </div>
       </div>
 
-      {/* DEV-ONLY IA + PANORAMAX CALIBRATION MODAL (excluded from public GitHub Pages builds) */}
+      {/* LIVE PINNED MINIWORLD / PROJET AVANT-APRÈS SWITCH ON THE MAP */}
+      {ENABLE_DEV_STUDIO_TOOLS && pilotOverlayMeta && !isFree3D && orientation === pilotOverlayMeta.orientation && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 bg-white/95 dark:bg-[#141C24]/95 backdrop-blur-md border border-[#D8E0E8] dark:border-[#283544] rounded-xl shadow-lg px-2 py-1 text-xs">
+          <Layers className="w-3.5 h-3.5 text-[#B45309] ml-1 shrink-0" />
+          <button
+            type="button"
+            onClick={() => pilotOverlayMeta.visible && togglePilotOverlayVisibility()}
+            className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
+              !pilotOverlayMeta.visible
+                ? 'bg-[#1D5B79] text-white'
+                : 'text-[#526273] dark:text-[#93A5B8] hover:bg-[#EDF2F7] dark:hover:bg-[#1E2A36]'
+            }`}
+          >
+            Existant
+          </button>
+          <button
+            type="button"
+            onClick={() => !pilotOverlayMeta.visible && togglePilotOverlayVisibility()}
+            className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
+              pilotOverlayMeta.visible
+                ? 'bg-[#B45309] text-white'
+                : 'text-[#526273] dark:text-[#93A5B8] hover:bg-[#EDF2F7] dark:hover:bg-[#1E2A36]'
+            }`}
+          >
+            {pilotOverlayMeta.hasProject ? 'Projet 2K' : 'Miniworld 2K'}
+          </button>
+          <button
+            type="button"
+            onClick={clearPilotOverlay}
+            title="Retirer la dalle pilote épinglée"
+            className="p-1 text-[#64748B] hover:text-[#141C24] dark:hover:text-white rounded-lg cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* DEV-ONLY MINIWORLD 2K + PROJECT VISUAL STUDIO MODAL (excluded from public GitHub Pages builds) */}
       {ENABLE_DEV_STUDIO_TOOLS && stylizeOpen && (
         <div
           className="fixed inset-0 z-50 bg-[#0F172A]/65 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => !stylizeBusy && setStylizeOpen(false)}
         >
           <div
-            className="w-full max-w-[920px] max-h-[92vh] overflow-y-auto bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-2xl shadow-2xl p-4 sm:p-5 space-y-4 text-[#141C24] dark:text-[#ECF2F8]"
+            className="w-full max-w-[960px] max-h-[92vh] overflow-y-auto bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-2xl shadow-2xl p-4 sm:p-5 space-y-4 text-[#141C24] dark:text-[#ECF2F8]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3 border-b border-[#E2E8F0] dark:border-[#243140] pb-3">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#B45309]" />
                 <h2 className="text-sm font-semibold">
-                  Affinage Studio IA + Panoramax (mode développement uniquement)
+                  Studio Pilote · Maquette Miniworld 2K &amp; Intégration de Projets
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setStylizeOpen(false)}
+                onClick={() => !stylizeBusy && setStylizeOpen(false)}
                 className="p-1 text-[#64748B] hover:text-[#141C24] dark:hover:text-white rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
+            {/* Studio Configuration Controls */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-[#F8FAFC] dark:bg-[#0F1720] border border-[#E2E8F0] dark:border-[#243140] rounded-xl p-3">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#334155] dark:text-[#CBD5E1]">Style de rendu 2K</span>
+                  <div className="flex items-center gap-1 bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] rounded-lg p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setStylizeStylePreset('miniworld')}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                        stylizeStylePreset === 'miniworld'
+                          ? 'bg-[#B45309] text-white'
+                          : 'text-[#526273] dark:text-[#93A5B8]'
+                      }`}
+                    >
+                      Maquette Miniworld
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStylizeStylePreset('ligne-claire')}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                        stylizeStylePreset === 'ligne-claire'
+                          ? 'bg-[#1D5B79] text-white'
+                          : 'text-[#526273] dark:text-[#93A5B8]'
+                      }`}
+                    >
+                      Ligne Claire
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stylizeUseIgnOrtho}
+                    onChange={(e) => setStylizeUseIgnOrtho(e.target.checked)}
+                    className="accent-[#B45309] rounded"
+                  />
+                  <span>Projeter la vraie photo IGN BD ORTHO 20 cm/px sur le LiDAR 3D (verrou 1:1 sans dérive)</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stylizeUsePanoramax}
+                    onChange={(e) => setStylizeUsePanoramax(e.target.checked)}
+                    className="accent-[#B45309] rounded"
+                  />
+                  <span>Utiliser les photos terrain Panoramax (façades &amp; matériaux réels)</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stylizeNeutralLighting}
+                    onChange={(e) => setStylizeNeutralLighting(e.target.checked)}
+                    className="accent-[#B45309] rounded"
+                  />
+                  <span>Albédos diffus neutres (sans ombre figée, pour ombres dynamiques WebGL)</span>
+                </label>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunStylizeTest()}
+                    disabled={stylizeBusy}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#B45309] hover:bg-[#92400E] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>{stylizeBusy ? 'Génération 2K en cours…' : 'Générer ce secteur (2K)'}</span>
+                  </button>
+                  {stylizeResult && !stylizeBusy && !stylizeResult.capturedIs3D && (
+                    <button
+                      type="button"
+                      onClick={() => void pinStylizeResultToMap()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1D5B79] hover:bg-[#174A63] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Épingler sur la carte</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Project visual injection */}
+              <div className="space-y-2 border-t md:border-t-0 md:border-l border-[#E2E8F0] dark:border-[#243140] pt-2.5 md:pt-0 md:pl-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#334155] dark:text-[#CBD5E1]">
+                    Visuels de projet à intégrer (optionnel)
+                  </span>
+                  <label className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] text-[11px] font-medium text-[#1D5B79] dark:text-[#7DD3FC] hover:bg-[#EDF2F7] cursor-pointer">
+                    <Upload className="w-3 h-3" />
+                    <span>Importer (max 2)</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleUploadProjectVisuals(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
+
+                {stylizeProjectImages.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    {stylizeProjectImages.map((src, idx) => (
+                      <div key={idx} className="relative group">
+                        <img
+                          src={src}
+                          alt={`Visuel projet ${idx + 1}`}
+                          className="h-12 w-16 object-cover rounded-lg border border-[#D8E0E8] dark:border-[#283544]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStylizeProjectImages((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#0F172A] text-white flex items-center justify-center text-[10px] cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <input
+                  type="text"
+                  value={stylizeProjectBrief}
+                  onChange={(e) => setStylizeProjectBrief(e.target.value)}
+                  placeholder="Ex : Remplacer la parcelle centrale par cet immeuble bois/pierre R+4 avec parc…"
+                  className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#141C24] border border-[#D8E0E8] dark:border-[#283544] text-[#141C24] dark:text-white placeholder:text-[#94A3B8] focus:outline-none focus:ring-1 focus:ring-[#B45309]"
+                />
+              </div>
+            </div>
+
             {stylizeBusy && (
-              <div className="py-10 flex flex-col items-center justify-center gap-3 text-xs text-[#526273] dark:text-[#93A5B8]">
+              <div className="py-8 flex flex-col items-center justify-center gap-3 text-xs text-[#526273] dark:text-[#93A5B8]">
                 <div className="w-6 h-6 border-2 border-[#B45309] border-t-transparent rounded-full animate-spin" />
-                <span>Récupération des photos Panoramax et génération de l'aperçu comparatif…</span>
+                <span>
+                  Synthèse 2K {stylizeStylePreset === 'miniworld' ? 'Maquette Miniworld' : 'Ligne Claire'} en cours…
+                </span>
                 {stylizeBeforeUrl && (
                   <img
                     src={stylizeBeforeUrl}
@@ -4033,12 +4711,27 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               </div>
             )}
 
+            {!stylizeResult && !stylizeBusy && stylizeBeforeUrl && (
+              <div className="space-y-2">
+                <div className="text-xs text-[#526273] dark:text-[#93A5B8]">
+                  Cadrage source capturé (base 3D IGN/LiDAR corrigée) :
+                </div>
+                <div className="relative w-full max-w-[440px] aspect-square mx-auto rounded-xl overflow-hidden border border-[#D8E0E8] dark:border-[#283544] bg-[#E6E0D4]">
+                  <img
+                    src={stylizeBeforeUrl}
+                    alt="Cadrage source de la carte"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+              </div>
+            )}
+
             {stylizeResult && !stylizeBusy && (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#526273] dark:text-[#93A5B8]">
                   <span>
                     {stylizeResult.label} · {stylizeResult.panoramaxCount} photo(s) Panoramax ·{' '}
-                    {(stylizeResult.durationMs / 1000).toFixed(1)} s
+                    {(stylizeResult.durationMs / 1000).toFixed(1)} s · 2K
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -4051,19 +4744,19 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                     </button>
                     <a
                       href={stylizeResult.afterUrl}
-                      download={`affinage_ia_${selectedPlaceId}.png`}
+                      download={`${stylizeResult.stylePreset}_2k_${selectedPlaceId}.png`}
                       className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1D5B79] text-white font-medium hover:bg-[#174A63]"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Télécharger PNG</span>
+                      <span>Télécharger PNG 2K</span>
                     </a>
                   </div>
                 </div>
 
-                <div className="relative w-full aspect-square max-h-[62vh] mx-auto rounded-xl overflow-hidden border border-[#D8E0E8] dark:border-[#283544] bg-[#E6E0D4]">
+                <div className="relative w-full aspect-square max-h-[58vh] mx-auto rounded-xl overflow-hidden border border-[#D8E0E8] dark:border-[#283544] bg-[#E6E0D4]">
                   <img
                     src={stylizeResult.beforeUrl}
-                    alt="Rendu WebGL actuel"
+                    alt="Base 3D IGN actuelle"
                     className="absolute inset-0 w-full h-full object-contain"
                   />
                   <div
@@ -4072,7 +4765,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                   >
                     <img
                       src={stylizeResult.afterUrl}
-                      alt="Rendu affiné IA + Panoramax"
+                      alt="Rendu Miniworld 2K"
                       className="w-full h-full object-contain"
                     />
                   </div>
@@ -4081,15 +4774,19 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                     style={{ left: `${stylizeSplit}%` }}
                   />
                   <span className="absolute top-2 left-2 px-2 py-0.5 text-[11px] font-semibold bg-black/65 text-white rounded">
-                    WebGL actuel
+                    Base IGN
                   </span>
                   <span className="absolute top-2 right-2 px-2 py-0.5 text-[11px] font-semibold bg-[#B45309]/90 text-white rounded">
-                    IA + Panoramax
+                    {stylizeResult.hasProject
+                      ? 'Projet 2K'
+                      : stylizeResult.stylePreset === 'miniworld'
+                        ? 'Miniworld 2K'
+                        : 'Ligne Claire 2K'}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-3 text-xs">
-                  <span className="text-[#526273] whitespace-nowrap">Comparaison</span>
+                  <span className="text-[#526273] whitespace-nowrap">Avant / Après</span>
                   <input
                     type="range"
                     min={0}
@@ -4100,12 +4797,25 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                   />
                 </div>
 
-                {stylizeResult.panoramaxThumbs.length > 0 && (
+                {(stylizeResult.ignOrthoThumb || stylizeResult.panoramaxThumbs.length > 0) && (
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-medium text-[#526273]">
-                      Références terrain Panoramax utilisées :
+                      Sources réelles injectées ({stylizeResult.ignOrthoThumb ? `IGN BD ORTHO ${stylizeResult.spanM} m` : 'Sans ortho'}
+                      {stylizeResult.panoramaxThumbs.length > 0 ? ` · ${stylizeResult.panoramaxThumbs.length} photo(s) Panoramax` : ''}) :
                     </div>
                     <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {stylizeResult.ignOrthoThumb && (
+                        <div className="relative shrink-0">
+                          <img
+                            src={stylizeResult.ignOrthoThumb}
+                            alt="Orthophoto aérienne IGN BD ORTHO 20 cm/px"
+                            className="h-16 w-16 object-cover rounded-lg border border-[#B45309]/50"
+                          />
+                          <span className="absolute bottom-0.5 left-0.5 right-0.5 text-[9px] text-center font-semibold bg-black/70 text-white rounded px-0.5 truncate">
+                            IGN Ortho
+                          </span>
+                        </div>
+                      )}
                       {stylizeResult.panoramaxThumbs.map((src, idx) => (
                         <img
                           key={idx}

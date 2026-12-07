@@ -3603,7 +3603,9 @@ export function synthesizeIgnVectorMultipass(params: {
       (b.roofType === 'slate' || (roofStats.slateRatio >= 0.26 && roofStats.terraRatio < 0.22));
     // Concave U/L/courtyard palaces have a large OBB minorSpan even though their wings are 12-16 m wide!
     const isWideSpanHall =
-      obbFillRatio >= 0.72 && ((minorSpan >= 22.0 && area >= 520) || minorSpan >= 27.0);
+      (obbFillRatio >= 0.72 && ((minorSpan >= 22.0 && area >= 520) || minorSpan >= 27.0)) ||
+      (obbFillRatio >= 0.50 && minorSpan >= 26.0 && area >= 700) ||
+      (area >= 1600 && minorSpan >= 20.0);
     const isHighRiseTower = wallH >= 19.5 && roofStats.terraRatio < 0.34 && roofStats.slateRatio < 0.28;
     const isLargeModernBlock =
       (b.usage === 'industriel' || b.era === 'moderne' || b.era === 'contemporain') &&

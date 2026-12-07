@@ -1,0 +1,85 @@
+name: Générer Bordeaux Miniworld 4K (Bunny CDN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Mode de génération'
+        required: true
+        default: 'bordeaux-complet-4k'
+        type: choice
+        options:
+          - bordeaux-complet-4k
+          - pilote-4-dalles
+          - reconstruire-manifeste
+      orientation:
+        description: 'Orientation isométrique'
+        required: true
+        default: 'SE'
+        type: choice
+        options:
+          - SE
+          - NE
+          - SO
+          - NO
+          - PLAN
+      force:
+        description: 'Forcer la régénération même si la dalle existe déjà sur Bunny'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  bake-miniworld:
+    if: ${{ inputs.mode != 'reconstruire-manifeste' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Générer les dalles 4K (tranche ${{ matrix.shard }}/4 -> Bunny Storage)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          PILOT_FLAG: ${{ inputs.mode == 'pilote-4-dalles' && '--pilot' || '' }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --shard=${{ matrix.shard }}/4
+          --concurrency=2
+          --upload
+          --bunny-only
+          $PILOT_FLAG
+          $FORCE_FLAG
+
+  rebuild-manifest:
+    if: ${{ always() && !cancelled() }}
+    needs: [bake-miniworld]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Publier manifest.json complet sur Bunny Storage
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --orientation=${{ inputs.orientation }}
+          --rebuild-manifest

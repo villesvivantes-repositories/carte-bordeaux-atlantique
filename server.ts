@@ -918,9 +918,16 @@ async function startServer() {
         baseImageDataUrl?: string;
         centerE?: number;
         centerN?: number;
+        spanM?: number;
         view?: MapOrientation | '3D';
         label?: string;
         usePanoramax?: boolean;
+        useIgnOrtho?: boolean;
+        isOrthoLidarGuide?: boolean;
+        neutralLighting?: boolean;
+        stylePreset?: 'miniworld' | 'ligne-claire';
+        projectImages?: string[];
+        projectBrief?: string;
       };
 
       if (
@@ -947,6 +954,12 @@ async function startServer() {
         return;
       }
 
+      const spanM = Math.max(
+        100,
+        Math.min(2800, Number.isFinite(Number(body.spanM)) ? Number(body.spanM) : 560),
+      );
+      const isOrthoLidarGuide = body.isOrthoLidarGuide === true;
+
       const ai = getGeminiClient();
       if (!ai) {
         res.status(503).json({
@@ -963,16 +976,59 @@ async function startServer() {
       }
       const baseMime = body.baseImageDataUrl.startsWith('data:image/jpeg')
         ? 'image/jpeg'
-        : 'image/png';
+        : body.baseImageDataUrl.startsWith('data:image/webp')
+          ? 'image/webp'
+          : 'image/png';
 
-      // Fetch up to 2 real live Panoramax street-level facade photos around the exact map focus
-      const panoramaxUrls =
-        body.usePanoramax === false ? [] : await searchLivePanoramaxThumbs(centerE, centerN, 320);
-      const panoramaxRefs =
-        panoramaxUrls.length > 0 ? await fetchPanoramaxRefImages(panoramaxUrls, null, 2) : [];
+      const stylePreset: 'miniworld' | 'ligne-claire' =
+        body.stylePreset === 'ligne-claire' ? 'ligne-claire' : 'miniworld';
+      const projectBrief =
+        typeof body.projectBrief === 'string' ? body.projectBrief.trim().slice(0, 600) : '';
+
+      // Validate up to 2 optional user-uploaded project reference visuals (renderings, perspectives, site plans)
+      const projectRefs: Array<{ data: string; mimeType: string }> = [];
+      if (Array.isArray(body.projectImages)) {
+        for (const rawImg of body.projectImages.slice(0, 2)) {
+          if (typeof rawImg !== 'string' || rawImg.length > 10_000_000) continue;
+          const m = rawImg.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/);
+          if (!m) continue;
+          projectRefs.push({
+            mimeType: m[1] === 'image/jpg' ? 'image/jpeg' : m[1],
+            data: m[2],
+          });
+        }
+      }
+
+      // Only fetch a separate top-down ortho when NOT already using the pre-projected 3D Ortho+LiDAR guide
+      // (sending a separate North-Up ortho alongside a rotated 45° isometric view causes angle & geography drift!)
+      const halfSpan = spanM * 0.5;
+      const shouldFetchFlatOrtho = !isOrthoLidarGuide && body.useIgnOrtho === true;
+      const [ignOrthoRef, panoramaxRefs] = await Promise.all([
+        shouldFetchFlatOrtho
+          ? getIgnOverviewImage({
+              minE: centerE - halfSpan,
+              minN: centerN - halfSpan,
+              maxE: centerE + halfSpan,
+              maxN: centerN + halfSpan,
+              layer: 'ortho',
+              width: 1024,
+              height: 1024,
+            })
+              .then(({ buffer, contentType }) => ({
+                data: buffer.toString('base64'),
+                mimeType: contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/jpeg',
+              }))
+              .catch(() => null)
+          : Promise.resolve(null),
+        body.usePanoramax === false
+          ? Promise.resolve([])
+          : searchLivePanoramaxThumbs(centerE, centerN, Math.min(360, Math.round(spanM * 0.65))).then(
+              (urls) => (urls.length > 0 ? fetchPanoramaxRefImages(urls, null, 2) : []),
+            ),
+      ]);
 
       const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
-      const styleMaster = getStyleMasterInline();
+      const styleMaster = stylePreset === 'ligne-claire' ? getStyleMasterInline() : null;
       const hasMaster = Boolean(styleMaster);
       if (styleMaster) {
         parts.push({ inlineData: styleMaster });
@@ -984,9 +1040,23 @@ async function startServer() {
         },
       });
       const baseIdx = hasMaster ? 2 : 1;
-      const panoStartIdx = baseIdx + 1;
+
+      let nextIdx = baseIdx + 1;
+      const orthoIdx = ignOrthoRef ? nextIdx++ : null;
+      if (ignOrthoRef) {
+        parts.push({ inlineData: ignOrthoRef });
+      }
+
+      const panoStartIdx = panoramaxRefs.length > 0 ? nextIdx : null;
       for (const panoImg of panoramaxRefs) {
         parts.push({ inlineData: panoImg });
+        nextIdx++;
+      }
+
+      const projectStartIdx = projectRefs.length > 0 ? nextIdx : null;
+      for (const projImg of projectRefs) {
+        parts.push({ inlineData: projImg });
+        nextIdx++;
       }
 
       const viewModeLabel =
@@ -994,39 +1064,93 @@ async function startServer() {
           ? 'top-down 90-degree orthographic plan'
           : body.view === '3D'
             ? '3D aerial perspective'
-            : '35.264-degree orthographic isometric';
+            : `35.264-degree orthographic isometric (${body.view || 'SE'} viewing direction)`;
 
-      const panoramaxBlock =
-        panoramaxRefs.length > 0
+      const orthoBlock =
+        orthoIdx !== null
           ? [
-              `- IMAGE #${panoStartIdx}${panoramaxRefs.length > 1 ? ` & IMAGE #${panoStartIdx + 1}` : ''} = REAL LOCAL PANORAMAX STREET-LEVEL PHOTOS AT THIS EXACT LOCATION (${body.label || `${Math.round(centerE)}E / ${Math.round(centerN)}N`}).`,
-              '  * Use these photos STRICTLY as a local architectural material, facade stonework, roof material, shutter, balustrade, and color guide (NEVER copy their street-level camera angle, sky, horizon, or perspective!).',
-              '  * Apply their real observed materials onto the buildings of IMAGE #' +
-                baseIdx +
-                ': warm Bordeaux blonde limestone (pierre blonde), classical sculpted cornices, mansard slate & zinc roofs, warm Gironde terracotta canal tiles, wrought-iron balconies, timber cladding, and authentic pavement/stonework hues.',
+              `- IMAGE #${orthoIdx} = REAL 20 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPH OF THIS EXACT ${Math.round(spanM)}m × ${Math.round(spanM)}m SECTOR (North is UP).`,
+              `  * Use IMAGE #${orthoIdx} ONLY as a color/material clue for roof surfaces, while keeping 100% of geometry, camera rotation, framing, and scale STRICTLY LOCKED to IMAGE #${baseIdx}.`,
             ]
           : [];
 
-      const prompt = [
-        `Stylize IMAGE #${baseIdx} (an exact LiDAR HD + IGN BD TOPO ${viewModeLabel} view of ${body.label || 'Bordeaux / Gironde'}) into a razor-sharp Franco-Belgian Ligne Claire architectural illustration matching IMAGE #1.`,
-        ...(hasMaster
+      const panoramaxBlock =
+        panoStartIdx !== null && panoramaxRefs.length > 0
           ? [
-              '- IMAGE #1 = STYLE & LINEWORK MASTER (Bordeaux Ligne Claire micro-engraving craft). Match its luminous sunlit high-key palette, crisp 1px dark-ink architectural linework, sculpted mansard/slate and terracotta roof detailing, warm limestone facades, micro-textured foliage canopies, refined plaza paving, and delicate shadows.',
+              `- IMAGE #${panoStartIdx}${panoramaxRefs.length > 1 ? ` & IMAGE #${panoStartIdx + 1}` : ''} = REAL LOCAL PANORAMAX STREET-LEVEL PHOTOS AT THIS EXACT LOCATION (${body.label || `${Math.round(centerE)}E / ${Math.round(centerN)}N`}).`,
+              '  * Use these photos strictly as a local facade stonework, window rhythm, shutter, balcony, cornice, and material reference (NEVER copy their street-level perspective, sky, or layout!).',
             ]
-          : []),
-        `- IMAGE #${baseIdx} = AUTHORITATIVE 3D GEOMETRY & PIXEL-ALIGNMENT LOCK. Every building footprint, roof mass, courtyard, street, tramway/quay, bridge, river bank, plaza, and tree position in IMAGE #${baseIdx} comes from real IGN LiDAR HD & BD TOPO data.`,
-        ...panoramaxBlock,
-        'STRICT RULES:',
-        `1. EXACT 1:1 PIXEL ALIGNMENT: Keep 100% of building footprints, roof ridges, streets, quays, river shorelines, bridges, plazas, and trees locked to their exact pixel coordinates and proportions in IMAGE #${baseIdx} so a Before/After curtain aligns seamlessly.`,
-        '2. ARCHITECTURAL ELEVATION: Upgrade simplified procedural volumes into authentic, richly detailed Ligne Claire architecture — refined window rhythms, limestone quoins, cornices, dormers (lucarnes), mansard slate roofs on historic monuments/palaces (e.g. Place de la Bourse, Quais de Bordeaux), warm terracotta canal roofs with delicate ridge tiles on surrounding townhouses, crisp stone plazas and Miroir d’eau / quay gardens where present.',
-        '3. CRISP MICRO-SCALE FOLIA & WATER: Render trees with fine clustered foliage tufts and 1px ink outlines matching exact positions; keep the Garonne / water luminous and smooth with subtle engraved surface texture and reflections.',
-        '4. ZERO DRIFT, ZERO TEXT, ZERO BORDERS: Full-bleed edge-to-edge frame, no labels, no UI, no watermarks, no white margins, no invented roads or extra buildings.',
-      ].join('\n');
+          : [];
+
+      const hasProject = projectRefs.length > 0 || projectBrief.length > 0;
+      const projectBlock = hasProject
+        ? [
+            ...(projectStartIdx !== null && projectRefs.length > 0
+              ? [
+                  `- IMAGE #${projectStartIdx}${projectRefs.length > 1 ? ` & IMAGE #${projectStartIdx + 1}` : ''} = ARCHITECTURAL / URBAN PROJECT VISUAL REFERENCE(S) TO INTEGRATE INTO THE MAP.`,
+                  '  * Carefully read the building massing, facade materials, roof design, balconies, landscaping, and public space shown in the project reference(s).',
+                ]
+              : []),
+            ...(projectBrief
+              ? [`- PROJECT INTEGRATION BRIEF: "${projectBrief}"`]
+              : []),
+            `- SEAMLESS PROJECT INTEGRATION RULE: Insert and integrate this architectural/urban project naturally at the target site inside IMAGE #${baseIdx} at the EXACT same ${viewModeLabel} camera angle, miniature scale, and afternoon sunlight/shadow direction. Keep the outer 15% border ring and all surrounding streets, blocks, and neighboring buildings 100% PIXEL-LOCKED to IMAGE #${baseIdx}.`,
+          ]
+        : [];
+
+      const neutralLighting = body.neutralLighting !== false;
+      const lightingFinishLine = neutralLighting
+        ? `4. NEUTRAL DIFFUSE ALBEDO FOR LIVE SHADOWS: Render under bright, even, soft overhead diffuse daylight (slight luminous overcast museum-studio lighting) with crisp micro-contrast and delicate ambient-occlusion contact shading ONLY — NO long hard directional cast shadows on streets or roofs (dynamic sun shadows will be projected in real time by WebGL!). Razor-sharp 2K detail edge-to-edge, ZERO text, ZERO labels, ZERO borders.`
+        : `4. MINIWORLD SCALE-MODEL FINISH: Refine tree canopies in-place into sculpted fluffy sunlit miniature foliage; crisp stone sidewalks, road markings, tram tracks (only where present in IMAGE #${baseIdx}), and tiny realistic miniature vehicles strictly aligned to the real roads of IMAGE #${baseIdx}. Crisp golden-afternoon scale-model lighting matching IMAGE #${baseIdx}'s shadow direction, razor-sharp 2K detail edge-to-edge, ZERO text, ZERO labels, ZERO borders.`;
+
+      const prompt =
+        stylePreset === 'miniworld'
+          ? isOrthoLidarGuide
+            ? [
+                `Perform an ultra-crisp, PIXEL-LOCKED 1:1 architectural miniature restoration of IMAGE #${baseIdx} (${body.label || 'Bordeaux / Gironde'}, ${viewModeLabel}) in the exact craft style of "Miniworld Paris" (museum-grade physical scale model photography).`,
+                `- IMAGE #${baseIdx} = REAL 3D IGN LiDAR HD + 20 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY ALREADY PROJECTED AT THE EXACT ${viewModeLabel} ANGLE AND SCALE.`,
+                ...panoramaxBlock,
+                ...projectBlock,
+                'ABSOLUTE ZERO-HALLUCINATION & 1:1 GEOGRAPHY LOCK (HIGHEST PRIORITY):',
+                `1. STRICT PIXEL-FOR-PIXEL REGISTRATION: Keep EVERY SINGLE building footprint, roof silhouette, courtyard, plaza, lawn, water surface, road curb, crosswalk, bridge, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #${baseIdx} (except inside the targeted project parcel if a project is specified). NEVER rotate the camera, NEVER zoom out or re-frame, NEVER invent a river, plaza, monument, or street that is not already present in IMAGE #${baseIdx}!`,
+                `2. CLEAN UP VERTICAL LIDAR WALLS INTO AUTHENTIC FACADES: Because IMAGE #${baseIdx} is a 3D heightfield textured from above, vertical building sides look slightly stretched/blurred. Re-sculpt ONLY those vertical building walls in-place into razor-sharp miniature Bordeaux blonde limestone (pierre blonde) or matching modern facades with deeply recessed dark-glazed windows, shutters, carved stone cornices, wrought-iron balconies, and crisp ground-floor arcades/shopfronts.`,
+                `3. SHARPEN REAL OBSERVED ROOFS & COURTYARDS: Preserve the EXACT roof type, shape, and real color of every building visible in IMAGE #${baseIdx} — sharpen real slate/zinc mansards with crisp dormers and ridges, sharpen real terracotta tiled roofs with authentic weathered ochre/sienna/terracotta patina and chimneys, keep flat gravel/concrete/green/terrace roofs flat and realistic (NEVER invent fake pitched roofs on flat roofs!). Refine tree canopies in-place into sculpted fluffy miniature foliage and polish roads, tram tracks (only where present in IMAGE #${baseIdx}), and tiny realistic vehicles strictly along real roads.`,
+                lightingFinishLine,
+              ].join('\n')
+            : [
+                `Transform IMAGE #${baseIdx} (${body.label || 'Bordeaux / Gironde'}, ${viewModeLabel}) into an ultra-crisp, museum-grade hand-crafted architectural miniature diorama map inspired by "Miniworld Paris".`,
+                `- IMAGE #${baseIdx} = AUTHORITATIVE 3D GEOMETRY, CAMERA ANGLE & PIXEL-ALIGNMENT LOCK.`,
+                ...orthoBlock,
+                ...panoramaxBlock,
+                ...projectBlock,
+                'STRICT 1:1 GEOGRAPHY & MINIWORLD RULES:',
+                `1. EXACT 1:1 PIXEL & ANGLE LOCK: Keep EVERY street, intersection, building footprint, roof shape, courtyard, plaza, bridge, riverbank, and outer border 100% locked to IMAGE #${baseIdx} (NEVER rotate, zoom out, or invent new geography!).`,
+                '2. HYPER-CRISP MINIATURE ARCHITECTURE: Replace simplified surfaces in-place with jewel-like miniature maquette detail — authentic Bordeaux blonde limestone facades with crisp recessed windows, shutters, iron balconies, cornices, realistic flat gravel/terrace roofs where flat, weathered slate mansards with dormers on historic landmarks, and varied warm terracotta tile roofs on townhouses.',
+                '3. TACTILE MICRO-SCALE LANDSCAPE: Sculpt lush fluffy miniature tree canopies at exact positions, crisp stone sidewalks, road markings, and tiny realistic vehicles strictly along real roads.',
+                '4. MUSEUM SCALE-MODEL LIGHTING: Uniform golden-afternoon sunlight matching IMAGE #${baseIdx}, razor-sharp 2K definition edge-to-edge, NO text, NO labels, NO borders.',
+              ].join('\n')
+          : [
+              `Stylize IMAGE #${baseIdx} (${isOrthoLidarGuide ? 'real 3D IGN LiDAR HD + BD ORTHO 20 cm/px' : 'real IGN LiDAR HD + BD TOPO'} ${viewModeLabel} view of ${body.label || 'Bordeaux / Gironde'}) into a razor-sharp Franco-Belgian Ligne Claire architectural illustration matching IMAGE #1.`,
+              ...(hasMaster
+                ? [
+                    '- IMAGE #1 = STYLE & LINEWORK MASTER (Bordeaux Ligne Claire micro-engraving craft). Match its luminous sunlit high-key palette, crisp 1px dark-ink architectural linework, sculpted mansard/slate and terracotta roof detailing, warm limestone facades, micro-textured foliage canopies, refined plaza paving, and delicate shadows.',
+                  ]
+                : []),
+              `- IMAGE #${baseIdx} = AUTHORITATIVE 3D GEOMETRY & PIXEL-ALIGNMENT LOCK. Every building footprint, roof shape, courtyard, street, tramway/quay, bridge, river bank, plaza, and tree position comes from real IGN data.`,
+              ...orthoBlock,
+              ...panoramaxBlock,
+              ...projectBlock,
+              'STRICT RULES:',
+              `1. EXACT 1:1 PIXEL & ANGLE LOCK: Keep 100% of building footprints, roof ridges, streets, quays, river shorelines, bridges, plazas, and trees locked to their exact (x, y) pixel coordinates in IMAGE #${baseIdx} (NEVER rotate, zoom out, or invent new geography!).`,
+              '2. ARCHITECTURAL ELEVATION IN-PLACE: Convert stretched walls and raw ortho surfaces into refined Ligne Claire architecture — authentic window rhythms, limestone quoins, cornices, dormers, slate mansards, flat terraces, and terracotta roofs matching the exact real shapes in IMAGE #${baseIdx}.',
+              '3. CRISP MICRO-SCALE FOLIA & WATER: Render trees with fine clustered foliage tufts and 1px ink outlines at exact positions; keep water luminous and smooth.',
+              '4. ZERO DRIFT, ZERO TEXT, ZERO BORDERS: Full-bleed edge-to-edge frame, no labels, no UI, no watermarks, no white margins.',
+            ].join('\n');
 
       parts.push({ text: prompt });
 
       const selectedModel = 'gemini-nano-banana-2.1';
-      const TIMEOUT_MS = 54_000;
+      const TIMEOUT_MS = 75_000;
       const response = await Promise.race([
         ai.models.generateContent({
           model: selectedModel,
@@ -1066,10 +1190,19 @@ async function startServer() {
 
       res.json({
         dataUrl: `data:${outMime};base64,${outBase64}`,
+        ignOrthoThumb: isOrthoLidarGuide
+          ? body.baseImageDataUrl
+          : ignOrthoRef
+            ? `data:${ignOrthoRef.mimeType};base64,${ignOrthoRef.data}`
+            : null,
+        isOrthoLidarGuide,
+        spanM: Math.round(spanM),
         panoramaxCount: panoramaxRefs.length,
         panoramaxThumbs: panoramaxRefs.map((p) => `data:${p.mimeType};base64,${p.data}`),
         durationMs: Date.now() - startMs,
         model: selectedModel,
+        stylePreset,
+        hasProject,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

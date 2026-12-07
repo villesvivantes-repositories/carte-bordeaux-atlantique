@@ -58,6 +58,8 @@ export interface MultipassShaderUniforms {
   uHasBurnMask: { value: number };
   /** Active camera orientation azimuth in radians (SE=45°, NE=135°, SO=-45°, NO=-135°, PLAN=0°) */
   uOrientAz: { value: number };
+  /** 1.0 when uAlbedoMap is a pre-baked Miniworld 2K photographic maquette albedo (preserves pure colors + dynamic LiDAR shadows, disables cartoon ink/noise) */
+  uIsMiniworld: { value: number };
 }
 
 let dummyBlackTex: THREE.DataTexture | null = null;
@@ -121,6 +123,7 @@ export function createMultipassPainterlyMaterial(
     uBurnMask: { value: getDummyBlackTexture() },
     uHasBurnMask: { value: 0.0 },
     uOrientAz: { value: (45 * Math.PI) / 180 },
+    uIsMiniworld: { value: 0.0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -191,6 +194,7 @@ export function createMultipassPainterlyMaterial(
       uniform sampler2D uBurnMask;
       uniform float uHasBurnMask;
       uniform float uOrientAz;
+      uniform float uIsMiniworld;
 
       varying vec2 vScreenUv;
 
@@ -632,8 +636,8 @@ export function createMultipassPainterlyMaterial(
         float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
         float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
 
-        // All-Zoom Crisp Edge-Aware Sharpening (keeps real IGN BD ORTHO razor-sharp at wide zoom-out AND close-up!)
-        if (uDaMode < 2.5) {
+        // All-Zoom Crisp Edge-Aware Sharpening (skip on 2K Miniworld tiles which are already natively razor-sharp!)
+        if (uDaMode < 2.5 && uIsMiniworld < 0.5) {
           float sharpAmt = mix(0.28, 0.46, max(zoomT, regionalT * 0.90));
           vec2 sOff = uTexelSize * mix(0.58, 0.38, zoomT);
           vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
@@ -864,13 +868,20 @@ export function createMultipassPainterlyMaterial(
           isUncoveredWet = (1.0 - subMask) * tidalCov;
         }
 
-        // Subtle natural silt-current tonal variation on Garonne/Dordogne/Estuaire & calm depth sheen on Médoc lakes
+        // Unified world-continuous Garonne/Estuaire golden-silt water pigment (eliminates tile-to-tile water seams!)
         if (inlandCov > 0.05) {
-          float riverFlow = fbm(mosaicUv * 22.0 + vec2(1.7, -2.3));
-          float siltFine = noise2(mosaicUv * 85.0);
+          float riverFlow = fbm(mosaicUv * 18.0 + vec2(1.7, -2.3));
+          float riverSwell = fbm(mosaicUv * 44.0 + vec2(-3.1, 2.6));
+          float siltFine = noise2(mosaicUv * 95.0);
           if (isSiltyEstuary > 0.5) {
-            // Subtle swirling golden-silt currents along the Garonne & Gironde estuary
-            albSrgb *= 0.94 + 0.12 * riverFlow + 0.03 * (siltFine - 0.5);
+            vec3 garonneBase = mix(vec3(0.55, 0.44, 0.31), vec3(0.66, 0.54, 0.39), riverFlow * 0.65 + riverSwell * 0.35);
+            garonneBase += vec3(0.025, 0.020, 0.012) * (siltFine - 0.5);
+            // Preserve crisp bright boats, piers & wakes painted above the water on Miniworld tiles
+            float albMaxC = max(albSrgb.r, max(albSrgb.g, albSrgb.b));
+            float albMinC = min(albSrgb.r, min(albSrgb.g, albSrgb.b));
+            float isBoatOrWake = uIsMiniworld * smoothstep(0.68, 0.84, albMaxC) * (1.0 - smoothstep(0.14, 0.28, albMaxC - albMinC));
+            float unifyW = smoothstep(0.06, 0.55, inlandCov) * (1.0 - isBoatOrWake * 0.85);
+            albSrgb = mix(albSrgb, garonneBase, unifyW);
           } else {
             // Gentle calm deep-freshwater tonal variation on lakes & rivers
             albSrgb *= 0.96 + 0.08 * riverFlow;
@@ -914,15 +925,15 @@ export function createMultipassPainterlyMaterial(
         float archNEdge = nEdge * (1.0 - roofInternalMask * 0.95);
         float crispEdge = clamp(max(archNEdge * 0.72, hEdge * (1.0 - isGreen * 0.72) * 0.76), 0.0, 1.0) * (1.0 - onTileOuterEdge);
 
-        // Preserve pure curated pigments on water/foreshore & in Ligne Claire; apply DesLauriers wash on land in Gouache/Aquarelle
+        // Preserve pure curated pigments on water/foreshore, Miniworld 2K tiles & Ligne Claire; apply DesLauriers wash on land in Gouache/Aquarelle
         vec3 harmonized = harmonizeEditorialPigment(albSrgb, mosaicUv, isAnyTidal);
-        float harmWeight = isLigneClaire
-          ? (uPackVersion >= 1.5 ? 0.10 : 0.0)
+        float harmWeight = (isLigneClaire || uIsMiniworld > 0.5)
+          ? (uIsMiniworld > 0.5 ? 0.0 : (uPackVersion >= 1.5 ? 0.10 : 0.0))
           : ((uPackVersion >= 1.5 ? 0.22 : 0.65) * mix(1.0, 0.45, zoomT) * (1.0 - isAnyTidal));
         vec3 baseSrgb = mix(albSrgb, harmonized, harmWeight);
 
-        // Zoom-Adaptive Crisp Miniature-Scale Micro-Detail Synthesis (world-continuous mosaicUv -> zero tile seams!)
-        float groundDetailT = smoothstep(0.75, 3.4, uZoom);
+        // Zoom-Adaptive Crisp Miniature-Scale Micro-Detail Synthesis (skip on Miniworld 2K tiles which already carry true architectural detail)
+        float groundDetailT = smoothstep(0.75, 3.4, uZoom) * (1.0 - uIsMiniworld);
         if (groundDetailT > 0.02 && uDaMode < 2.5) {
           float isGround = (1.0 - smoothstep(0.045, 0.11, heightVal)) * (1.0 - step(0.46, haoRaw.b)) * (1.0 - isWater);
           vec2 isoUv = vec2(mosaicUv.x * 0.7071 + mosaicUv.y * 0.7071, -mosaicUv.x * 0.7071 + mosaicUv.y * 0.7071);
@@ -1025,21 +1036,24 @@ export function createMultipassPainterlyMaterial(
         float ndlCrisp = clamp(ndlRaw, 0.0, 1.0);
         float ndlWrap  = clamp((ndlRaw + 0.24) / 1.24, 0.0, 1.0);
 
+        float effMiniLand = uIsMiniworld * (1.0 - isWater);
         float castShadow = 1.0;
         float shadowDistNorm = 0.0;
-        if (uPackVersion >= 1.5) {
-          vec3 cyclesSunDir = normalize(uBakedSunDir);
-          float cyclesNdl = max(0.0, dot(Nlit, cyclesSunDir));
-          float cyclesVis = cyclesNdl > 0.08 ? clamp(haoRaw.b / cyclesNdl, 0.0, 1.0) : 1.0;
-          float cyclesCastShadow = mix(1.0, cyclesVis, clamp(uShadowStrength * 0.94, 0.0, 0.94));
-          float sunAlign = smoothstep(0.82, 0.985, dot(sunDirN, cyclesSunDir));
-          vec2 liveRes = sunAlign < 0.99 ? computeSoftCastShadow(sampleUv, heightVal, 0.0, isWater, isLigneClaire) : vec2(cyclesCastShadow, 0.15);
-          castShadow = mix(liveRes.x, cyclesCastShadow, sunAlign);
-          shadowDistNorm = mix(liveRes.y, 0.15, sunAlign);
-        } else {
-          vec2 shadowRes = computeSoftCastShadow(sampleUv, heightVal, haoRaw.b, isWater, isLigneClaire);
-          castShadow = shadowRes.x;
-          shadowDistNorm = shadowRes.y;
+        if (effMiniLand < 0.99) {
+          if (uPackVersion >= 1.5) {
+            vec3 cyclesSunDir = normalize(uBakedSunDir);
+            float cyclesNdl = max(0.0, dot(Nlit, cyclesSunDir));
+            float cyclesVis = cyclesNdl > 0.08 ? clamp(haoRaw.b / cyclesNdl, 0.0, 1.0) : 1.0;
+            float cyclesCastShadow = mix(1.0, cyclesVis, clamp(uShadowStrength * 0.94, 0.0, 0.94));
+            float sunAlign = smoothstep(0.82, 0.985, dot(sunDirN, cyclesSunDir));
+            vec2 liveRes = sunAlign < 0.99 ? computeSoftCastShadow(sampleUv, heightVal, 0.0, isWater, isLigneClaire) : vec2(cyclesCastShadow, 0.15);
+            castShadow = mix(liveRes.x, cyclesCastShadow, sunAlign);
+            shadowDistNorm = mix(liveRes.y, 0.15, sunAlign);
+          } else {
+            vec2 shadowRes = computeSoftCastShadow(sampleUv, heightVal, haoRaw.b, isWater, isLigneClaire);
+            castShadow = shadowRes.x;
+            shadowDistNorm = shadowRes.y;
+          }
         }
 
         float grazingSun = smoothstep(0.55, 0.10, sunDirN.y);
@@ -1053,9 +1067,9 @@ export function createMultipassPainterlyMaterial(
         vec3 hemiAmb = mix(shadowLin * 0.92, skyLin * 0.94, hemiUp) * (uAmbientPower * 0.76 * aoVal);
         vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.46 : 1.52));
 
-        vec3 litLin = albLin * (hemiAmb + sunContrib);
+        vec3 stdLitLin = albLin * (hemiAmb + sunContrib);
 
-        // Matt DesLauriers Atmospheric Grazing-Sun Shadow Chromatics
+        // Matt DesLauriers Atmospheric Grazing-Sun Shadow Chromatics (standard multipass tiles & water)
         float shadowFactor = 1.0 - smoothstep(isLigneClaire ? 0.14 : 0.12, isLigneClaire ? 0.56 : 0.68, directLit);
         vec3 nearShadowHue = isLigneClaire ? vec3(0.26, 0.31, 0.42) : vec3(0.20, 0.30, 0.44);
         vec3 farSkyBounce  = mix(vec3(0.32, 0.42, 0.54), shadowLin * 1.15, 0.55);
@@ -1064,10 +1078,25 @@ export function createMultipassPainterlyMaterial(
         vec3 nearMult = isLigneClaire ? vec3(0.68, 0.73, 0.84) : vec3(0.76, 0.84, 0.98);
         vec3 farMult  = isLigneClaire ? vec3(0.78, 0.84, 0.95) : vec3(0.86, 0.93, 1.08);
         vec3 shadowMult = mix(nearMult, farMult, smoothstep(0.08, 0.80, shadowDistNorm));
-        litLin = mix(litLin, litLin * shadowMult + coolBounce * 0.26, shadowFactor * mix(0.68, 0.52, grazingSun * shadowDistNorm));
+        stdLitLin = mix(stdLitLin, stdLitLin * shadowMult + coolBounce * 0.26, shadowFactor * mix(0.68, 0.52, grazingSun * shadowDistNorm));
+
+        // Option A Miniworld 4K Maquette Lighting:
+        // Preserves 100% of Gemini's jewel-like sculpted architectural shadows & golden craft with ZERO misaligned ray-marched shadows,
+        // while responding smoothly to real-time solar hour (bright afternoon daylight -> golden sunset -> cool twilight/night)!
+        float dayElev = smoothstep(-0.04, 0.32, sunDirN.y);
+        float goldenT = smoothstep(0.02, 0.18, sunDirN.y) * (1.0 - smoothstep(0.20, 0.48, sunDirN.y));
+        vec3 miniNoonGrade   = vec3(1.00, 1.00, 1.00);
+        vec3 miniGoldenGrade = vec3(1.12, 0.92, 0.76);
+        vec3 miniNightGrade  = vec3(0.18, 0.24, 0.38);
+        vec3 miniGrade = mix(miniNightGrade, mix(miniNoonGrade, miniGoldenGrade, goldenT * 0.65), dayElev);
+        // Gentle macro terrain slope shading only (keeps hills readable without cutting across facades)
+        float miniExposure = mix(0.36, 1.04, dayElev);
+        vec3 miniLitLin = albLin * miniGrade * miniExposure;
+
+        vec3 litLin = mix(stdLitLin, miniLitLin, effMiniLand);
 
         // Subtle sunlit warm cream catchlight on sun-facing roof ridges
-        float sunRidge = nEdge * smoothstep(0.42, 0.88, directLit) * (1.0 - isAnyTidal) * (1.0 - isGreen);
+        float sunRidge = nEdge * smoothstep(0.42, 0.88, directLit) * (1.0 - isAnyTidal) * (1.0 - isGreen) * (1.0 - uIsMiniworld);
         litLin += sunLin * (sunRidge * mix(0.09, 0.05, zoomT));
 
         // 4. PHYSICALLY TO-SCALE AERIAL WATER OPTICS (Micro-Capillary Wave Normals + Schlick Fresnel + Pinpoint Glint)
@@ -1116,46 +1145,48 @@ export function createMultipassPainterlyMaterial(
         // Balanced editorial tone-mapping back to sRGB
         vec3 finalCol = linearToSrgb(toneMapEditorial(litLin * (isLigneClaire ? 1.10 : 1.20)));
 
-        // 5. Zoom-Adaptive Cartographic & Painterly Styling
-        float screenPaper = fbm(gl_FragCoord.xy * 0.16) * 0.55 + noise2(gl_FragCoord.xy * 0.52) * 0.45;
-        float brushStroke = fbm(vec2(gl_FragCoord.xy.x * 0.06, gl_FragCoord.xy.y * 0.24) + mosaicUv * 24.0);
-        vec3 inkCol = vec3(0.20, 0.17, 0.15);
+        // 5. Zoom-Adaptive Cartographic & Painterly Styling (bypassed on Miniworld 2K tiles to keep photographic maquette sharpness)
+        if (uIsMiniworld < 0.5) {
+          float screenPaper = fbm(gl_FragCoord.xy * 0.16) * 0.55 + noise2(gl_FragCoord.xy * 0.52) * 0.45;
+          float brushStroke = fbm(vec2(gl_FragCoord.xy.x * 0.06, gl_FragCoord.xy.y * 0.24) + mosaicUv * 24.0);
+          vec3 inkCol = vec3(0.20, 0.17, 0.15);
 
-        float effOutline = uOutlineStrength * mix(1.0, 0.18, regionalT) * (1.0 - isAnyTidal);
+          float effOutline = uOutlineStrength * mix(1.0, 0.18, regionalT) * (1.0 - isAnyTidal);
 
-        if (regionalT > 0.02) {
-          float regLuma = dot(finalCol, vec3(0.299, 0.587, 0.114));
-          finalCol = mix(vec3(regLuma), finalCol, 1.0 + regionalT * 0.10);
-          finalCol = mix(finalCol, pow(max(finalCol, vec3(0.0)), vec3(0.94)), regionalT * 0.45);
-        }
+          if (regionalT > 0.02) {
+            float regLuma = dot(finalCol, vec3(0.299, 0.587, 0.114));
+            finalCol = mix(vec3(regLuma), finalCol, 1.0 + regionalT * 0.10);
+            finalCol = mix(finalCol, pow(max(finalCol, vec3(0.0)), vec3(0.94)), regionalT * 0.45);
+          }
 
-        if (uDaMode < 0.5) {
-          float grainAmp = mix(0.055, 0.028, zoomT) * mix(1.0, 0.65, regionalT) * uPainterlyStrength;
-          finalCol *= 1.0 + (screenPaper - 0.5) * grainAmp + (brushStroke - 0.5) * (mix(0.036, 0.018, zoomT) * uPainterlyStrength);
-          float gouacheEdgeWeight = mix(uPackVersion >= 1.5 ? 0.16 : 0.11, 0.12, zoomT);
-          finalCol = mix(finalCol, inkCol, crispEdge * gouacheEdgeWeight * effOutline);
-        } else if (uDaMode < 1.5) {
-          float cl = dot(finalCol, vec3(0.299, 0.587, 0.114));
-          finalCol = mix(vec3(cl), finalCol, 1.06);
-          finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.018, 0.009, zoomT);
-          float baseInkW = uPackVersion >= 1.5 ? mix(0.42, 0.46, zoomT) : mix(0.18, 0.22, zoomT);
-          float silInkW = mix(0.28, 0.16, zoomT);
-          vec3 treeInk = vec3(0.11, 0.22, 0.12);
-          float archInk = smoothstep(0.36, 0.80, crispEdge) * baseInkW * effOutline;
-          float vegInk = treeSilhouette * silInkW * effOutline;
-          finalCol = mix(finalCol, inkCol, clamp(archInk, 0.0, 0.65));
-          finalCol = mix(finalCol, treeInk, clamp(vegInk, 0.0, 0.38));
-        } else {
-          finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.11, 0.05, zoomT) * uPainterlyStrength;
-          vec2 pOff = uTexelSize * mix(1.3, 0.55, zoomT);
-          vec3 aR = texture2D(uAlbedoMap, clamp(sampleUv + vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aL = texture2D(uAlbedoMap, clamp(sampleUv - vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aU = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aD = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
-          float pool = smoothstep(0.06, 0.26, length(aR - aL) + length(aU - aD));
-          finalCol = mix(finalCol, finalCol * vec3(0.76, 0.80, 0.90), pool * mix(0.42, 0.24, zoomT));
-          finalCol = mix(finalCol, vec3(0.96, 0.94, 0.88), mix(0.12, 0.05, zoomT));
-          finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
+          if (uDaMode < 0.5) {
+            float grainAmp = mix(0.055, 0.028, zoomT) * mix(1.0, 0.65, regionalT) * uPainterlyStrength;
+            finalCol *= 1.0 + (screenPaper - 0.5) * grainAmp + (brushStroke - 0.5) * (mix(0.036, 0.018, zoomT) * uPainterlyStrength);
+            float gouacheEdgeWeight = mix(uPackVersion >= 1.5 ? 0.16 : 0.11, 0.12, zoomT);
+            finalCol = mix(finalCol, inkCol, crispEdge * gouacheEdgeWeight * effOutline);
+          } else if (uDaMode < 1.5) {
+            float cl = dot(finalCol, vec3(0.299, 0.587, 0.114));
+            finalCol = mix(vec3(cl), finalCol, 1.06);
+            finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.018, 0.009, zoomT);
+            float baseInkW = uPackVersion >= 1.5 ? mix(0.42, 0.46, zoomT) : mix(0.18, 0.22, zoomT);
+            float silInkW = mix(0.28, 0.16, zoomT);
+            vec3 treeInk = vec3(0.11, 0.22, 0.12);
+            float archInk = smoothstep(0.36, 0.80, crispEdge) * baseInkW * effOutline;
+            float vegInk = treeSilhouette * silInkW * effOutline;
+            finalCol = mix(finalCol, inkCol, clamp(archInk, 0.0, 0.65));
+            finalCol = mix(finalCol, treeInk, clamp(vegInk, 0.0, 0.38));
+          } else {
+            finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.11, 0.05, zoomT) * uPainterlyStrength;
+            vec2 pOff = uTexelSize * mix(1.3, 0.55, zoomT);
+            vec3 aR = texture2D(uAlbedoMap, clamp(sampleUv + vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aL = texture2D(uAlbedoMap, clamp(sampleUv - vec2(pOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aU = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aD = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, pOff.y), vec2(0.001), vec2(0.999))).rgb;
+            float pool = smoothstep(0.06, 0.26, length(aR - aL) + length(aU - aD));
+            finalCol = mix(finalCol, finalCol * vec3(0.76, 0.80, 0.90), pool * mix(0.42, 0.24, zoomT));
+            finalCol = mix(finalCol, vec3(0.96, 0.94, 0.88), mix(0.12, 0.05, zoomT));
+            finalCol = mix(finalCol, inkCol, crispEdge * 0.20 * effOutline);
+          }
         }
 
         // Post-lighting editorial ash-desaturation & relief-enhancing grade (keeps 100% of dunes, tracks & shadows legible!)
