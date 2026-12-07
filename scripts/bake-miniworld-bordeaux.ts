@@ -2,26 +2,48 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas';
 import sharp from 'sharp';
 import { GoogleGenAI } from '@google/genai';
 import type { MapOrientation } from '../src/shared/types';
-import { decodeIgnDsmPack, type DecodedDsmPack } from '../src/lab3d/ignMultipassSynthesizer';
 import {
+  decodeIgnDsmPack,
+  setWorkCanvasFactory,
+  synthesizeIgnVectorMultipass,
+  type AnyCanvas,
+  type AnyOrthoImage,
+  type DecodedDsmPack,
+  type VectorLayerPackClient,
+} from '../src/lab3d/ignMultipassSynthesizer';
+import {
+  buildPrebakedSynthRelPaths,
   CANONICAL_HD_SPAN_M,
+  EMPTY_VECTOR_PACK,
   GIRONDE_BOUNDS,
   MINIWORLD_CDN_VERSION,
   makeMiniworldTileKey,
   makePyramidTile,
+  ULTRA_HD_SPAN_M,
   type MiniworldManifest,
   type PyramidTileSpec,
 } from '../src/lab3d/tileDataSource';
-import { getIgnLidarDsmPack, getIgnLidarOrthoBuffer } from '../src/server/lidarLabService';
+import {
+  getIgnHydroWaterPack,
+  getIgnLidarDsmPack,
+  getIgnLidarOrthoBuffer,
+  getIgnLidarVectorLayersPack,
+} from '../src/server/lidarLabService';
 import { getGirondeCommunalBoundaries } from '../src/server/ignTileService';
 
+// Wire @napi-rs/canvas (native Skia) into our clean BD TOPO + lidarRoofFitter + architecturalRoofSolver synthesizer!
+setWorkCanvasFactory((w, h) => createCanvas(w, h) as unknown as AnyCanvas);
+
 const MODEL_NAME = 'gemini-nano-banana-2.1';
-const STYLE_MASTER_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master.jpg');
+const STYLE_MASTER_LOD2_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master.jpg');
+const STYLE_MASTER_LOD3_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master-lod3.jpg');
 const RELIEF_SCALE = 1.35;
 const GLOBAL_MIN_MNT = 0;
+const GLOBAL_MAX_ELEV_SPAN = 68;
 const ISO_ELEV_RAD = (35.264 * Math.PI) / 180;
 const ORIENT_AZ_DEG: Record<MapOrientation, number> = {
   SE: 45,
@@ -37,7 +59,7 @@ const PRICING = {
   '4K': { stdEur: 0.075, stdUsd: 0.078, batchEur: 0.038, px: 4096 },
 } as const;
 
-// 2x2 pilot block covering Place de la Bourse, Miroir d'Eau, Sainte-Catherine, Pont de Pierre & Bastide
+// 2x2 LOD 2 (512 m) pilot block covering Place de la Bourse, Miroir d'Eau, Sainte-Catherine, Pont de Pierre & Bastide
 const PILOT_TILE_COORDS: ReadonlyArray<{ ix: number; iy: number; label: string }> = [
   { ix: 128, iy: 79, label: 'Place de la Bourse · Miroir d’Eau · Grand Théâtre' },
   { ix: 128, iy: 78, label: 'Rue Sainte-Catherine · Porte Cailhau · Porte de Bourgogne' },
@@ -45,19 +67,31 @@ const PILOT_TILE_COORDS: ReadonlyArray<{ ix: number; iy: number; label: string }
   { ix: 129, iy: 78, label: 'Pont de Pierre · Garonne · Place Stalingrad' },
 ];
 
+// 2x2 LOD 3 (256 m) ultra-dense historic pilot block (exact subdivision of lod2_128_78 — narrow medieval streets & tight enclosed facades!)
+const PILOT_LOD3_TILE_COORDS: ReadonlyArray<{ ix: number; iy: number; label: string }> = [
+  { ix: 256, iy: 157, label: 'Rue Sainte-Catherine · Rue du Pas-Saint-Georges · Place du Parlement' },
+  { ix: 257, iy: 157, label: 'Quartier Saint-Pierre · Place Camille-Jullian · Porte Cailhau' },
+  { ix: 256, iy: 156, label: 'Rue Saint-James · Grosse Cloche · Sainte-Colombe' },
+  { ix: 257, iy: 156, label: 'Cours Victor-Hugo · Rue des Faures · Porte de Bourgogne' },
+];
+
 type ImageResPreset = '2K' | '4K';
+type BakeLod = 2 | 3;
 
 interface CliOptions {
+  lod: BakeLod;
   orientation: MapOrientation;
   res: ImageResPreset;
   dryRun: boolean;
   pilot: boolean;
+  hypercentre: boolean;
   margin: number;
   maxTiles: number;
   concurrency: number;
   shardIndex: number;
   shardCount: number;
   force: boolean;
+  useCleanSynth: boolean;
   usePanoramax: boolean;
   neutralLighting: boolean;
   harmonizeColors: boolean;
@@ -95,33 +129,39 @@ function parseCliArgs(argv: string[]): CliOptions {
 
   if (args.has('--help') || args.has('-h')) {
     console.log(`
-Générateur de dalles Maquette Miniworld 4K — Bordeaux complet (Bunny Storage direct, zéro double paiement)
+Générateur de dalles Maquette Miniworld 4K — Bordeaux (LOD 2 = 512 m & LOD 3 = 256 m ultra-fin, base architecturale nettoyée BD TOPO + LiDAR HD)
 
 Usage:
   npm run bake:miniworld:bordeaux -- [options]
 
 Options:
-  --dry-run             Compte exactement les dalles de Bordeaux + estimation coût (0 € dépensé)
-  --pilot               Génère uniquement le bloc pilote 2x2 (Place de la Bourse + Pont de Pierre, 4 dalles)
-  --res=4K              Résolution Gemini : 4K (défaut, 18,5 cm/px, ~0,075 €/dalle) ou 2K (37 cm/px, ~0,049 €/dalle)
+  --lod=2|3             Niveau de détail : 2 = dalles 512 m (défaut), 3 = dalles 256 m (4× plus de pixels par m²!)
+  --dry-run             Compte exactement les dalles + estimation coût (0 € dépensé)
+  --pilot               Bloc pilote 2x2 (4 dalles : Bourse/Pont en LOD 2, ou Saint-Pierre/Sainte-Catherine dense en LOD 3)
+  --hypercentre         Cœur historique de Bordeaux (64 dalles LOD 3 = 2 km × 2 km Quinconces/Bourse/Saint-André/Victoire)
+  --res=4K              Résolution Gemini : 4K (défaut, ~0,075 €/dalle) ou 2K (~0,049 €/dalle)
   --orientation=SE      Orientation isométrique cible (défaut: SE ; valeurs: SE, NE, SO, NO, PLAN)
   --shard=1/4           Découpe le travail en tranches parallèles (pratique sur GitHub Actions)
   --margin=0            Couronne supplémentaire autour de la commune (0 = commune stricte, 1 = +1 dalle)
-  --max-tiles=260       Plafond de sécurité strict du nombre d'appels IA sur ce lancement (défaut: 260)
+  --max-tiles=260       Plafond de sécurité strict du nombre d'appels IA sur ce lancement (défaut: 260 en LOD 2, 1000 en LOD 3)
   --concurrency=2       Parallélisme des appels Gemini (1..4, défaut: 2)
-  --only=lod2_128_79    Restreint à une liste précise de clés de dalles séparées par des virgules
+  --only=lod3_256_157   Restreint à une liste précise de clés de dalles séparées par des virgules
   --force               Régénère même les dalles déjà présentes sur Bunny Storage / disque
   --upload              Vérifie Bunny Storage AVANT chaque appel IA et envoie chaque dalle WebP directement sur Bunny
   --bunny-only          Avec --upload : n'écrit pas les gros WebP 4K sur le disque local (idéal CI / sandbox)
   --rebuild-manifest    Reconstruit manifest.json + miniatures 512 px sur Bunny Storage (0 €)
   --repair-bad-scale    Audite les dalles existantes sur Bunny (0 €) et ne régénère que celles qui ont dérivé en échelle
+  --raw-lidar-guide     Revient au guide MNS brut (défaut: base architecturale nettoyée BD TOPO + lidarRoofFitter!)
   --no-panoramax        Désactive l'ajout de photos terrain Panoramax
   --neutral-albedo      Option B : demande un albédo diffus sans ombre (défaut: Option A lumière dorée maquette)
   --no-harmonize        Désactive l'harmonisation colorimétrique post-IA
-  --save-guides         Sauvegarde les images guides 3D IGN/LiDAR dans ./miniworld-work/ pour inspection
+  --save-guides         Sauvegarde les images guides 3D dans ./miniworld-work/ pour inspection
 `);
     process.exit(0);
   }
+
+  const rawLod = Number(getVal('--lod=') ?? '2');
+  const lod: BakeLod = rawLod === 3 ? 3 : 2;
 
   const rawOrient = (getVal('--orientation=') ?? 'SE').toUpperCase();
   const validOrients: MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
@@ -133,7 +173,8 @@ Options:
   const res: ImageResPreset = rawRes === '2K' ? '2K' : '4K';
 
   const margin = Math.max(0, Math.min(2, Number(getVal('--margin=') ?? '0') || 0));
-  const maxTiles = Math.max(1, Math.min(500, Number(getVal('--max-tiles=') ?? '260') || 260));
+  const defaultMax = lod === 3 ? 1000 : 260;
+  const maxTiles = Math.max(1, Math.min(1200, Number(getVal('--max-tiles=') ?? String(defaultMax)) || defaultMax));
   const concurrency = Math.max(1, Math.min(4, Number(getVal('--concurrency=') ?? '2') || 2));
 
   let shardIndex = 1;
@@ -162,16 +203,19 @@ Options:
   const upload = args.has('--upload') || args.has('--bunny-only');
 
   return {
+    lod,
     orientation,
     res,
     dryRun: args.has('--dry-run'),
     pilot: args.has('--pilot'),
+    hypercentre: args.has('--hypercentre'),
     margin,
     maxTiles,
     concurrency,
     shardIndex,
     shardCount,
     force: args.has('--force'),
+    useCleanSynth: !args.has('--raw-lidar-guide'),
     usePanoramax: !args.has('--no-panoramax'),
     neutralLighting: args.has('--neutral-albedo'),
     harmonizeColors: !args.has('--no-harmonize'),
@@ -599,6 +643,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
   outRgba: Uint8Array;
   zBuf: Float32Array;
   outPx: number;
+  targetSpanM: number;
   dsm: DecodedDsmPack;
   ortho: DecodedRgbImage;
   orientation: MapOrientation;
@@ -606,7 +651,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
   depthBias: number;
   stepCells: number;
 }): void {
-  const { outRgba, zBuf, outPx, dsm, ortho, orientation, neutralLighting, depthBias, stepCells } = params;
+  const { outRgba, zBuf, outPx, targetSpanM, dsm, ortho, orientation, neutralLighting, depthBias, stepCells } = params;
   const isPlan = orientation === 'PLAN';
   const az = ((ORIENT_AZ_DEG[orientation] ?? 45) * Math.PI) / 180;
   const sinA = Math.sin(az);
@@ -620,8 +665,8 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const fz = isPlan ? -1 : -cosA;
 
   const scale = isPlan
-    ? (outPx * 0.94) / CANONICAL_HD_SPAN_M
-    : (outPx * 0.95) / (CANONICAL_HD_SPAN_M * 1.4142);
+    ? (outPx * 0.94) / targetSpanM
+    : (outPx * 0.95) / (targetSpanM * 1.4142);
   const centerPx = outPx * 0.5;
 
   const size = dsm.size;
@@ -939,35 +984,63 @@ async function harmonizeTileToMaster(
     .toBuffer();
 }
 
+interface CleanGuideBuildResult {
+  guideJpeg: Buffer;
+  /** Optional pre-baked 1024 px G-buffer passes (ready to upload to Bunny synth/v2/{spanM} at 0 €!) */
+  synthPasses1024?: {
+    albedoWebp: Buffer;
+    normalWebp: Buffer;
+    heightAoPng: Buffer;
+  };
+}
+
 /**
- * Builds the 1536x1536 full-bleed 3D IGN LiDAR HD + BD ORTHO isometric guide for a canonical 512 m tile:
- * - Despiked LiDAR MNS (no fake crane/pylon triangles!)
- * - Outer 1536 m context fills all 4 square corners seamlessly.
- * - Inner 512 m core uses 1.0 m LiDAR HD + 25 cm/px IGN BD ORTHO locked 1:1 to WebGL!
+ * Builds the 1536x1536 full-bleed 3D architectural guide for a canonical 512 m (LOD 2) or 256 m (LOD 3) tile:
+ * - Clean base (default): uses our exact BD TOPO + BDNB + architecturalRoofSolver + lidarRoofFitter + LiDAR CHM
+ *   synthesizer (`synthesizeIgnVectorMultipass`) inside the tile diamond -> razor-sharp straight roof ridges,
+ *   vertical walls, clean courtyards, crisp separated tree crowns, and 100% 1:1 WebGL lock!
+ * - Outer seamless neighborhood context (3x spanM) fills all 4 square corners with zero black/grey edges!
+ * - For LOD 3 (256 m), also returns 1024 px pre-baked G-buffers (`alb/nrm/hao`) for instant 50 ms Bunny CDN loading!
  */
 async function buildExactIsometricOrthoLidarGuide(
   spec: PyramidTileSpec,
   orientation: MapOrientation,
   neutralLighting: boolean,
-): Promise<Buffer> {
-  const [outerDsmBuf, outerOrthoBuf, innerDsmBuf, innerOrthoBuf] = await Promise.all([
-    getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: 1536, size: 512 }),
-    getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: 1536, px: 1536 }),
-    getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: 512, size: 512 }),
-    getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: 512, px: 2048 }),
+  useCleanSynth: boolean,
+): Promise<CleanGuideBuildResult> {
+  const coreSpanM = spec.spanM;
+  const outerSpanM = coreSpanM * 3;
+  const toStrictArrayBuffer = (buf: Buffer): ArrayBuffer => {
+    const ab = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(ab).set(buf);
+    return ab;
+  };
+
+  const [outerDsmBuf, outerOrthoBuf, innerDsmBuf, innerOrthoBuf, vecPack, waterPack] = await Promise.all([
+    getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: outerSpanM, size: 512 }),
+    getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: outerSpanM, px: 1536 }),
+    getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: coreSpanM, size: 512 }),
+    getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: coreSpanM, px: 2048 }),
+    useCleanSynth
+      ? getIgnLidarVectorLayersPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: coreSpanM }).catch(
+          () => EMPTY_VECTOR_PACK,
+        )
+      : Promise.resolve(EMPTY_VECTOR_PACK),
+    useCleanSynth
+      ? getIgnHydroWaterPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: coreSpanM }).catch(() => ({
+          waterPolygons: [],
+        }))
+      : Promise.resolve({ waterPolygons: [] }),
   ]);
 
   const [outerOrtho, innerOrtho] = await Promise.all([
     decodeToRgb(outerOrthoBuf),
     decodeToRgb(innerOrthoBuf),
   ]);
-  const toStrictArrayBuffer = (buf: Buffer): ArrayBuffer => {
-    const ab = new ArrayBuffer(buf.byteLength);
-    new Uint8Array(ab).set(buf);
-    return ab;
-  };
   const outerDsm = decodeIgnDsmPack(toStrictArrayBuffer(outerDsmBuf));
   const innerDsm = decodeIgnDsmPack(toStrictArrayBuffer(innerDsmBuf));
+  innerDsm.centerE = spec.centerE;
+  innerDsm.centerN = spec.centerN;
 
   const outPx = 1536;
   const outRgba = new Uint8Array(outPx * outPx * 4);
@@ -980,11 +1053,12 @@ async function buildExactIsometricOrthoLidarGuide(
   const zBuf = new Float32Array(outPx * outPx);
   zBuf.fill(Number.POSITIVE_INFINITY);
 
-  // Pass 1: 1536 m seamless neighborhood context
+  // Pass 1: 3x spanM seamless full-bleed neighborhood context for all 4 square corners
   rasterizeHeightfieldIntoBuffer({
     outRgba,
     zBuf,
     outPx,
+    targetSpanM: coreSpanM,
     dsm: outerDsm,
     ortho: outerOrtho,
     orientation,
@@ -993,11 +1067,86 @@ async function buildExactIsometricOrthoLidarGuide(
     stepCells: 2,
   });
 
-  // Pass 2: 512 m core canonical tile at 1.0 m LiDAR HD + 25 cm/px BD ORTHO
+  if (useCleanSynth) {
+    // Pass 2 (CLEAN ARCHITECTURAL BASE): BD TOPO + BDNB + architecturalRoofSolver + lidarRoofFitter + LiDAR CHM!
+    const vectors: VectorLayerPackClient = {
+      ...vecPack,
+      waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
+    };
+    const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
+    const seamlessPadM = 1.8 * spec.tileScale;
+    const bitmaps = synthesizeIgnVectorMultipass({
+      dsm: innerDsm,
+      vectors,
+      orthoImg,
+      bathy: null,
+      orientation,
+      reliefScale: RELIEF_SCALE,
+      canvasSize: outPx,
+      globalMinMnt: GLOBAL_MIN_MNT,
+      globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+      seamlessPadM,
+    });
+
+    const albCanvas = bitmaps.albedo as unknown as Canvas;
+    const nrmCanvas = bitmaps.normal as unknown as Canvas;
+    const haoCanvas = bitmaps.heightAo as unknown as Canvas;
+    const albData = albCanvas.getContext('2d').getImageData(0, 0, outPx, outPx).data;
+    const haoData = haoCanvas.getContext('2d').getImageData(0, 0, outPx, outPx).data;
+
+    // Composite clean architectural buildings/roofs/trees onto the seamless full-bleed neighborhood corners
+    for (let p = 0; p < outPx * outPx; p++) {
+      const o = p * 4;
+      if (haoData[o + 1] > 6) {
+        outRgba[o] = albData[o];
+        outRgba[o + 1] = albData[o + 1];
+        outRgba[o + 2] = albData[o + 2];
+        outRgba[o + 3] = 255;
+      }
+    }
+
+    const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
+      .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
+      .toBuffer();
+
+    // For LOD 3 (256 m), also export 1024 px pre-baked G-buffers so WebGL loads the tile in ~50 ms directly from Bunny CDN!
+    let synthPasses1024: CleanGuideBuildResult['synthPasses1024'];
+    if (spec.lod === 3) {
+      const nrmW = nrmCanvas.width;
+      const nrmH = nrmCanvas.height;
+      const nrmData = nrmCanvas.getContext('2d').getImageData(0, 0, nrmW, nrmH).data;
+      const [albedoWebp, normalWebp, heightAoPng] = await Promise.all([
+        sharp(Buffer.from(albData.buffer, albData.byteOffset, albData.byteLength), {
+          raw: { width: outPx, height: outPx, channels: 4 },
+        })
+          .resize(1024, 1024, { kernel: 'lanczos3' })
+          .webp({ quality: 86, effort: 4 })
+          .toBuffer(),
+        sharp(Buffer.from(nrmData.buffer, nrmData.byteOffset, nrmData.byteLength), {
+          raw: { width: nrmW, height: nrmH, channels: 4 },
+        })
+          .resize(512, 512, { kernel: 'lanczos3' })
+          .webp({ quality: 84, effort: 4 })
+          .toBuffer(),
+        sharp(Buffer.from(haoData.buffer, haoData.byteOffset, haoData.byteLength), {
+          raw: { width: outPx, height: outPx, channels: 4 },
+        })
+          .resize(1024, 1024, { kernel: 'nearest' })
+          .png({ compressionLevel: 9 })
+          .toBuffer(),
+      ]);
+      synthPasses1024 = { albedoWebp, normalWebp, heightAoPng };
+    }
+
+    return { guideJpeg, synthPasses1024 };
+  }
+
+  // Fallback raw MNS heightfield pass (only if --raw-lidar-guide is explicitly passed)
   rasterizeHeightfieldIntoBuffer({
     outRgba,
     zBuf,
     outPx,
+    targetSpanM: coreSpanM,
     dsm: innerDsm,
     ortho: innerOrtho,
     orientation,
@@ -1006,9 +1155,10 @@ async function buildExactIsometricOrthoLidarGuide(
     stepCells: 1,
   });
 
-  return await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
+  const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
     .jpeg({ quality: 92, chromaSubsampling: '4:4:4' })
     .toBuffer();
+  return { guideJpeg };
 }
 
 async function fetchPanoramaxRefs(
@@ -1110,11 +1260,15 @@ async function generateMiniworldTile(params: {
     parts.push({ inlineData: pano });
   }
 
+  const spanM = params.spec.spanM;
+  const diagM = Math.round(spanM * 1.488);
+  const isLod3 = spanM <= ULTRA_HD_SPAN_M;
+
   const masterBlock = hasMaster
     ? [
-        `- IMAGE #${masterIdx} = SAME-SCALE (512 m) BORDEAUX STYLE, LIGHTING & MATERIAL MASTER (Place de la Bourse benchmark).`,
+        `- IMAGE #${masterIdx} = SAME-SCALE (${spanM} m) BORDEAUX STYLE, LIGHTING & MATERIAL MASTER (Place de la Bourse benchmark).`,
         `  * Match IMAGE #${masterIdx}’s EXACT luminous golden-afternoon 15:30 sunlight direction (sun from UPPER-LEFT, warm highlights on left-facing facades, clean cool-slate shadows falling toward RIGHT / LOWER-RIGHT), EXACT blonde Bordeaux limestone hue, weathered ochre-terracotta tiles, blue-grey slate mansards, lush sculpted miniature trees, and museum maquette sharpness.`,
-        `  * NEVER copy IMAGE #${masterIdx}’s buildings, streets, river, or layout — use IMAGE #${masterIdx} STRICTLY for color palette, lighting, and miniature craft at the SAME 512 m scale!`,
+        `  * NEVER copy IMAGE #${masterIdx}’s buildings, streets, river, or layout — use IMAGE #${masterIdx} STRICTLY for color palette, lighting, and miniature craft at the SAME ${spanM} m scale!`,
       ]
     : [];
 
@@ -1128,18 +1282,20 @@ async function generateMiniworldTile(params: {
 
   const lightingLine = neutralLighting
     ? '5. NEUTRAL DIFFUSE ALBEDO: Bright even overhead diffuse daylight with crisp micro-contrast and contact AO only, ZERO text, ZERO labels, ZERO borders.'
-    : `5. EXACT UNIFIED GOLDEN-AFTERNOON MAQUETTE LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Render under crisp, radiant golden-afternoon 15:30 sunlight coming from the UPPER-LEFT so this tile blends seamlessly edge-to-edge with adjacent Bordeaux tiles. Sculpt every window recess, cornice, dormer, balustrade, tree canopy, and miniature vehicle with jewel-like 4K physical-model crispness edge-to-edge. ZERO text, ZERO labels, ZERO borders.`;
+    : `5. EXACT UNIFIED GOLDEN-AFTERNOON MAQUETTE LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Render under crisp, radiant golden-afternoon 15:30 sunlight coming from the UPPER-LEFT so this tile blends seamlessly edge-to-edge with adjacent Bordeaux tiles. Sculpt every window mullion, shutter, wrought-iron balcony, stone cornice, dormer, clay roof ridge, chimney, tree canopy, and miniature street detail with jewel-like 4K physical-model razor sharpness edge-to-edge. ZERO text, ZERO labels, ZERO borders.`;
 
   const basePromptLines = [
-    `Perform an ultra-crisp, PIXEL-LOCKED 1:1 geographic restoration of IMAGE #1 (${label}, Bordeaux, ${viewModeLabel}) into museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
-    `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: REAL 3D IGN LiDAR HD HEIGHTFIELD + 20 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY AT EXACT 512 m × 512 m SCALE (762 m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
+    `Perform an ultra-crisp, PIXEL-LOCKED 1:1 geographic restoration of IMAGE #1 (${label}, Bordeaux, ${viewModeLabel}) into razor-sharp museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
+    `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: CLEAN ARCHITECTURAL BD TOPO + LIDAR HD 3D MODEL AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
     ...masterBlock,
     ...panoBlock,
     'ABSOLUTE 1:1 GEOGRAPHIC SCALE, BUILDING HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
-    '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE building footprint, street axis, courtyard, roundabout, railway track, lawn, riverbank, bridge, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER rotate, NEVER re-frame, and NEVER enlarge buildings beyond their exact pixel size in IMAGE #1!',
-    '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D LiDAR vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes, suburban houses, and low warehouses LOW with proportional tiny windows; keep 3-to-4-story historic center townhouses at their exact medium height; keep tall modern towers/monuments at their exact tall height. NEVER inflate low houses into oversized 4-5 story Haussmann blocks and NEVER melt LiDAR volumes into rocks!',
-    '3. SCULPT VERTICAL LIDAR WALLS IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, clean, geographically proportional miniature facades (blonde Bordeaux limestone with small to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
-    '4. PRESERVE REAL OBSERVED ROOFS & VEGETATION: Preserve the EXACT roof type, silhouette, and real color visible in IMAGE #1 — weathered ochre/terracotta clay tiles on pitched roofs, blue-grey slate on historic mansards, and clean flat gravel/membrane/terrace roofs on modern & industrial buildings (NEVER invent pitched roofs, gothic spires, or fake courtyards on flat roofs or construction sites!). Refine tree canopies in-place at their exact pixel positions.',
+    '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE building footprint, narrow street, alley, inner courtyard, plaza, roof ridge, riverbank, bridge, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER rotate, NEVER re-frame, and NEVER enlarge buildings beyond their exact pixel size in IMAGE #1!',
+    '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height and clean roof geometry visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low with proportional tiny windows; keep 3-to-4-story historic stone townhouses at their exact medium height; keep monuments/towers at their exact tall height. NEVER inflate low houses into oversized blocks and NEVER melt crisp architectural edges into rocks!',
+    isLod3
+      ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), render RAZOR-SHARP straight limestone masonry corners, clean dark recessed multi-pane French windows with delicate shutters & wrought-iron balconies, fine horizontal stringcourses/cornices, crisp individual terracotta barrel-tile slopes & straight roof ridges, delicate stone chimneys, tiny attic dormers, clean inner courtyard walls, and distinct cobblestone/sidewalk edges even inside the narrowest shaded medieval streets!'
+      : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Refine the crisp vertical wall planes visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
+    '4. PRESERVE REAL OBSERVED ROOFS & VEGETATION: Preserve the EXACT roof type, straight ridges, silhouette, and real color visible in IMAGE #1 — weathered ochre/terracotta clay tiles on pitched roofs, blue-grey slate on historic mansards, and clean flat gravel/membrane/terrace roofs on modern buildings (NEVER invent fake gothic spires or pitched roofs on flat roofs!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
     lightingLine,
   ];
 
@@ -1150,7 +1306,7 @@ async function generateMiniworldTile(params: {
       const attemptPrompt =
         attempt === 1
           ? basePromptLines.join('\n')
-          : `${basePromptLines.join('\n')}\nCRITICAL RETRY WARNING: A previous attempt drifted from IMAGE #1's exact 1:1 scale or layout. You MUST trace IMAGE #1 pixel-for-pixel at the EXACT same zoomed-out 512 m camera distance with ZERO zooming, ZERO rotation, and ZERO enlarged buildings!`;
+          : `${basePromptLines.join('\n')}\nCRITICAL RETRY WARNING: A previous attempt drifted from IMAGE #1's exact 1:1 scale or layout. You MUST trace IMAGE #1 pixel-for-pixel at the EXACT same ${spanM} m camera distance with ZERO zooming, ZERO rotation, and ZERO enlarged buildings!`;
       const attemptParts = [...parts, { text: attemptPrompt }];
 
       const response = await Promise.race([
@@ -1244,7 +1400,8 @@ async function main(): Promise<void> {
   const orientDir = path.join(outBase, opts.orientation);
   const manifestPath = path.join(outBase, 'manifest.json');
   const guideDir = path.resolve(process.cwd(), 'miniworld-work', opts.orientation);
-  const styleMasterPath = path.resolve(process.cwd(), STYLE_MASTER_REL_PATH);
+  const styleMasterRelPath = opts.lod === 3 ? STYLE_MASTER_LOD3_REL_PATH : STYLE_MASTER_LOD2_REL_PATH;
+  const styleMasterPath = path.resolve(process.cwd(), styleMasterRelPath);
 
   let styleMasterJpeg: Buffer | null = null;
   let masterStats: ColorStats | null = null;
@@ -1257,23 +1414,79 @@ async function main(): Promise<void> {
   let targetSpecs: Array<{ spec: PyramidTileSpec; label: string }> = [];
   let selectionSource = '';
 
-  if (opts.pilot) {
+  if (opts.pilot && opts.lod === 3) {
+    selectionSource = 'Pilote LOD 3 (256 m) — Secteur dense Saint-Pierre / Sainte-Catherine / Grosse Cloche (4 dalles 256 m)';
+    targetSpecs = PILOT_LOD3_TILE_COORDS.map((p) => ({
+      spec: makePyramidTile(3, p.ix, p.iy),
+      label: p.label,
+    }));
+  } else if (opts.pilot) {
     selectionSource = 'Bloc pilote 2x2 — Place de la Bourse & Pont de Pierre (4 dalles 512 m)';
     targetSpecs = PILOT_TILE_COORDS.map((p) => ({
       spec: makePyramidTile(2, p.ix, p.iy),
       label: p.label,
     }));
+  } else if (opts.hypercentre) {
+    // 2 km x 2 km historic Bordeaux core (ix2=126..129, iy2=77..80 -> 16 LOD 2 blocks = 64 LOD 3 tiles)
+    const focusE = 418048;
+    const focusN = 6421760;
+    const list: PyramidTileSpec[] = [];
+    if (opts.lod === 3) {
+      selectionSource = 'Hypercentre historique Bordeaux LOD 3 (64 dalles 256 m — Quinconces / Bourse / Saint-André / Victoire)';
+      for (let iy = 154; iy <= 161; iy++) {
+        for (let ix = 252; ix <= 259; ix++) {
+          list.push(makePyramidTile(3, ix, iy));
+        }
+      }
+    } else {
+      selectionSource = 'Hypercentre historique Bordeaux LOD 2 (16 dalles 512 m)';
+      for (let iy = 77; iy <= 80; iy++) {
+        for (let ix = 126; ix <= 129; ix++) {
+          list.push(makePyramidTile(2, ix, iy));
+        }
+      }
+    }
+    list.sort(
+      (a, b) =>
+        Math.hypot(a.centerE - focusE, a.centerN - focusN) - Math.hypot(b.centerE - focusE, b.centerN - focusN),
+    );
+    targetSpecs = list.map((spec) => ({
+      spec,
+      label: `Bordeaux Hypercentre · ${makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)} (${spec.centerE}E / ${spec.centerN}N)`,
+    }));
   } else {
     const bdx = await enumerateBordeauxTiles(opts.margin);
-    selectionSource = `${bdx.source}${opts.margin > 0 ? ` (+${opts.margin} dalle de marge)` : ' (commune stricte)'}`;
-    targetSpecs = bdx.tiles.map((spec) => ({
-      spec,
-      label: `Bordeaux · ${makeMiniworldTileKey(spec.ix, spec.iy)} (${spec.centerE}E / ${spec.centerN}N)`,
-    }));
+    if (opts.lod === 3) {
+      selectionSource = `${bdx.source} — subdivisé LOD 3 (256 m, 4× plus fin)`;
+      const focusE = 418048;
+      const focusN = 6421760;
+      const lod3List: PyramidTileSpec[] = [];
+      for (const t2 of bdx.tiles) {
+        for (let dy = 0; dy <= 1; dy++) {
+          for (let dx = 0; dx <= 1; dx++) {
+            lod3List.push(makePyramidTile(3, t2.ix * 2 + dx, t2.iy * 2 + dy));
+          }
+        }
+      }
+      lod3List.sort(
+        (a, b) =>
+          Math.hypot(a.centerE - focusE, a.centerN - focusN) - Math.hypot(b.centerE - focusE, b.centerN - focusN),
+      );
+      targetSpecs = lod3List.map((spec) => ({
+        spec,
+        label: `Bordeaux LOD 3 · ${makeMiniworldTileKey(spec.ix, spec.iy, 3)} (${spec.centerE}E / ${spec.centerN}N)`,
+      }));
+    } else {
+      selectionSource = `${bdx.source}${opts.margin > 0 ? ` (+${opts.margin} dalle de marge)` : ' (commune stricte)'}`;
+      targetSpecs = bdx.tiles.map((spec) => ({
+        spec,
+        label: `Bordeaux · ${makeMiniworldTileKey(spec.ix, spec.iy, 2)} (${spec.centerE}E / ${spec.centerN}N)`,
+      }));
+    }
   }
 
   if (opts.onlyKeys && opts.onlyKeys.size > 0) {
-    targetSpecs = targetSpecs.filter((item) => opts.onlyKeys!.has(makeMiniworldTileKey(item.spec.ix, item.spec.iy)));
+    targetSpecs = targetSpecs.filter((item) => opts.onlyKeys!.has(makeMiniworldTileKey(item.spec.ix, item.spec.iy, opts.lod)));
     selectionSource += ` [filtré --only: ${targetSpecs.length} dalle(s)]`;
   }
 
@@ -1382,7 +1595,7 @@ async function main(): Promise<void> {
   const existingSmOnBunny = bunny ? await listBunnyTileKeys(bunny, `${bunnyOrientRel}/sm`) : new Set<string>();
   const existingOnDisk = new Set<string>();
   for (const { spec } of targetSpecs) {
-    const key = makeMiniworldTileKey(spec.ix, spec.iy);
+    const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
     const outFile = path.join(orientDir, `${key}.webp`);
     if (fsSync.existsSync(outFile) && fsSync.statSync(outFile).size > 2048) {
       existingOnDisk.add(key);
@@ -1421,7 +1634,9 @@ async function main(): Promise<void> {
   let badScaleKeys: Set<string> | null = null;
   if (opts.repairBadScale) {
     if (!bunny) throw new Error('Configuration Bunny requise pour --repair-bad-scale.');
-    const existingList = targetSpecs.filter(({ spec }) => existingOnBunny.has(makeMiniworldTileKey(spec.ix, spec.iy)));
+    const existingList = targetSpecs.filter(({ spec }) =>
+      existingOnBunny.has(makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)),
+    );
     console.log(`[Audit 0 €] Contrôle géométrique 1:1 de ${existingList.length} dalle(s) existante(s) sur Bunny…`);
     badScaleKeys = new Set<string>();
     let aIdx = 0;
@@ -1430,10 +1645,13 @@ async function main(): Promise<void> {
         const i = aIdx++;
         if (i >= existingList.length) break;
         const { spec } = existingList[i];
-        const key = makeMiniworldTileKey(spec.ix, spec.iy);
+        const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
         const [miniBuf, synthBuf] = await Promise.all([
           downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`),
-          downloadFromBunny(bunny, `synth/v2/512/${opts.orientation}/1024/${spec.centerE}_${spec.centerN}_alb.webp`),
+          downloadFromBunny(
+            bunny,
+            `synth/v2/${spec.spanM}/${opts.orientation}/1024/${spec.centerE}_${spec.centerN}_alb.webp`,
+          ),
         ]);
         if (!miniBuf || !synthBuf) continue;
         const qc = await computeRegistrationScore(miniBuf, synthBuf, true);
@@ -1458,25 +1676,27 @@ async function main(): Promise<void> {
       : targetSpecs;
 
   const todoAll = badScaleKeys
-    ? shardedSpecs.filter(({ spec }) => badScaleKeys!.has(makeMiniworldTileKey(spec.ix, spec.iy)))
+    ? shardedSpecs.filter(({ spec }) => badScaleKeys!.has(makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)))
     : opts.force
       ? shardedSpecs
-      : shardedSpecs.filter(({ spec }) => !alreadyDone.has(makeMiniworldTileKey(spec.ix, spec.iy)));
+      : shardedSpecs.filter(({ spec }) => !alreadyDone.has(makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)));
   const todo = todoAll.slice(0, opts.maxTiles);
 
   const estStdEur = (todo.length * price.stdEur).toFixed(2);
   const estStdUsd = (todo.length * price.stdUsd).toFixed(2);
   const estBatchEur = (todo.length * price.batchEur).toFixed(2);
   const estMins = Math.max(1, Math.ceil((todo.length * (opts.res === '4K' ? 28 : 14)) / Math.max(1, opts.concurrency) / 60));
+  const tileSpanLabel = opts.lod === 3 ? '256 m (LOD 3 ultra-fin · 9 cm/px)' : '512 m (LOD 2 · 18,5 cm/px)';
 
   console.log('===================================================================');
-  console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles 512 m, ${price.px}x${price.px} WebP)`);
+  console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP)`);
   console.log('===================================================================');
   console.log(` Source périmètre   : ${selectionSource}${opts.shardCount > 1 ? ` · Tranche ${opts.shardIndex}/${opts.shardCount}` : ''}`);
-  console.log(` Style Master       : ${styleMasterJpeg ? STYLE_MASTER_REL_PATH : 'ABSENT'}`);
+  console.log(` Base géométrique   : ${opts.useCleanSynth ? 'Base architecturale nettoyée (BD TOPO + lidarRoofFitter + CHM)' : 'LiDAR MNS brut'}`);
+  console.log(` Style Master       : ${styleMasterJpeg ? styleMasterRelPath : 'ABSENT'}`);
   console.log(` Harmonisation RGB  : ${opts.harmonizeColors && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
   console.log(` Stockage durable   : ${bunny && opts.upload ? `Bunny Storage (${bunny.zone}/${bunnyOrientRel})${opts.bunnyOnly ? ' [Bunny uniquement]' : ' [+ local]'}` : 'Local uniquement (ajoutez --upload pour Bunny)'}`);
-  console.log(` Dalles dans tranche: ${shardedSpecs.length} (total Bordeaux: ${targetSpecs.length})`);
+  console.log(` Dalles dans tranche: ${shardedSpecs.length} (total sélection: ${targetSpecs.length})`);
   console.log(` Déjà sur Bunny     : ${existingOnBunny.size} | Déjà locales: ${existingOnDisk.size}${opts.force ? ' (--force actif)' : ' (ignorées = 0 €)'}`);
   console.log(` À générer ce run   : ${todo.length} (plafond --max-tiles=${opts.maxTiles})`);
   console.log(` Mode éclairage     : ${opts.neutralLighting ? 'Option B (albédo neutre)' : 'Option A (lumière dorée 15h30 maquette)'}`);
@@ -1487,10 +1707,18 @@ async function main(): Promise<void> {
   if (opts.dryRun) {
     console.log('-------------------------------------------------------------------');
     console.log(' [DRY-RUN] Aucun appel Gemini effectué (0,00 € dépensé).');
-    console.log(' 4 dalles pilote 2x2 (Place de la Bourse & Pont de Pierre) :');
-    for (const p of PILOT_TILE_COORDS) {
-      const sp = makePyramidTile(2, p.ix, p.iy);
-      console.log(`   - ${makeMiniworldTileKey(p.ix, p.iy)} (${sp.centerE}E, ${sp.centerN}N) — ${p.label}`);
+    if (opts.lod === 3) {
+      console.log(' 4 dalles pilote LOD 3 (256 m — secteur dense Saint-Pierre / Sainte-Catherine / Grosse Cloche) :');
+      for (const p of PILOT_LOD3_TILE_COORDS) {
+        const sp = makePyramidTile(3, p.ix, p.iy);
+        console.log(`   - ${makeMiniworldTileKey(p.ix, p.iy, 3)} (${sp.centerE}E, ${sp.centerN}N) — ${p.label}`);
+      }
+    } else {
+      console.log(' 4 dalles pilote LOD 2 (512 m — Place de la Bourse & Pont de Pierre) :');
+      for (const p of PILOT_TILE_COORDS) {
+        const sp = makePyramidTile(2, p.ix, p.iy);
+        console.log(`   - ${makeMiniworldTileKey(p.ix, p.iy, 2)} (${sp.centerE}E, ${sp.centerN}N) — ${p.label}`);
+      }
     }
     console.log('===================================================================');
     return;
@@ -1571,22 +1799,25 @@ async function main(): Promise<void> {
       const idx = nextIdx++;
       if (idx >= todo.length) break;
       const { spec, label } = todo[idx];
-      const key = makeMiniworldTileKey(spec.ix, spec.iy);
+      const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
       const t0 = Date.now();
 
       try {
-        console.log(`[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Guide 3D 1536px IGN/LiDAR (anti-pics)…`);
-        const [guideJpeg, panoramaxRefs] = await Promise.all([
-          buildExactIsometricOrthoLidarGuide(spec, opts.orientation, opts.neutralLighting),
+        console.log(
+          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Guide ${opts.useCleanSynth ? 'architectural nettoyé BD TOPO + LiDAR' : 'MNS brut'} 1536px (${spec.spanM} m)…`,
+        );
+        const [guideResult, panoramaxRefs] = await Promise.all([
+          buildExactIsometricOrthoLidarGuide(spec, opts.orientation, opts.neutralLighting, opts.useCleanSynth),
           opts.usePanoramax ? fetchPanoramaxRefs(spec.centerE, spec.centerN) : Promise.resolve([]),
         ]);
+        const { guideJpeg, synthPasses1024 } = guideResult;
 
         if (opts.saveGuides) {
           await fs.writeFile(path.join(guideDir, `${key}_guide.jpg`), guideJpeg);
         }
 
         console.log(
-          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} (Style Master + ${panoramaxRefs.length} Panoramax)…`,
+          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} (Style Master ${spec.spanM} m + ${panoramaxRefs.length} Panoramax)…`,
         );
         const webpBuf = await generateMiniworldTile({
           ai,
@@ -1603,12 +1834,21 @@ async function main(): Promise<void> {
         });
         const smWebpBuf = await makeSimplifiedThumbnail(webpBuf);
 
-        // Upload IMMEDIATELY to Bunny Storage first (4K + 512px simplified) so the paid tile is durably persisted!
+        // Upload IMMEDIATELY to Bunny Storage first (4K + 512px simplified + LOD 3 1024px G-buffers) so the paid tile is durably persisted!
         if (bunny && opts.upload) {
-          await Promise.all([
+          const uploads: Array<Promise<void>> = [
             uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
             uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
-          ]);
+          ];
+          if (synthPasses1024) {
+            const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
+            uploads.push(
+              uploadToBunny(bunny, rel.albedo, synthPasses1024.albedoWebp, 'image/webp'),
+              uploadToBunny(bunny, rel.normal, synthPasses1024.normalWebp, 'image/webp'),
+              uploadToBunny(bunny, rel.heightAo, synthPasses1024.heightAoPng, 'image/png'),
+            );
+          }
+          await Promise.all(uploads);
         }
 
         if (!opts.bunnyOnly) {

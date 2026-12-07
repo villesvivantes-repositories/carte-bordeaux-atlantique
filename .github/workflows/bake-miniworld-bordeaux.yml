@@ -6,9 +6,12 @@ on:
       mode:
         description: 'Mode de génération'
         required: true
-        default: 'bordeaux-complet-4k'
+        default: 'pilote-4-dalles-lod3-256m'
         type: choice
         options:
+          - pilote-4-dalles-lod3-256m
+          - hypercentre-lod3-256m
+          - bordeaux-complet-lod3-256m
           - bordeaux-complet-4k
           - reparer-echelle-dalles
           - pilote-4-dalles
@@ -32,7 +35,11 @@ on:
 
 jobs:
   bake-miniworld:
-    if: ${{ inputs.mode == 'bordeaux-complet-4k' || inputs.mode == 'pilote-4-dalles' }}
+    if: >-
+      inputs.mode == 'bordeaux-complet-4k' ||
+      inputs.mode == 'pilote-4-dalles' ||
+      inputs.mode == 'hypercentre-lod3-256m' ||
+      inputs.mode == 'bordeaux-complet-lod3-256m'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -51,17 +58,47 @@ jobs:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
-          PILOT_FLAG: ${{ inputs.mode == 'pilote-4-dalles' && '--pilot' || '' }}
+          LOD_FLAG: ${{ (inputs.mode == 'hypercentre-lod3-256m' || inputs.mode == 'bordeaux-complet-lod3-256m') && '--lod=3' || '--lod=2' }}
+          SCOPE_FLAG: ${{ inputs.mode == 'pilote-4-dalles' && '--pilot' || (inputs.mode == 'hypercentre-lod3-256m' && '--hypercentre' || '') }}
           FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
         run: >
           npm run bake:miniworld:bordeaux --
+          $LOD_FLAG
           --res=4K
           --orientation=${{ inputs.orientation }}
           --shard=${{ matrix.shard }}/4
           --concurrency=2
           --upload
           --bunny-only
-          $PILOT_FLAG
+          $SCOPE_FLAG
+          $FORCE_FLAG
+
+  pilot-lod3:
+    if: ${{ inputs.mode == 'pilote-4-dalles-lod3-256m' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Générer les 4 dalles pilotes LOD 3 (256 m — Saint-Pierre / Sainte-Catherine dense -> Bunny Storage)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --pilot
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --concurrency=2
+          --upload
+          --bunny-only
           $FORCE_FLAG
 
   repair-bad-scale:
@@ -91,7 +128,7 @@ jobs:
 
   rebuild-manifest:
     if: ${{ always() && !cancelled() }}
-    needs: [bake-miniworld, repair-bad-scale]
+    needs: [bake-miniworld, pilot-lod3, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

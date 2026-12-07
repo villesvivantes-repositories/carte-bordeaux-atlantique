@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { MapOrientation } from '../shared/types';
-import { GIRONDE_BOUNDS, CANONICAL_HD_SPAN_M } from './tileDataSource';
+import { GIRONDE_BOUNDS, CANONICAL_HD_SPAN_M, type PyramidLodLevel } from './tileDataSource';
 import type { DecodedBathyPack, DecodedDsmPack, VectorLayerPackClient } from './ignMultipassSynthesizer';
 
 // High-resolution edge sampling (~40-48 m/sample) so even narrow Garonne/Dordogne crossings match the map to the pixel
@@ -11,7 +11,7 @@ const MEAN_SEA_ZH = 2.4;
 
 export interface BlockDiagramTileSource {
   spec: {
-    lod: 0 | 1 | 2;
+    lod: PyramidLodLevel;
     centerE: number;
     centerN: number;
     spanM: number;

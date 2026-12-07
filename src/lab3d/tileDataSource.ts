@@ -1,13 +1,14 @@
 import type { VectorLayerPackClient } from './ignMultipassSynthesizer';
 import { idbGetTile, idbPutTile } from './tileIndexedDbCache';
 
+export const ULTRA_HD_SPAN_M = 256;
 export const CANONICAL_HD_SPAN_M = 512;
 export const REGIONAL_SPAN_M = 4096;
 export const REGIONAL_SCALE_FACTOR = REGIONAL_SPAN_M / CANONICAL_HD_SPAN_M; // 8.0
 export const OVERVIEW_SPAN_M = 16384;
 export const OVERVIEW_SCALE_FACTOR = OVERVIEW_SPAN_M / CANONICAL_HD_SPAN_M; // 32.0
 
-export type PyramidLodLevel = 0 | 1 | 2;
+export type PyramidLodLevel = 0 | 1 | 2 | 3;
 
 export interface PyramidTileSpec {
   id: string;
@@ -38,7 +39,8 @@ export const GIRONDE_BOUNDS = {
 };
 
 export function makePyramidTile(lod: PyramidLodLevel, ix: number, iy: number): PyramidTileSpec {
-  const spanM = lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+  const spanM =
+    lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : lod === 3 ? ULTRA_HD_SPAN_M : CANONICAL_HD_SPAN_M;
   const tileScale = spanM / CANONICAL_HD_SPAN_M;
   const centerE = GIRONDE_BOUNDS.eMin + (ix + 0.5) * spanM;
   const centerN = GIRONDE_BOUNDS.nMin + (iy + 0.5) * spanM;
@@ -61,7 +63,8 @@ export function enumerateLodTilesInBounds(
   nMin: number,
   nMax: number,
 ): PyramidTileSpec[] {
-  const spanM = lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+  const spanM =
+    lod === 0 ? OVERVIEW_SPAN_M : lod === 1 ? REGIONAL_SPAN_M : lod === 3 ? ULTRA_HD_SPAN_M : CANONICAL_HD_SPAN_M;
   const maxCols = Math.round(GIRONDE_BOUNDS.spanE / spanM);
   const maxRows = Math.round(GIRONDE_BOUNDS.spanN / spanM);
   const ixMin = Math.max(0, Math.floor((eMin - GIRONDE_BOUNDS.eMin) / spanM));
@@ -709,8 +712,8 @@ export interface MiniworldManifest {
   simplified?: Partial<Record<string, string[]>>;
 }
 
-export function makeMiniworldTileKey(ix: number, iy: number): string {
-  return `lod2_${ix}_${iy}`;
+export function makeMiniworldTileKey(ix: number, iy: number, lod: 2 | 3 = 2): string {
+  return lod === 3 ? `lod3_${ix}_${iy}` : `lod2_${ix}_${iy}`;
 }
 
 export type MiniworldTextureTier = 'sm' | 'hd';

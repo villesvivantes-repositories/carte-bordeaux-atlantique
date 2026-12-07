@@ -81,6 +81,7 @@ import {
   OVERVIEW_SPAN_M,
   REGIONAL_SPAN_M,
   searchGirondePlace,
+  ULTRA_HD_SPAN_M,
   type ExplorerPlace,
   type GeocodeResultClient,
   type MiniworldTextureTier,
@@ -106,6 +107,8 @@ const LOD2_ENTER_ZOOM = 0.22;
 const LOD2_EXIT_ZOOM = 0.18;
 const LOD2_FULL_SYNTH_ZOOM = 0.44;
 const MINIWORLD_FULL_ENTER_ZOOM = 0.50;
+const LOD3_ENTER_ZOOM = 0.62;
+const LOD3_EXIT_ZOOM = 0.48;
 const FREE3D_MIN_ZOOM = 0.34;
 const CLOSEUP_HD_ZOOM = 0.90;
 
@@ -1123,6 +1126,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const px = panRef.current.x;
       const py = panRef.current.y;
 
+      const visLod3: WebGlTileEntry[] = [];
       const visLod2: WebGlTileEntry[] = [];
       const visLod1: WebGlTileEntry[] = [];
       for (const e of entries) {
@@ -1132,7 +1136,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           Math.abs(e.offsetV - py) <= halfVisY + halfTile;
         e.mesh.visible = onScreen;
         if (onScreen) {
-          if (e.lod === 2) visLod2.push(e);
+          if (e.lod === 3) visLod3.push(e);
+          else if (e.lod === 2) visLod2.push(e);
           else if (e.lod === 1) visLod1.push(e);
         }
       }
@@ -1164,9 +1169,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         return true;
       };
 
-      const lod2CoversAll = z >= LOD2_ENTER_ZOOM && coversViewport(visLod2);
-      const lod1CoversAll = !lod2CoversAll && z >= LOD1_ENTER_ZOOM && coversViewport(visLod1);
-      if (lod2CoversAll) {
+      const lod3CoversAll = z >= LOD3_ENTER_ZOOM && coversViewport(visLod3);
+      const lod2CoversAll = !lod3CoversAll && z >= LOD2_ENTER_ZOOM && coversViewport(visLod2);
+      const lod1CoversAll = !lod3CoversAll && !lod2CoversAll && z >= LOD1_ENTER_ZOOM && coversViewport(visLod1);
+      if (lod3CoversAll) {
+        for (const e of entries) {
+          if (e.lod < 3) e.mesh.visible = false;
+        }
+      } else if (lod2CoversAll) {
         for (const e of entries) {
           if (e.lod < 2) e.mesh.visible = false;
         }
@@ -1294,7 +1304,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (a.lod !== b.lod) return a.lod - b.lod;
       return b.depthFwd - a.depthFwd;
     });
-    const lodCounters: Record<PyramidLodLevel, number> = { 0: 0, 1: 0, 2: 0 };
+    const lodCounters: Record<PyramidLodLevel, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
     for (const e of tileEntriesRef.current) {
       e.mesh.renderOrder = e.lod * 500 + lodCounters[e.lod]++;
     }
@@ -1362,13 +1372,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
    */
   const hydrateMiniworldAlbedoForEntry = useCallback(
     (entry: WebGlTileEntry, orient: MapOrientation, forcedTier?: MiniworldTextureTier) => {
-      if (entry.lod !== 2) return;
+      if (entry.lod !== 2 && entry.lod !== 3) return;
       const avail = miniworldManifestRef.current.get(orient);
-      const tileKey = makeMiniworldTileKey(entry.ix, entry.iy);
+      const tileKey = makeMiniworldTileKey(entry.ix, entry.iy, entry.lod);
       if (!avail || !avail.has(tileKey)) return;
 
+      // LOD 3 (256 m ultra-HD) always requests full 4K HD because it only mounts at close-up zoom!
       const targetTier: MiniworldTextureTier =
-        forcedTier ?? (zoomRef.current >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm');
+        entry.lod === 3 ? 'hd' : forcedTier ?? (zoomRef.current >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm');
 
       // Already at full 4K HD, or already at requested tier -> nothing to do!
       if (entry.miniworldTier === 'hd' || entry.miniworldTier === targetTier) return;
@@ -1722,6 +1733,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         for (const entry of tileEntriesRef.current) {
           hydrateMiniworldAlbedoForEntry(entry, curOrient);
         }
+        // If LOD 3 tiles are present in the manifest and we're already zoomed in, immediately stream them!
+        if (zoomRef.current >= LOD3_ENTER_ZOOM) {
+          const orientKeys = loaded.byOrient.get(curOrient);
+          if (orientKeys) {
+            for (const k of orientKeys) {
+              if (k.startsWith('lod3_')) {
+                scheduleStreamRef.current();
+                break;
+              }
+            }
+          }
+        }
       });
     };
     syncManifest();
@@ -1865,14 +1888,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const job = (async (): Promise<LoadedPyramidTile | null> => {
         try {
           const sig = controller.signal;
-          const dsmSize = spec.lod === 2 ? 512 : spec.lod === 1 ? 384 : 256;
+          const dsmSize = spec.lod >= 2 ? 512 : spec.lod === 1 ? 384 : 256;
           // High-res IGN BD ORTHO on ALL zoom levels (or 1024px fast mode for 3D Libre progressive streaming)
           const orthoPx = opts?.orthoPx ?? (spec.lod === 0 ? 1536 : 2048);
           const bathySize = spec.lod === 0 ? 256 : 384;
 
           const [dsmBuf, vectors, orthoImg, bathyBuf] = await Promise.all([
             fetchTileDsmBuffer(spec.centerE, spec.centerN, spec.spanM, dsmSize, sig),
-            spec.lod === 2
+            spec.lod >= 2
               ? fetchTileVectorsJson(spec.centerE, spec.centerN, spec.spanM, sig).catch((err) => {
                   if (sig.aborted) throw err;
                   return EMPTY_VECTOR_PACK;
@@ -1911,7 +1934,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         // bilinearly crop exact real SHOM bathymetry from its already-loaded parent LOD 1 (4 km) or LOD 0 (16 km) tile!
         if ((!bathy || !bathy.hasBathy) && spec.lod > 0) {
           const half = spec.spanM * 0.5;
-          for (const parentLod of spec.lod === 2 ? ([1, 0] as const) : ([0] as const)) {
+          for (const parentLod of spec.lod >= 2 ? ([1, 0] as const) : ([0] as const)) {
             let parentTile: LoadedPyramidTile | null = null;
             for (const cand of rawTileCacheRef.current.values()) {
               if (cand.spec.lod !== parentLod || !cand.bathy || !cand.bathy.hasBathy) continue;
@@ -1964,7 +1987,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           // Prefer evicting oldest LOD 2 before LOD 1, never evicting LOD 0 overview tiles
           let evicted = false;
           for (const [k, v] of rawTileCacheRef.current) {
-            if (v.spec.lod === 2) {
+            if (v.spec.lod >= 2) {
               rawTileCacheRef.current.delete(k);
               evicted = true;
               break;
@@ -2279,11 +2302,29 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         : [];
     const desiredLod2 = [...visLod2, ...ringLod2];
 
+    // 4. Desired LOD 3 (256 m ultra-sharp Miniworld 4K tiles — mounted strictly where baked in manifest.json!)
+    const wantLod3 = z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
+    const allCandLod3 = wantLod3
+      ? enumerateLodTilesInBounds(
+          3,
+          vis.eMin - ULTRA_HD_SPAN_M * 0.9,
+          vis.eMax + ULTRA_HD_SPAN_M * 0.9,
+          vis.nMin - ULTRA_HD_SPAN_M * 0.9,
+          vis.nMax + ULTRA_HD_SPAN_M * 0.9,
+        )
+          .filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 3))))
+          .sort(byScreenDist)
+      : [];
+    const visLod3 = allCandLod3.filter((t) => screenMetrics(t).onScreen);
+    const ringLod3 = allCandLod3.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 4);
+    const desiredLod3 = [...visLod3, ...ringLod3];
+
     // Abort stale in-flight HTTP downloads that have scrolled completely outside the current desired LOD sets!
     const allDesiredIds = new Set<string>([
       ...desiredLod0.map((t) => t.id),
       ...desiredLod1.map((t) => t.id),
       ...desiredLod2.map((t) => t.id),
+      ...desiredLod3.map((t) => t.id),
     ]);
     for (const [inFlightId, ctrl] of inFlightControllersRef.current) {
       if (!allDesiredIds.has(inFlightId)) {
@@ -2295,13 +2336,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const isCoveredByParentLod = (centerE: number, centerN: number, parentLods: readonly PyramidLodLevel[]) =>
       tileEntriesRef.current.some((p) => {
         if (!parentLods.includes(p.lod)) return false;
-        const pHalf = (p.lod === 0 ? OVERVIEW_SPAN_M : REGIONAL_SPAN_M) * 0.52;
+        const pSpan = p.lod === 0 ? OVERVIEW_SPAN_M : p.lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
+        const pHalf = pSpan * 0.52;
         return Math.abs(centerE - p.centerE) <= pHalf && Math.abs(centerN - p.centerN) <= pHalf;
       });
 
-    // Evict off-screen / out-of-range LOD 1 & LOD 2 GPU entries (NEVER leave a blank hole while zooming out!)
+    // Evict off-screen / out-of-range LOD 1, LOD 2 & LOD 3 GPU entries (NEVER leave a blank hole while zooming out!)
     const keepLod1Ids = new Set(desiredLod1.map((t) => t.id));
     const keepLod2Ids = new Set(desiredLod2.map((t) => t.id));
+    const keepLod3Ids = new Set(desiredLod3.map((t) => t.id));
     const visHalfSpan = Math.max(vis.eMax - vis.eMin, vis.nMax - vis.nMin) * 0.5;
     const evictStaleChildren = () => {
       let evicted = false;
@@ -2319,6 +2362,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           const dist = Math.hypot(e.centerE - vis.focusE, e.centerN - vis.focusN);
           const farOffScreen = !keepLod2Ids.has(e.tileId) && dist > visHalfSpan * 1.8 + CANONICAL_HD_SPAN_M * 2;
           const safeZoomOut = curZoom < LOD2_EXIT_ZOOM && isCoveredByParentLod(e.centerE, e.centerN, [1, 0]);
+          if (farOffScreen || safeZoomOut) {
+            removeTileEntryById(e.tileId);
+            evicted = true;
+          }
+        } else if (e.lod === 3) {
+          const dist = Math.hypot(e.centerE - vis.focusE, e.centerN - vis.focusN);
+          const farOffScreen = !keepLod3Ids.has(e.tileId) && dist > visHalfSpan * 1.6 + ULTRA_HD_SPAN_M * 2;
+          const safeZoomOut = curZoom < LOD3_EXIT_ZOOM && isCoveredByParentLod(e.centerE, e.centerN, [2, 1, 0]);
           if (farOffScreen || safeZoomOut) {
             removeTileEntryById(e.tileId);
             evicted = true;
@@ -2350,6 +2401,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushBand(notLoaded(visLod0), 0, true);
       pushBand(notLoaded(visLod1), 12, true);
       pushBand(notLoaded(visLod2), 24, true);
+      if (visLod3.length > 0) pushBand(notLoaded(visLod3), 36, true);
+      if (ringLod3.length > 0) pushBand(notLoaded(ringLod3), 112, false);
       pushBand(notLoaded(ringLod2), 120, false);
       pushBand(notLoaded(ringLod1), 150, false);
       pushBand(notLoaded(bgLod0), 220, false);
@@ -2363,12 +2416,17 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushBand(notLoaded(bgLod0), 160, false);
     }
 
-    // Immediately promote already-loaded visible LOD 2 Miniworld tiles when zooming in past MINIWORLD_FULL_ENTER_ZOOM (sm -> 4K HD!)
+    // Immediately promote already-loaded visible LOD 2/3 Miniworld tiles when zooming in past MINIWORLD_FULL_ENTER_ZOOM (sm -> 4K HD!)
     if (wantLod2) {
       const targetTier: MiniworldTextureTier = z >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm';
       const visLod2IdSet = new Set(visLod2.map((t) => t.id));
+      const visLod3IdSet = new Set(visLod3.map((t) => t.id));
       for (const entry of tileEntriesRef.current) {
-        if (entry.lod === 2 && visLod2IdSet.has(entry.tileId)) {
+        if (entry.lod === 3 && visLod3IdSet.has(entry.tileId)) {
+          if (entry.miniworldTier !== 'hd') {
+            hydrateMiniworldAlbedoForEntry(entry, orient, 'hd');
+          }
+        } else if (entry.lod === 2 && visLod2IdSet.has(entry.tileId)) {
           if (targetTier === 'hd' && entry.miniworldTier !== 'hd') {
             hydrateMiniworldAlbedoForEntry(entry, orient, 'hd');
           } else if (entry.miniworldTier === 'none') {
@@ -2467,7 +2525,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           const stillRelevant =
             spec.lod === 0 ||
             (spec.lod === 1 && curZ >= LOD1_EXIT_ZOOM) ||
-            (spec.lod === 2 && curZ >= LOD2_EXIT_ZOOM);
+            (spec.lod === 2 && curZ >= LOD2_EXIT_ZOOM) ||
+            (spec.lod === 3 && curZ >= LOD3_EXIT_ZOOM);
           if (!stillRelevant) {
             if (seq !== streamSeqRef.current) return;
             continue;
