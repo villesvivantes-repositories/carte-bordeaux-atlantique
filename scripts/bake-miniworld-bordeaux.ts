@@ -157,7 +157,7 @@ Options:
       )
     : null;
 
-  const upload = args.has('--upload') || args.has('--bunny-only') || args.has('--rebuild-manifest');
+  const upload = args.has('--upload') || args.has('--bunny-only');
 
   return {
     orientation,
@@ -262,6 +262,37 @@ async function uploadToBunny(
       await new Promise((r) => setTimeout(r, 800 * attempt));
     }
   }
+}
+
+async function downloadFromBunny(bunny: BunnyConfig, relPath: string): Promise<Buffer | null> {
+  const cleanRel = relPath.replace(/^\/+/, '').replace(/\\/g, '/');
+  if (cleanRel.includes('..')) throw new Error(`Chemin relatif invalide : ${relPath}`);
+  const url = `https://${bunny.host}/${bunny.zone}/${cleanRel}`;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(45_000),
+        headers: { AccessKey: bunny.accessKey },
+      });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return Buffer.from(await res.arrayBuffer());
+    } catch {
+      if (attempt === 3) return null;
+      await new Promise((r) => setTimeout(r, 700 * attempt));
+    }
+  }
+  return null;
+}
+
+/** Zero-cost 512x512 simplified WebP (~35 KB) for instant city-wide Bordeaux zoom (0.22..0.50). */
+async function makeSimplifiedThumbnail(fullWebpBuf: Buffer): Promise<Buffer> {
+  return await sharp(fullWebpBuf)
+    .resize(512, 512, { fit: 'fill', kernel: 'lanczos3' })
+    .sharpen({ sigma: 0.55 })
+    .webp({ quality: 84, effort: 5 })
+    .toBuffer();
 }
 
 /** Exact EPSG:2154 (Lambert-93) -> WGS84 conversion for Panoramax spatial lookup */
@@ -1086,12 +1117,14 @@ async function readManifest(manifestPath: string): Promise<MiniworldManifest> {
       version: parsed.version || MINIWORLD_CDN_VERSION,
       updatedAt: parsed.updatedAt ?? null,
       orientations: parsed.orientations && typeof parsed.orientations === 'object' ? parsed.orientations : {},
+      simplified: parsed.simplified && typeof parsed.simplified === 'object' ? parsed.simplified : {},
     };
   } catch {
     return {
       version: MINIWORLD_CDN_VERSION,
       updatedAt: null,
       orientations: {},
+      simplified: {},
     };
   }
 }
@@ -1148,33 +1181,105 @@ async function main(): Promise<void> {
   const bunnyOrientRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${opts.orientation}`;
   const bunnyManifestRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json`;
 
-  // Rebuild manifest directly from Bunny Storage contents (0 € — ideal after parallel GitHub Actions shards!)
+  // Rebuild manifest + generate any missing 0 € 512px simplified thumbnails (sm/) from existing 4K tiles!
   if (opts.rebuildManifest) {
-    if (!bunny) throw new Error('Configuration Bunny requise pour --rebuild-manifest.');
     const validOrients: MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
     const rebuilt: MiniworldManifest = {
       version: MINIWORLD_CDN_VERSION,
       updatedAt: new Date().toISOString(),
       orientations: {},
+      simplified: {},
     };
     let totalFound = 0;
-    for (const o of validOrients) {
-      const keys = await listBunnyTileKeys(bunny, `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${o}`);
-      if (keys.size > 0 || o === opts.orientation) {
+    let totalBuiltSm = 0;
+
+    if (bunny) {
+      for (const o of validOrients) {
+        const dirRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${o}`;
+        const smDirRel = `${dirRel}/sm`;
+        const keys = await listBunnyTileKeys(bunny, dirRel);
+        if (keys.size === 0 && o !== opts.orientation) continue;
+        const smKeys = await listBunnyTileKeys(bunny, smDirRel);
+        const missingSm = Array.from(keys).filter((k) => !smKeys.has(k));
+
+        if (missingSm.length > 0) {
+          console.log(`[Simplified 0 € · ${o}] Génération de ${missingSm.length} miniature(s) 512 px sur Bunny…`);
+          let smIdx = 0;
+          const smWorker = async () => {
+            while (true) {
+              const i = smIdx++;
+              if (i >= missingSm.length) break;
+              const k = missingSm[i];
+              try {
+                const fullBuf = await downloadFromBunny(bunny, `${dirRel}/${k}.webp`);
+                if (!fullBuf || fullBuf.byteLength < 2048) continue;
+                const smBuf = await makeSimplifiedThumbnail(fullBuf);
+                await uploadToBunny(bunny, `${smDirRel}/${k}.webp`, smBuf, 'image/webp');
+                smKeys.add(k);
+                totalBuiltSm++;
+              } catch (err) {
+                console.warn(`[Simplified ${o}/${k}] Ignoré:`, err instanceof Error ? err.message : String(err));
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(8, missingSm.length) }, () => smWorker()));
+        }
+
         rebuilt.orientations[o] = Array.from(keys).sort();
+        if (smKeys.size > 0) {
+          rebuilt.simplified![o] = Array.from(smKeys).sort();
+        }
         totalFound += keys.size;
       }
+      const buf = Buffer.from(JSON.stringify(rebuilt, null, 2) + '\n', 'utf-8');
+      await uploadToBunny(bunny, bunnyManifestRel, buf, 'application/json');
+      await fs.mkdir(outBase, { recursive: true });
+      await writeManifestAtomic(manifestPath, rebuilt);
+      console.log(
+        `[Bunny Manifest] Reconstruit et publié : ${totalFound} dalle(s) 4K, ${totalBuiltSm} miniature(s) 512 px créées (0 €).`,
+      );
+      return;
     }
-    const buf = Buffer.from(JSON.stringify(rebuilt, null, 2) + '\n', 'utf-8');
-    await uploadToBunny(bunny, bunnyManifestRel, buf, 'application/json');
+
+    // Local-only rebuild (dev sandbox without Bunny keys): build sm/ 512px WebPs for local pilot tiles (0 €)
+    for (const o of validOrients) {
+      const oDir = path.join(outBase, o);
+      if (!fsSync.existsSync(oDir)) continue;
+      const files = (await fs.readdir(oDir)).filter((f) => f.endsWith('.webp')).sort();
+      if (files.length === 0) continue;
+      const smDir = path.join(oDir, 'sm');
+      await fs.mkdir(smDir, { recursive: true });
+      const keys: string[] = [];
+      const smKeys: string[] = [];
+      for (const f of files) {
+        const k = f.replace(/\.webp$/, '');
+        const fullPath = path.join(oDir, f);
+        if (fsSync.statSync(fullPath).size <= 2048) continue;
+        keys.push(k);
+        const smPath = path.join(smDir, f);
+        if (!fsSync.existsSync(smPath) || fsSync.statSync(smPath).size <= 512) {
+          const fullBuf = await fs.readFile(fullPath);
+          const smBuf = await makeSimplifiedThumbnail(fullBuf);
+          await fs.writeFile(smPath, smBuf);
+          totalBuiltSm++;
+        }
+        smKeys.push(k);
+      }
+      if (keys.length > 0) {
+        rebuilt.orientations[o] = keys;
+        rebuilt.simplified![o] = smKeys;
+        totalFound += keys.length;
+      }
+    }
     await fs.mkdir(outBase, { recursive: true });
     await writeManifestAtomic(manifestPath, rebuilt);
-    console.log(`[Bunny Manifest] Reconstruit et publié : ${totalFound} dalle(s) au total (${rebuilt.orientations[opts.orientation]?.length ?? 0} en ${opts.orientation}).`);
+    console.log(`[Local Manifest] Reconstruit : ${totalFound} dalle(s) 4K, ${totalBuiltSm} miniature(s) 512 px créées (0 €).`);
     return;
   }
 
   // Check BOTH Bunny Storage (source of truth!) AND local disk so ZERO tile is ever paid twice!
   const existingOnBunny = bunny ? await listBunnyTileKeys(bunny, bunnyOrientRel) : new Set<string>();
+  const existingSmOnBunny = bunny ? await listBunnyTileKeys(bunny, `${bunnyOrientRel}/sm`) : new Set<string>();
   const existingOnDisk = new Set<string>();
   for (const { spec } of targetSpecs) {
     const key = makeMiniworldTileKey(spec.ix, spec.iy);
@@ -1188,12 +1293,21 @@ async function main(): Promise<void> {
   if (!opts.dryRun && bunny && opts.upload) {
     let syncedCount = 0;
     for (const key of existingOnDisk) {
-      if (existingOnBunny.has(key)) continue;
       const localFile = path.join(orientDir, `${key}.webp`);
+      const needFull = !existingOnBunny.has(key);
+      const needSm = !existingSmOnBunny.has(key);
+      if (!needFull && !needSm) continue;
       const buf = await fs.readFile(localFile);
-      await uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, buf, 'image/webp');
-      existingOnBunny.add(key);
-      syncedCount++;
+      if (needFull) {
+        await uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, buf, 'image/webp');
+        existingOnBunny.add(key);
+        syncedCount++;
+      }
+      if (needSm) {
+        const smBuf = await makeSimplifiedThumbnail(buf);
+        await uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smBuf, 'image/webp');
+        existingSmOnBunny.add(key);
+      }
     }
     if (syncedCount > 0) {
       console.log(`[Sync 0 €] ${syncedCount} dalle(s) locale(s) déjà payée(s) transférée(s) vers Bunny Storage.`);
@@ -1251,8 +1365,10 @@ async function main(): Promise<void> {
   }
   const ai = new GoogleGenAI({ apiKey });
 
+  const orientSmDir = path.join(orientDir, 'sm');
   if (!opts.bunnyOnly) {
     await fs.mkdir(orientDir, { recursive: true });
+    await fs.mkdir(orientSmDir, { recursive: true });
   }
   if (opts.saveGuides) {
     await fs.mkdir(guideDir, { recursive: true });
@@ -1260,9 +1376,13 @@ async function main(): Promise<void> {
 
   const manifest = await readManifest(manifestPath);
   const orientSet = new Set<string>([...(manifest.orientations[opts.orientation] ?? []), ...alreadyDone]);
+  const smSet = new Set<string>([...(manifest.simplified?.[opts.orientation] ?? []), ...existingSmOnBunny]);
 
   if (todo.length === 0) {
     manifest.orientations[opts.orientation] = Array.from(orientSet).sort();
+    if (smSet.size > 0) {
+      manifest.simplified = { ...(manifest.simplified ?? {}), [opts.orientation]: Array.from(smSet).sort() };
+    }
     manifest.updatedAt = new Date().toISOString();
     const manifestBuf = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
     if (!opts.bunnyOnly) {
@@ -1291,7 +1411,9 @@ async function main(): Promise<void> {
     await prev;
     try {
       orientSet.add(key);
+      smSet.add(key);
       manifest.orientations[opts.orientation] = Array.from(orientSet).sort();
+      manifest.simplified = { ...(manifest.simplified ?? {}), [opts.orientation]: Array.from(smSet).sort() };
       manifest.updatedAt = new Date().toISOString();
       const buf = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
       if (!opts.bunnyOnly) {
@@ -1342,23 +1464,30 @@ async function main(): Promise<void> {
           harmonizeColors: opts.harmonizeColors,
           label,
         });
+        const smWebpBuf = await makeSimplifiedThumbnail(webpBuf);
 
-        // Upload IMMEDIATELY to Bunny Storage first so the paid tile is durably persisted!
+        // Upload IMMEDIATELY to Bunny Storage first (4K + 512px simplified) so the paid tile is durably persisted!
         if (bunny && opts.upload) {
-          await uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp');
+          await Promise.all([
+            uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
+            uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
+          ]);
         }
 
         if (!opts.bunnyOnly) {
-          const outFile = path.join(orientDir, `${key}.webp`);
-          await fs.writeFile(outFile, webpBuf);
+          await Promise.all([
+            fs.writeFile(path.join(orientDir, `${key}.webp`), webpBuf),
+            fs.writeFile(path.join(orientSmDir, `${key}.webp`), smWebpBuf),
+          ]);
         }
 
         await registerTileInManifest(key);
         completed++;
         const sec = ((Date.now() - t0) / 1000).toFixed(1);
         const kb = Math.round(webpBuf.byteLength / 1024);
+        const smKb = Math.round(smWebpBuf.byteLength / 1024);
         console.log(
-          `[W${workerId}] OK ${key} (${kb} Ko WebP ${opts.res}${bunny && opts.upload ? ' -> Bunny' : ''}, ${sec} s) — ${completed}/${todo.length} (~${(
+          `[W${workerId}] OK ${key} (${kb} Ko 4K + ${smKb} Ko 512px${bunny && opts.upload ? ' -> Bunny' : ''}, ${sec} s) — ${completed}/${todo.length} (~${(
             completed * price.stdEur
           ).toFixed(2)} €)`,
         );

@@ -705,14 +705,19 @@ export interface MiniworldManifest {
   version: string;
   updatedAt: string | null;
   orientations: Partial<Record<string, string[]>>;
+  /** Optional list of keys that also have lightweight 512x512 WebP thumbnails under {orient}/sm/{key}.webp */
+  simplified?: Partial<Record<string, string[]>>;
 }
 
 export function makeMiniworldTileKey(ix: number, iy: number): string {
   return `lod2_${ix}_${iy}`;
 }
 
+export type MiniworldTextureTier = 'sm' | 'hd';
+
 export interface MiniworldManifestLoaded {
   byOrient: Map<string, Set<string>>;
+  simplifiedByOrient: Map<string, Set<string>>;
   revision: string;
 }
 
@@ -722,9 +727,11 @@ export interface MiniworldManifestLoaded {
  */
 export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded> {
   const result = new Map<string, Set<string>>();
+  const simplifiedResult = new Map<string, Set<string>>();
   let revision = '0';
   const { cdn, hasApiFallback } = getFastCdnBase();
-  const bust = hasApiFallback ? `?t=${Date.now()}` : '';
+  // Always use a lightweight cache-buster (live ms in dev, 60s bucket in prod) so newly baked tiles appear promptly!
+  const bust = hasApiFallback ? `?t=${Date.now()}` : `?t=${Math.floor(Date.now() / 60_000)}`;
   const urls: string[] = [];
   if (cdn) {
     urls.push(`${cdn}/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
@@ -735,7 +742,7 @@ export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded>
 
   for (const url of urls) {
     try {
-      const r = await fetch(url, { cache: hasApiFallback ? 'no-cache' : 'default' });
+      const r = await fetch(url, { cache: 'no-cache' });
       if (!r.ok) continue;
       const json = (await r.json()) as Partial<MiniworldManifest>;
       if (json && json.orientations && typeof json.orientations === 'object') {
@@ -754,34 +761,58 @@ export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded>
           }
         }
       }
+      if (json && json.simplified && typeof json.simplified === 'object') {
+        for (const [orient, list] of Object.entries(json.simplified)) {
+          if (!Array.isArray(list)) continue;
+          let set = simplifiedResult.get(orient);
+          if (!set) {
+            set = new Set<string>();
+            simplifiedResult.set(orient, set);
+          }
+          for (const key of list) {
+            if (typeof key === 'string' && key.length > 0) set.add(key);
+          }
+        }
+      }
     } catch {
       // Try next source
     }
   }
-  return { byOrient: result, revision };
+  return { byOrient: result, simplifiedByOrient: simplifiedResult, revision };
 }
 
 /**
- * Fetches a 4K Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap.
- * Prefers Bunny CDN (durable storage) with seamless local dev fallback; decodes 4K on desktop and 2048px on mobile.
+ * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap:
+ * - tier='sm' (city-wide zoom): prefers lightweight 512px sm/ WebP (~35 KB) when listed in manifest,
+ *   or downscales the 4K WebP on decode to 512x512 (64x less GPU VRAM!).
+ * - tier='hd' (neighborhood/close-up zoom): decodes full 4K (4096px) on desktop and 2048px on mobile.
  */
 export async function loadMiniworldAlbedoBitmap(
   tileKey: string,
   orient: string,
+  tier: MiniworldTextureTier = 'hd',
+  hasSimplifiedFile = false,
   signal?: AbortSignal,
   revision?: string,
 ): Promise<ImageBitmap | HTMLImageElement | null> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const { cdn, hasApiFallback } = getFastCdnBase();
   const q = hasApiFallback && revision ? `?v=${encodeURIComponent(revision)}` : '';
-  const rel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
-  const urls: string[] = [];
-  if (cdn) urls.push(`${cdn}/${rel}`);
-  if (hasApiFallback || urls.length === 0) urls.push(`/${rel}${q}`);
+
+  const relSm = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/sm/${tileKey}.webp`;
+  const relFull = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
+  const urls: Array<{ url: string; isSmFile: boolean }> = [];
+
+  if (tier === 'sm' && hasSimplifiedFile) {
+    if (cdn) urls.push({ url: `${cdn}/${relSm}`, isSmFile: true });
+    if (hasApiFallback || !cdn) urls.push({ url: `/${relSm}${q}`, isSmFile: true });
+  }
+  if (cdn) urls.push({ url: `${cdn}/${relFull}`, isSmFile: false });
+  if (hasApiFallback || !cdn) urls.push({ url: `/${relFull}${q}`, isSmFile: false });
 
   const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;
 
-  for (const url of urls) {
+  for (const { url, isSmFile } of urls) {
     if (cdn && url.startsWith(cdn) && isCdnUrlKnownMissing(url)) continue;
     try {
       const r = await fetchWithRetry(url, signal, hasApiFallback ? 0 : 1);
@@ -792,9 +823,16 @@ export async function loadMiniworldAlbedoBitmap(
       const blob = await r.blob();
       if (blob.size <= 512) continue;
       if (typeof createImageBitmap === 'function') {
-        const opts: ImageBitmapOptions = isCompactMobile
-          ? { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' }
-          : { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
+        let opts: ImageBitmapOptions;
+        if (tier === 'sm') {
+          opts = isSmFile
+            ? { imageOrientation: 'flipY', premultiplyAlpha: 'none' }
+            : { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 512, resizeHeight: 512, resizeQuality: 'high' };
+        } else if (isCompactMobile) {
+          opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' };
+        } else {
+          opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
+        }
         return await createImageBitmap(blob, opts);
       }
       return await decodeBlobToImage(blob);

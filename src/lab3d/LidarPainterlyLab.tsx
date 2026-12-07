@@ -83,6 +83,7 @@ import {
   searchGirondePlace,
   type ExplorerPlace,
   type GeocodeResultClient,
+  type MiniworldTextureTier,
   type PyramidLodLevel,
   type PyramidTileSpec,
 } from './tileDataSource';
@@ -101,8 +102,10 @@ const MIN_ZOOM = 0.0045;
 const MAX_ZOOM = 10.0;
 const LOD1_ENTER_ZOOM = 0.042;
 const LOD1_EXIT_ZOOM = 0.034;
-const LOD2_ENTER_ZOOM = 0.46;
-const LOD2_EXIT_ZOOM = 0.40;
+const LOD2_ENTER_ZOOM = 0.22;
+const LOD2_EXIT_ZOOM = 0.18;
+const LOD2_FULL_SYNTH_ZOOM = 0.44;
+const MINIWORLD_FULL_ENTER_ZOOM = 0.50;
 const FREE3D_MIN_ZOOM = 0.34;
 const CLOSEUP_HD_ZOOM = 0.90;
 
@@ -293,6 +296,7 @@ interface WebGlTileEntry {
   offsetV: number;
   depthFwd: number;
   isMiniworld: boolean;
+  miniworldTier: 'none' | MiniworldTextureTier;
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   uniforms: MultipassShaderUniforms;
@@ -858,9 +862,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [shadowStrength, setShadowStrength] = useState<number>(0.86);
   const [painterlyStrength, setPainterlyStrength] = useState<number>(1.0);
   const [outlineStrength, setOutlineStrength] = useState<number>(0.65);
-  const [tiltShiftAmount, setTiltShiftAmount] = useState<number>(0.40);
+  const [tiltShiftAmount, setTiltShiftAmount] = useState<number>(0.22);
   const [tiltFocusY, setTiltFocusY] = useState<number>(0.50);
-  const [tiltFocusBand, setTiltFocusBand] = useState<number>(0.20);
+  const [tiltFocusBand, setTiltFocusBand] = useState<number>(0.38);
   const [cloudAmount, setCloudAmount] = useState<number>(0.46);
   const [cloudAltitude, setCloudAltitude] = useState<number>(0.52);
   const [cloudSeed, setCloudSeed] = useState<number>(1.37);
@@ -982,8 +986,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const canEnterFree3DRef = useRef<boolean>(canEnterFree3D);
   canEnterFree3DRef.current = canEnterFree3D;
   const miniworldManifestRef = useRef<Map<string, Set<string>>>(new Map());
+  const miniworldSimplifiedManifestRef = useRef<Map<string, Set<string>>>(new Map());
   const miniworldRevisionRef = useRef<string>('0');
-  const miniworldBitmapCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
+  const miniworldSmCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
+  const miniworldHdCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
   const miniworldInFlightRef = useRef<Map<string, Promise<ImageBitmap | HTMLImageElement | null>>>(new Map());
 
   const oceanTimeRef = useRef<number>(0);
@@ -1338,6 +1344,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         offsetV: item.offsetV,
         depthFwd: item.depthFwd,
         isMiniworld: false,
+        miniworldTier: 'none',
         mesh,
         material,
         uniforms,
@@ -1348,22 +1355,34 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   );
 
   /**
-   * Swaps a LOD 2 tile's uAlbedoMap to its 2048x2048 Miniworld 2K diffuse WebP while preserving
-   * uHeightAoMap & uNormalMap 100% intact for real-time dynamic LiDAR shadows, SHOM tides, and relief.
+   * Swaps a LOD 2 tile's uAlbedoMap to its Miniworld WebP while preserving uHeightAoMap & uNormalMap 100% intact:
+   * - 'sm' tier (512px simplified, 64x less VRAM) at city-wide zoom (0.22..0.50)
+   * - 'hd' tier (full 4K on desktop / 2K on mobile) at neighborhood/close-up zoom (>= 0.50)
+   * Upgrades seamlessly from 'sm' -> 'hd' with zero flicker back to raw IGN ortho.
    */
   const hydrateMiniworldAlbedoForEntry = useCallback(
-    (entry: WebGlTileEntry, orient: MapOrientation) => {
-      if (entry.lod !== 2 || entry.isMiniworld) return;
+    (entry: WebGlTileEntry, orient: MapOrientation, forcedTier?: MiniworldTextureTier) => {
+      if (entry.lod !== 2) return;
       const avail = miniworldManifestRef.current.get(orient);
       const tileKey = makeMiniworldTileKey(entry.ix, entry.iy);
       if (!avail || !avail.has(tileKey)) return;
 
-      const cacheKey = `${orient}|${tileKey}`;
-      const applyBitmap = (bmp: ImageBitmap | HTMLImageElement | null) => {
+      const targetTier: MiniworldTextureTier =
+        forcedTier ?? (zoomRef.current >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm');
+
+      // Already at full 4K HD, or already at requested tier -> nothing to do!
+      if (entry.miniworldTier === 'hd' || entry.miniworldTier === targetTier) return;
+
+      const hdCacheKey = `${orient}|hd|${tileKey}`;
+      const smCacheKey = `${orient}|sm|${tileKey}`;
+
+      const applyBitmap = (bmp: ImageBitmap | HTMLImageElement | null, appliedTier: MiniworldTextureTier) => {
         if (!bmp) return;
         if (orientationRef.current !== orient) return;
         if (!tileEntriesRef.current.includes(entry)) return;
-        if (entry.isMiniworld) return;
+        // Never downgrade an entry that already upgraded to full 4K HD
+        if (entry.miniworldTier === 'hd') return;
+        if (entry.miniworldTier === appliedTier) return;
 
         const caps = rendererRef.current?.capabilities;
         const isWebGL2 = caps?.isWebGL2 ?? true;
@@ -1375,34 +1394,77 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         entry.textures[0] = tMini;
         entry.uniforms.uAlbedoMap.value = tMini;
         entry.uniforms.uIsMiniworld.value = 1.0;
+        const w = 'width' in bmp && bmp.width > 0 ? bmp.width : appliedTier === 'hd' ? 4096 : 512;
+        const h = 'height' in bmp && bmp.height > 0 ? bmp.height : w;
+        entry.uniforms.uAlbedoTexelSize.value.set(1 / Math.max(1, w), 1 / Math.max(1, h));
         entry.isMiniworld = true;
+        entry.miniworldTier = appliedTier;
+        if (appliedTier === 'hd') {
+          entry.px = Math.max(entry.px, w);
+        }
         if (prevAlb) prevAlb.dispose();
         renderFrame();
       };
 
-      const cached = miniworldBitmapCacheRef.current.get(cacheKey);
-      if (cached) {
-        applyBitmap(cached);
+      // If full 4K HD is already cached in RAM, use it immediately even at city-wide zoom (0 ms cost!)
+      const cachedHd = miniworldHdCacheRef.current.get(hdCacheKey);
+      if (cachedHd) {
+        miniworldHdCacheRef.current.delete(hdCacheKey);
+        miniworldHdCacheRef.current.set(hdCacheKey, cachedHd);
+        applyBitmap(cachedHd, 'hd');
         return;
       }
 
+      if (targetTier === 'sm') {
+        const cachedSm = miniworldSmCacheRef.current.get(smCacheKey);
+        if (cachedSm) {
+          miniworldSmCacheRef.current.delete(smCacheKey);
+          miniworldSmCacheRef.current.set(smCacheKey, cachedSm);
+          applyBitmap(cachedSm, 'sm');
+          return;
+        }
+      } else if (entry.miniworldTier === 'none') {
+        // While downloading full 4K HD, immediately show cached 512px simplified version if available!
+        const cachedSm = miniworldSmCacheRef.current.get(smCacheKey);
+        if (cachedSm) {
+          applyBitmap(cachedSm, 'sm');
+        }
+      }
+
+      const cacheMap = targetTier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
+      const cacheKey = targetTier === 'hd' ? hdCacheKey : smCacheKey;
+      const maxCacheEntries = targetTier === 'hd' ? 24 : 160;
+      const hasSimplifiedFile = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
+
       let pending = miniworldInFlightRef.current.get(cacheKey);
       if (!pending) {
-        pending = loadMiniworldAlbedoBitmap(tileKey, orient, undefined, miniworldRevisionRef.current)
+        pending = loadMiniworldAlbedoBitmap(
+          tileKey,
+          orient,
+          targetTier,
+          hasSimplifiedFile,
+          undefined,
+          miniworldRevisionRef.current,
+        )
           .then((bmp) => {
             if (bmp) {
-              // Keep bounded RAM LRU (~32 4K tiles max)
-              if (miniworldBitmapCacheRef.current.size >= 32) {
-                const oldestKey = miniworldBitmapCacheRef.current.keys().next().value;
-                if (oldestKey) {
-                  const oldest = miniworldBitmapCacheRef.current.get(oldestKey);
-                  miniworldBitmapCacheRef.current.delete(oldestKey);
-                  if (oldest && typeof ImageBitmap !== 'undefined' && oldest instanceof ImageBitmap) {
-                    oldest.close();
+              if (cacheMap.size >= maxCacheEntries) {
+                const activeImgs = new Set<unknown>();
+                for (const te of tileEntriesRef.current) {
+                  for (const tex of te.textures) {
+                    if (tex.image) activeImgs.add(tex.image);
+                  }
+                }
+                for (const [k, oldBmp] of cacheMap) {
+                  if (cacheMap.size < maxCacheEntries) break;
+                  if (activeImgs.has(oldBmp)) continue;
+                  cacheMap.delete(k);
+                  if (typeof ImageBitmap !== 'undefined' && oldBmp instanceof ImageBitmap) {
+                    oldBmp.close();
                   }
                 }
               }
-              miniworldBitmapCacheRef.current.set(cacheKey, bmp);
+              cacheMap.set(cacheKey, bmp);
             }
             return bmp;
           })
@@ -1411,7 +1473,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           });
         miniworldInFlightRef.current.set(cacheKey, pending);
       }
-      void pending.then(applyBitmap);
+      void pending.then((bmp) => applyBitmap(bmp, targetTier));
     },
     [renderFrame],
   );
@@ -1654,6 +1716,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       void fetchMiniworldManifest().then((loaded) => {
         if (cancelled) return;
         miniworldManifestRef.current = loaded.byOrient;
+        miniworldSimplifiedManifestRef.current = loaded.simplifiedByOrient;
         miniworldRevisionRef.current = loaded.revision;
         const curOrient = orientationRef.current;
         for (const entry of tileEntriesRef.current) {
@@ -2188,8 +2251,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
     const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3. Desired LOD 2 (512 m full architectural HD tiles — EVERY single tile intersecting the screen is included, ZERO truncation!)
+    // 3. Desired LOD 2 (512 m full architectural HD tiles — kept active down to city-wide Bordeaux zoom 0.22 in simplified 512px mode!)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
+    const availMiniworld = miniworldManifestRef.current.get(orient);
+    const hasMiniworldKey = (t: PyramidTileSpec) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy)));
     const allCandLod2 = wantLod2
       ? enumerateLodTilesInBounds(
           2,
@@ -2197,10 +2262,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           vis.eMax + CANONICAL_HD_SPAN_M * 0.9,
           vis.nMin - CANONICAL_HD_SPAN_M * 0.9,
           vis.nMax + CANONICAL_HD_SPAN_M * 0.9,
-        ).sort(byScreenDist)
+        ).sort((a, b) => {
+          // At city-wide zoom, prioritize Miniworld-baked Bordeaux tiles first so the city snaps in immediately!
+          if (z < LOD2_FULL_SYNTH_ZOOM) {
+            const am = hasMiniworldKey(a) ? 0 : 1;
+            const bm = hasMiniworldKey(b) ? 0 : 1;
+            if (am !== bm) return am - bm;
+          }
+          return byScreenDist(a, b);
+        })
       : [];
     const visLod2 = allCandLod2.filter((t) => screenMetrics(t).onScreen);
-    const ringLod2 = allCandLod2.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
+    const ringLod2 =
+      z >= LOD2_FULL_SYNTH_ZOOM
+        ? allCandLod2.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6)
+        : [];
     const desiredLod2 = [...visLod2, ...ringLod2];
 
     // Abort stale in-flight HTTP downloads that have scrolled completely outside the current desired LOD sets!
@@ -2287,6 +2363,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushBand(notLoaded(bgLod0), 160, false);
     }
 
+    // Immediately promote already-loaded visible LOD 2 Miniworld tiles when zooming in past MINIWORLD_FULL_ENTER_ZOOM (sm -> 4K HD!)
+    if (wantLod2) {
+      const targetTier: MiniworldTextureTier = z >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm';
+      const visLod2IdSet = new Set(visLod2.map((t) => t.id));
+      for (const entry of tileEntriesRef.current) {
+        if (entry.lod === 2 && visLod2IdSet.has(entry.tileId)) {
+          if (targetTier === 'hd' && entry.miniworldTier !== 'hd') {
+            hydrateMiniworldAlbedoForEntry(entry, orient, 'hd');
+          } else if (entry.miniworldTier === 'none') {
+            hydrateMiniworldAlbedoForEntry(entry, orient, targetTier);
+          }
+        }
+      }
+    }
+
     if (queueItems.length === 0) {
       setInitialLoading(false);
       return;
@@ -2337,8 +2428,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         }
 
         // Only queue on-screen misses (or full-zone overview bgLod0) for live IGN + Web Worker CPU synthesis.
-        // Off-screen ring tiles stay CDN/IDB-only so panning never burns CPU behind the scenes!
-        if (item.isVisible || (!wantLod1 && !wantLod2)) {
+        // At intermediate city-wide zoom (0.22..0.44), limit CPU synthesis on LOD 2 to Miniworld-covered tiles
+        // (cached Bunny CDN LOD 2 tiles still mount instantly on Fast Lane above!) so panning stays silky-smooth 60 FPS!
+        const allowSlowSynth =
+          (item.isVisible &&
+            (spec.lod !== 2 || z >= LOD2_FULL_SYNTH_ZOOM || hasMiniworldKey(spec))) ||
+          (!wantLod1 && !wantLod2);
+        if (allowSlowSynth) {
           slowQueue.push(item);
         }
       }
@@ -2431,6 +2527,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     computeVisibleBounds,
     fetchPyramidTile,
     getOrSynthPyramidTile,
+    hydrateMiniworldAlbedoForEntry,
     removeTileEntryById,
     renderFrame,
     sortAndAssignRenderOrders,
@@ -2507,7 +2604,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         .sort((a, b) => a.screenDist - b.screenDist);
 
       if (onScreenLod2.length === 0 || onScreenLod2.length > 9) return;
-      const candidates = onScreenLod2.filter(({ entry }) => entry.px < 2048);
+      const availMini = miniworldManifestRef.current.get(orientSnapshot);
+      const candidates = onScreenLod2.filter(({ entry }) => {
+        // Never overwrite a 4K Miniworld tile (or a tile waiting for Miniworld 4K) with re-synthesized IGN ortho!
+        if (entry.isMiniworld || entry.miniworldTier !== 'none') return false;
+        if (availMini?.has(makeMiniworldTileKey(entry.ix, entry.iy))) return false;
+        return entry.px < 2048;
+      });
       if (candidates.length === 0) return;
 
       hdPromoteBusyRef.current = true;

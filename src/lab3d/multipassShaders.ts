@@ -20,6 +20,7 @@ export interface MultipassShaderUniforms {
   uNormalMap: { value: THREE.Texture };
   uHeightAoMap: { value: THREE.Texture };
   uTexelSize: { value: THREE.Vector2 };
+  uAlbedoTexelSize: { value: THREE.Vector2 };
   uViewportAspect: { value: number };
   uPan: { value: THREE.Vector2 };
   uZoom: { value: number };
@@ -93,6 +94,7 @@ export function createMultipassPainterlyMaterial(
     uNormalMap: { value: normalTex },
     uHeightAoMap: { value: heightAoTex },
     uTexelSize: { value: new THREE.Vector2(1 / Math.max(1, texSizePx), 1 / Math.max(1, texSizePx)) },
+    uAlbedoTexelSize: { value: new THREE.Vector2(1 / Math.max(1, texSizePx), 1 / Math.max(1, texSizePx)) },
     uViewportAspect: { value: 1.6 },
     uPan: { value: new THREE.Vector2(0, 0) },
     uZoom: { value: 1.0 },
@@ -164,6 +166,7 @@ export function createMultipassPainterlyMaterial(
       uniform sampler2D uNormalMap;
       uniform sampler2D uHeightAoMap;
       uniform vec2 uTexelSize;
+      uniform vec2 uAlbedoTexelSize;
       uniform float uViewportAspect;
       uniform vec2 uPan;
       uniform float uZoom;
@@ -276,15 +279,26 @@ export function createMultipassPainterlyMaterial(
       //   84..114 : Official DDTM 33 oyster parks (84 = +4.0m ZH .. 114 = -0.2m ZH)
       //   128 = building walls, 255 = trees, 0 = dry land/roofs
       // Returns vec4(tidalCoverage [0..1], zZhMeters, oysterCoverage [0..1], inlandWaterType [0 = none, 0.5 = lake/river, 1.0 = silty estuary])
-      vec4 decodeBathyTexel(float bVal, vec3 alb) {
+      vec4 decodeBathyTexel(float bVal, float hVal, vec3 alb, bool nearWallOrTree) {
+        // Real water (ocean, Bassin, Garonne, lakes) sits near ground elevation — never on rooftops or tree canopies!
+        if (hVal > 0.16) {
+          return vec4(0.0, 6.0, 0.0, 0.0);
+        }
         float byteV = bVal * 255.0;
         if (byteV >= 6.5 && byteV <= 15.5) {
+          // Reject 1-texel Canvas2D anti-aliasing fringes between dry ground (0) and building walls (128) or trees (255)
+          if (nearWallOrTree) {
+            return vec4(0.0, 6.0, 0.0, 0.0);
+          }
           float isSilty = byteV >= 11.2 ? 1.0 : 0.5;
           return vec4(0.0, 6.0, 0.0, isSilty);
         }
         // Guard against HTML5 canvas anti-aliasing blending dry land (0) with building walls (128) or trees (255),
         // which otherwise creates intermediate bytes in [18..116] and paints blue water halos around buildings & trees!
         // Real coastal water/foreshore canvases always paint marine blue (r=42, b=192 -> b - r > 0.30 && b > 0.52).
+        if (nearWallOrTree) {
+          return vec4(0.0, 6.0, 0.0, 0.0);
+        }
         bool isMarineAlbedo = (alb.b - alb.r) > 0.16 && alb.b > 0.42;
         if (!isMarineAlbedo) {
           return vec4(0.0, 6.0, 0.0, 0.0);
@@ -330,10 +344,20 @@ export function createMultipassPainterlyMaterial(
         vec2 uv01 = clamp((i0 + vec2(0.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
         vec2 uv11 = clamp((i0 + vec2(1.5, 1.5)) * uTexelSize, vec2(0.001), vec2(0.999));
 
-        vec4 d00 = decodeBathyTexel(texture2D(uHeightAoMap, uv00).b, texture2D(uAlbedoMap, uv00).rgb);
-        vec4 d10 = decodeBathyTexel(texture2D(uHeightAoMap, uv10).b, texture2D(uAlbedoMap, uv10).rgb);
-        vec4 d01 = decodeBathyTexel(texture2D(uHeightAoMap, uv01).b, texture2D(uAlbedoMap, uv01).rgb);
-        vec4 d11 = decodeBathyTexel(texture2D(uHeightAoMap, uv11).b, texture2D(uAlbedoMap, uv11).rgb);
+        vec3 h00 = texture2D(uHeightAoMap, uv00).rgb;
+        vec3 h10 = texture2D(uHeightAoMap, uv10).rgb;
+        vec3 h01 = texture2D(uHeightAoMap, uv01).rgb;
+        vec3 h11 = texture2D(uHeightAoMap, uv11).rgb;
+
+        // If any corner in the 2x2 neighborhood is a building wall (128 -> 0.50) or tree (255 -> 1.0),
+        // intermediate b values in [6..116] are Canvas2D anti-aliasing artifacts, not water!
+        float maxB = max(max(h00.b, h10.b), max(h01.b, h11.b));
+        bool nearWallOrTree = maxB > 0.46;
+
+        vec4 d00 = decodeBathyTexel(h00.b, h00.r, texture2D(uAlbedoMap, uv00).rgb, nearWallOrTree);
+        vec4 d10 = decodeBathyTexel(h10.b, h10.r, texture2D(uAlbedoMap, uv10).rgb, nearWallOrTree);
+        vec4 d01 = decodeBathyTexel(h01.b, h01.r, texture2D(uAlbedoMap, uv01).rgb, nearWallOrTree);
+        vec4 d11 = decodeBathyTexel(h11.b, h11.r, texture2D(uAlbedoMap, uv11).rgb, nearWallOrTree);
 
         float w00 = (1.0 - f.x) * (1.0 - f.y);
         float w10 = f.x * (1.0 - f.y);
@@ -351,6 +375,12 @@ export function createMultipassPainterlyMaterial(
           step(0.75, d10.w) * w10 +
           step(0.75, d01.w) * w01 +
           step(0.75, d11.w) * w11;
+        // Require solid inland coverage (> 2 corners or clean water edge) to prevent isolated 1-texel specks
+        float inlandHits = step(0.25, d00.w) + step(0.25, d10.w) + step(0.25, d01.w) + step(0.25, d11.w);
+        if (inlandHits < 1.5) {
+          inlandCov = 0.0;
+          siltyCov = 0.0;
+        }
         // Pack inlandCov (0..1) and silty flag cleanly: negative => silty estuary, positive => lake/river
         float inlandPacked = siltyCov > inlandCov * 0.5 ? -inlandCov : inlandCov;
 
@@ -636,17 +666,29 @@ export function createMultipassPainterlyMaterial(
         float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
         float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
 
-        // All-Zoom Crisp Edge-Aware Sharpening (skip on 2K Miniworld tiles which are already natively razor-sharp!)
-        if (uDaMode < 2.5 && uIsMiniworld < 0.5) {
-          float sharpAmt = mix(0.28, 0.46, max(zoomT, regionalT * 0.90));
-          vec2 sOff = uTexelSize * mix(0.58, 0.38, zoomT);
-          vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aN3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
-          vec3 aN4 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
-          vec3 avgA = (aN1 + aN2 + aN3 + aN4) * 0.25;
-          vec3 detail = clamp(albSrgb - avgA, vec3(-0.13), vec3(0.13));
-          albSrgb = clamp(albSrgb + detail * sharpAmt, 0.0, 1.0);
+        // All-Zoom Crisp Edge-Aware Sharpening (subtle optical micro-clarity on 4K Miniworld; stronger detail recovery on IGN synth)
+        if (uDaMode < 2.5) {
+          if (uIsMiniworld > 0.5) {
+            float miniSharpAmt = mix(0.22, 0.34, zoomT);
+            vec2 sOff = uAlbedoTexelSize * mix(0.85, 0.65, zoomT);
+            vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN4 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 avgA = (aN1 + aN2 + aN3 + aN4) * 0.25;
+            vec3 detail = clamp(albSrgb - avgA, vec3(-0.08), vec3(0.08));
+            albSrgb = clamp(albSrgb + detail * miniSharpAmt, 0.0, 1.0);
+          } else {
+            float sharpAmt = mix(0.28, 0.46, max(zoomT, regionalT * 0.90));
+            vec2 sOff = uTexelSize * mix(0.58, 0.38, zoomT);
+            vec3 aN1 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN2 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN3 = texture2D(uAlbedoMap, clamp(sampleUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 aN4 = texture2D(uAlbedoMap, clamp(sampleUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 avgA = (aN1 + aN2 + aN3 + aN4) * 0.25;
+            vec3 detail = clamp(albSrgb - avgA, vec3(-0.13), vec3(0.13));
+            albSrgb = clamp(albSrgb + detail * sharpAmt, 0.0, 1.0);
+          }
         }
 
         // 2. REAL SHOM / IGN LITTO3D BATHYMETRIC TIDAL WATER & HIGH-DETAIL FORESHORE UNCOVERING
@@ -854,10 +896,15 @@ export function createMultipassPainterlyMaterial(
             vec3 a10 = texture2D(uAlbedoMap, u10).rgb;
             vec3 a01 = texture2D(uAlbedoMap, u01).rgb;
             vec3 a11 = texture2D(uAlbedoMap, u11).rgb;
-            float l00 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u00).b, a00).x;
-            float l10 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u10).b, a10).x;
-            float l01 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u01).b, a01).x;
-            float l11 = 1.0 - decodeBathyTexel(texture2D(uHeightAoMap, u11).b, a11).x;
+            vec3 h00c = texture2D(uHeightAoMap, u00).rgb;
+            vec3 h10c = texture2D(uHeightAoMap, u10).rgb;
+            vec3 h01c = texture2D(uHeightAoMap, u01).rgb;
+            vec3 h11c = texture2D(uHeightAoMap, u11).rgb;
+            bool nearW = max(max(h00c.b, h10c.b), max(h01c.b, h11c.b)) > 0.46;
+            float l00 = 1.0 - decodeBathyTexel(h00c.b, h00c.r, a00, nearW).x;
+            float l10 = 1.0 - decodeBathyTexel(h10c.b, h10c.r, a10, nearW).x;
+            float l01 = 1.0 - decodeBathyTexel(h01c.b, h01c.r, a01, nearW).x;
+            float l11 = 1.0 - decodeBathyTexel(h11c.b, h11c.r, a11, nearW).x;
             float lSum = l00 + l10 + l01 + l11;
             if (lSum > 0.5) {
               cleanLandAlb = (a00 * l00 + a10 * l10 + a01 * l01 + a11 * l11) / lSum;
@@ -869,7 +916,7 @@ export function createMultipassPainterlyMaterial(
         }
 
         // Unified world-continuous Garonne/Estuaire golden-silt water pigment (eliminates tile-to-tile water seams!)
-        if (inlandCov > 0.05) {
+        if (inlandCov > 0.15) {
           float riverFlow = fbm(mosaicUv * 18.0 + vec2(1.7, -2.3));
           float riverSwell = fbm(mosaicUv * 44.0 + vec2(-3.1, 2.6));
           float siltFine = noise2(mosaicUv * 95.0);
@@ -880,7 +927,7 @@ export function createMultipassPainterlyMaterial(
             float albMaxC = max(albSrgb.r, max(albSrgb.g, albSrgb.b));
             float albMinC = min(albSrgb.r, min(albSrgb.g, albSrgb.b));
             float isBoatOrWake = uIsMiniworld * smoothstep(0.68, 0.84, albMaxC) * (1.0 - smoothstep(0.14, 0.28, albMaxC - albMinC));
-            float unifyW = smoothstep(0.06, 0.55, inlandCov) * (1.0 - isBoatOrWake * 0.85);
+            float unifyW = smoothstep(0.20, 0.68, inlandCov) * (1.0 - isBoatOrWake * 0.85);
             albSrgb = mix(albSrgb, garonneBase, unifyW);
           } else {
             // Gentle calm deep-freshwater tonal variation on lakes & rivers
@@ -888,7 +935,8 @@ export function createMultipassPainterlyMaterial(
           }
         }
 
-        float isFallbackWater = (1.0 - tidalCov) * (1.0 - inlandCov) * smoothstep(0.06, 0.16, albSrgb.b - albSrgb.r) * smoothstep(0.32, 0.55, albSrgb.b);
+        // Fallback water only at ground elevation and never on Miniworld slate roofs
+        float isFallbackWater = (1.0 - uIsMiniworld) * step(heightVal, 0.12) * (1.0 - tidalCov) * (1.0 - inlandCov) * smoothstep(0.08, 0.18, albSrgb.b - albSrgb.r) * smoothstep(0.36, 0.58, albSrgb.b);
         float isWater = clamp(max(max(isSubmergedTidal, inlandCov), isFallbackWater), 0.0, 1.0);
         float isAnyTidal = max(max(tidalCov, inlandCov), isFallbackWater);
         float isGreen = (1.0 - isAnyTidal) * smoothstep(0.02, 0.10, albSrgb.g - max(albSrgb.r * 0.94, albSrgb.b));

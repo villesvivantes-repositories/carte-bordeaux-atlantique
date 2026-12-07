@@ -1,7 +1,15 @@
 {
   "version": "v1",
-  "updatedAt": "2026-12-07T15:06:21.560Z",
+  "updatedAt": "2026-12-07T19:29:57.384Z",
   "orientations": {
+    "SE": [
+      "lod2_128_78",
+      "lod2_128_79",
+      "lod2_129_78",
+      "lod2_129_79"
+    ]
+  },
+  "simplified": {
     "SE": [
       "lod2_128_78",
       "lod2_128_79",
