@@ -797,17 +797,17 @@ export async function loadMiniworldAlbedoBitmap(
 ): Promise<ImageBitmap | HTMLImageElement | null> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const { cdn, hasApiFallback } = getFastCdnBase();
-  const q = hasApiFallback && revision ? `?v=${encodeURIComponent(revision)}` : '';
+  const q = revision && revision !== '0' ? `?v=${encodeURIComponent(revision)}` : '';
 
   const relSm = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/sm/${tileKey}.webp`;
   const relFull = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
   const urls: Array<{ url: string; isSmFile: boolean }> = [];
 
   if (tier === 'sm' && hasSimplifiedFile) {
-    if (cdn) urls.push({ url: `${cdn}/${relSm}`, isSmFile: true });
+    if (cdn) urls.push({ url: `${cdn}/${relSm}${q}`, isSmFile: true });
     if (hasApiFallback || !cdn) urls.push({ url: `/${relSm}${q}`, isSmFile: true });
   }
-  if (cdn) urls.push({ url: `${cdn}/${relFull}`, isSmFile: false });
+  if (cdn) urls.push({ url: `${cdn}/${relFull}${q}`, isSmFile: false });
   if (hasApiFallback || !cdn) urls.push({ url: `/${relFull}${q}`, isSmFile: false });
 
   const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;

@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - bordeaux-complet-4k
+          - reparer-echelle-dalles
           - pilote-4-dalles
           - reconstruire-manifeste
       orientation:
@@ -31,7 +32,7 @@ on:
 
 jobs:
   bake-miniworld:
-    if: ${{ inputs.mode != 'reconstruire-manifeste' }}
+    if: ${{ inputs.mode == 'bordeaux-complet-4k' || inputs.mode == 'pilote-4-dalles' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -63,9 +64,34 @@ jobs:
           $PILOT_FLAG
           $FORCE_FLAG
 
+  repair-bad-scale:
+    if: ${{ inputs.mode == 'reparer-echelle-dalles' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Auditer l'échelle 1:1 (0 €) et réparer uniquement les dalles décalées -> Bunny Storage
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --repair-bad-scale
+          --concurrency=2
+          --upload
+          --bunny-only
+
   rebuild-manifest:
     if: ${{ always() && !cancelled() }}
-    needs: [bake-miniworld]
+    needs: [bake-miniworld, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
