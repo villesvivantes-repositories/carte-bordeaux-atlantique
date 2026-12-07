@@ -11,8 +11,8 @@ const DB_NAME = 'carto_gironde_tiles_v16';
 const DB_VERSION = 1;
 const BLOB_STORE = 'blobs';
 const SYNTH_STORE = 'synth';
-const MAX_BLOB_ENTRIES = 2400;
-const MAX_SYNTH_ENTRIES = 320;
+const MAX_BLOB_ENTRIES = 4000;
+const MAX_SYNTH_ENTRIES = 2000;
 
 interface CachedRecord {
   key: string;

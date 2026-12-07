@@ -107,24 +107,24 @@ async function drainPersistQueue() {
       persistTimer = setTimeout(() => {
         persistTimer = null;
         void drainPersistQueue();
-      }, 120);
+      }, 60);
     }
   }
 }
 
 function schedulePersist(item: PendingPersistItem) {
-  if (persistQueue.length >= 6) {
+  if (persistQueue.length >= 96) {
     persistQueue.shift();
   }
   persistQueue.push(item);
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
   }
-  // Wait until burst synthesis finishes before burning CPU on PNG/WebP encoding!
+  // Wait until burst synthesis finishes before encoding WebP/PNG to IndexedDB, without dropping the viewport's tiles!
   persistTimer = setTimeout(() => {
     persistTimer = null;
     void drainPersistQueue();
-  }, 350);
+  }, 220);
 }
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;

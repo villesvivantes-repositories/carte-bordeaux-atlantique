@@ -96,11 +96,9 @@ const MIN_ZOOM = 0.0045;
 const MAX_ZOOM = 10.0;
 const LOD1_ENTER_ZOOM = 0.042;
 const LOD1_EXIT_ZOOM = 0.034;
-const LOD2_ENTER_ZOOM = 0.36;
-const LOD2_EXIT_ZOOM = 0.29;
-const LOD2_CRISP_ZOOM = 0.42;
-const HD_PROMOTE_ZOOM = 0.46;
-const ULTRA_HD_PROMOTE_ZOOM = 0.78;
+const LOD2_ENTER_ZOOM = 0.46;
+const LOD2_EXIT_ZOOM = 0.40;
+const FREE3D_MIN_ZOOM = 0.34;
 
 function buildSymmetricLod2Grid(centerE: number, centerN: number, radius: number): PyramidTileSpec[] {
   const maxCols = Math.round(GIRONDE_BOUNDS.spanE / CANONICAL_HD_SPAN_M);
@@ -729,7 +727,7 @@ function makePassTexture(
   return tex;
 }
 
-const SYNTH_IDB_VERSION = 's5';
+const SYNTH_IDB_VERSION = 's6';
 
 // Dev-only studio calibration tool (IA + Panoramax): active in AI Studio / local dev, stripped from public GitHub Pages builds.
 const ENABLE_DEV_STUDIO_TOOLS =
@@ -753,12 +751,66 @@ function makeSynthIdbKey(tileId: string, orient: MapOrientation, px: number): st
 function getCanvasPxForLod(lod: PyramidLodLevel, _zoom = 0.5): number {
   // 768px on LOD 0 (5×6 tiles = 3840px wide across Gironde -> sharper than 1:1 on desktop/Retina while 4× faster to synthesize!)
   if (lod === 0) return 768;
-  // 1024px on LOD 1 & initial LOD 2 for ultra-responsive zoom, pan & view switches; idle HD promotion upgrades visible LOD 2 to 2048px!
+  // Crisp native 1024 px across LOD 1 & LOD 2 — matches pre-baked Bunny CDN & IndexedDB 1:1 with zero re-synthesis
   return 1024;
 }
 
+const VALID_URL_ORIENTATIONS: readonly MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
+
+interface UrlSavedView {
+  centerE: number;
+  centerN: number;
+  zoom: number;
+  orientation: MapOrientation;
+  is3D: boolean;
+}
+
+function readInitialViewFromUrl(): UrlSavedView | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const eRaw = sp.get('e');
+    const nRaw = sp.get('n');
+    const zRaw = sp.get('z');
+    if (eRaw === null || nRaw === null || zRaw === null) return null;
+    const e = Number(eRaw);
+    const n = Number(nRaw);
+    const z = Number(zRaw);
+    if (!Number.isFinite(e) || !Number.isFinite(n) || !Number.isFinite(z)) return null;
+    const clampedE = Math.max(GIRONDE_BOUNDS.eMin, Math.min(GIRONDE_BOUNDS.eMax, e));
+    const clampedN = Math.max(GIRONDE_BOUNDS.nMin, Math.min(GIRONDE_BOUNDS.nMax, n));
+    const clampedZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
+    const oRaw = sp.get('o');
+    const orient: MapOrientation =
+      oRaw && (VALID_URL_ORIENTATIONS as readonly string[]).includes(oRaw)
+        ? (oRaw as MapOrientation)
+        : 'SE';
+    const is3D = sp.get('m') === '3d' && clampedZ >= FREE3D_MIN_ZOOM;
+    return {
+      centerE: Math.round(clampedE),
+      centerN: Math.round(clampedN),
+      zoom: clampedZ,
+      orientation: orient,
+      is3D,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPainterlyLabProps) {
+  const initialUrlView = useMemo(() => readInitialViewFromUrl(), []);
+
   const initialPlace: ExplorerPlace = useMemo(() => {
+    if (initialUrlView) {
+      return {
+        id: 'url-view',
+        label: 'Vue restaurée',
+        centerE: initialUrlView.centerE,
+        centerN: initialUrlView.centerN,
+        zoom: initialUrlView.zoom,
+      };
+    }
     if (
       Number.isFinite(initialCenterE) &&
       Number.isFinite(initialCenterN) &&
@@ -772,19 +824,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         label: 'Secteur sélectionné',
         centerE: Math.round(initialCenterE!),
         centerN: Math.round(initialCenterN!),
-        zoom: 0.42,
+        zoom: 0.48,
       };
     }
     return EXPLORER_PLACES[0];
-  }, [initialCenterE, initialCenterN]);
+  }, [initialUrlView, initialCenterE, initialCenterN]);
 
-  const [selectedPlaceId, setSelectedPlaceId] = useState<string>(initialPlace.id);
+  const [selectedPlaceId, setSelectedPlaceId] = useState<string>(
+    initialPlace.id === 'url-view' ? EXPLORER_PLACES[0].id : initialPlace.id,
+  );
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<GeocodeResultClient[]>([]);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searching, setSearching] = useState<boolean>(false);
 
-  const [orientation, setOrientation] = useState<MapOrientation>('SE');
+  const [orientation, setOrientation] = useState<MapOrientation>(initialUrlView?.orientation ?? 'SE');
   const daMode: PainterlyDaMode = 'ligne-claire';
   const [scenario, setScenario] = useState<LabScenarioMode>('actuel');
   const [solarDate, setSolarDate] = useState<string>(() => getFrenchNow().dateStr);
@@ -804,8 +858,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
   const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
-  const [isFree3D, setIsFree3D] = useState<boolean>(false);
-  const [canEnterFree3D, setCanEnterFree3D] = useState<boolean>(initialPlace.zoom >= LOD2_ENTER_ZOOM);
+  const [isFree3D, setIsFree3D] = useState<boolean>(initialUrlView?.is3D ?? false);
+  const [canEnterFree3D, setCanEnterFree3D] = useState<boolean>(initialPlace.zoom >= FREE3D_MIN_ZOOM);
   const [projection3D, setProjection3D] = useState<CameraProjectionMode>('persp');
   const [nav3DMode, setNav3DMode] = useState<Navigation3DMode>('orbit');
   const [shomTides, setShomTides] = useState<ShomArcachonTidesClient | null>(null);
@@ -858,7 +912,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const inFlightTilesRef = useRef<Map<string, Promise<LoadedPyramidTile | null>>>(new Map());
   const inFlightControllersRef = useRef<Map<string, AbortController>>(new Map());
   const synthTileCacheRef = useRef<Map<string, MultipassOrientationBitmaps>>(new Map());
-  const inFlightSynthRef = useRef<Map<string, Promise<MultipassOrientationBitmaps>>>(new Map());
+  const inFlightSynthRef = useRef<
+    Map<string, { promise: Promise<MultipassOrientationBitmaps>; signal?: AbortSignal }>
+  >(new Map());
   const synthPoolRef = useRef<TileSynthWorkerPool | null>(null);
   const failedTilesRef = useRef<Map<string, number>>(new Map());
 
@@ -926,28 +982,72 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const isoPrewarmAbortRef = useRef<AbortController | null>(null);
   const placesPreloadTimerRef = useRef<number | null>(null);
   const placesPreloadSeqRef = useRef<number>(0);
+  const urlSyncTimerRef = useRef<number | null>(null);
+  const syncViewToUrlRef = useRef<(overrideE?: number, overrideN?: number) => void>(() => {});
   const scheduleStreamRef = useRef<() => void>(() => {});
   const scheduleHdPromotionRef = useRef<() => void>(() => {});
   const scheduleIsoPrewarmRef = useRef<() => void>(() => {});
   const schedulePlacesPreloadRef = useRef<() => void>(() => {});
 
+  const initialOrient = initialUrlView?.orientation ?? 'SE';
   const initialPan =
     initialPlace.id === 'gironde-80km'
-      ? getFullZoneCenterPan('SE')
-      : worldOffsetToPanUv(
-          initialPlace.centerE - GIRONDE_BOUNDS.originE,
-          -(initialPlace.centerN - GIRONDE_BOUNDS.originN),
-          'SE',
+      ? getFullZoneCenterPan(initialOrient)
+      : clampPanToGironde(
+          worldOffsetToPanUv(
+            initialPlace.centerE - GIRONDE_BOUNDS.originE,
+            -(initialPlace.centerN - GIRONDE_BOUNDS.originN),
+            initialOrient,
+          ).x,
+          worldOffsetToPanUv(
+            initialPlace.centerE - GIRONDE_BOUNDS.originE,
+            -(initialPlace.centerN - GIRONDE_BOUNDS.originN),
+            initialOrient,
+          ).y,
+          initialOrient,
         );
-  const initialFitZoom = computeAdaptivePlaceZoom(
-    initialPlace,
-    typeof window !== 'undefined' ? window.innerWidth : 1440,
-    typeof window !== 'undefined' ? window.innerHeight : 900,
-    'SE',
-  );
+  const initialFitZoom =
+    initialPlace.id === 'url-view'
+      ? initialPlace.zoom
+      : computeAdaptivePlaceZoom(
+          initialPlace,
+          typeof window !== 'undefined' ? window.innerWidth : 1440,
+          typeof window !== 'undefined' ? window.innerHeight : 900,
+          initialOrient,
+        );
   const panRef = useRef<{ x: number; y: number }>(initialPan);
   const zoomRef = useRef<number>(initialFitZoom);
   const fullZoneFitActiveRef = useRef<boolean>(initialPlace.id === 'gironde-80km');
+
+  // Persist exact framing (e, n, z, o, m) in URL via debounced replaceState so page refresh restores current view!
+  syncViewToUrlRef.current = (overrideE?: number, overrideN?: number) => {
+    if (typeof window === 'undefined') return;
+    if (urlSyncTimerRef.current !== null) {
+      window.clearTimeout(urlSyncTimerRef.current);
+    }
+    urlSyncTimerRef.current = window.setTimeout(() => {
+      urlSyncTimerRef.current = null;
+      try {
+        const orient = orientationRef.current;
+        const wOff = panUvToWorldOffset(panRef.current.x, panRef.current.y, orient);
+        const e = overrideE ?? (GIRONDE_BOUNDS.originE + wOff.wx);
+        const n = overrideN ?? (GIRONDE_BOUNDS.originN - wOff.wz);
+        const url = new URL(window.location.href);
+        url.searchParams.set('e', String(Math.round(e)));
+        url.searchParams.set('n', String(Math.round(n)));
+        url.searchParams.set('z', zoomRef.current.toFixed(4));
+        url.searchParams.set('o', orient);
+        if (isFree3DRef.current) {
+          url.searchParams.set('m', '3d');
+        } else {
+          url.searchParams.delete('m');
+        }
+        window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      } catch {
+        // Ignore SecurityError in sandboxed frames if any
+      }
+    }, 240);
+  };
   const dragStateRef = useRef<{ down: boolean; lastX: number; lastY: number }>({
     down: false,
     lastX: 0,
@@ -1027,7 +1127,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       }
     }
 
-    const allow3D = zoomRef.current >= LOD2_ENTER_ZOOM;
+    const allow3D = zoomRef.current >= FREE3D_MIN_ZOOM;
     if (allow3D !== canEnterFree3DRef.current) {
       canEnterFree3DRef.current = allow3D;
       setCanEnterFree3D(allow3D);
@@ -1524,51 +1624,61 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   }, [playingSun]);
 
   // Helper: fetch a pyramid tile (LOD 0 = 16 km, LOD 1 = 4 km, LOD 2 = 512 m HD) with deduplication, AbortController & IndexedDB + LRU cache
-  const fetchPyramidTile = useCallback(async (spec: PyramidTileSpec): Promise<LoadedPyramidTile | null> => {
-    const cached = rawTileCacheRef.current.get(spec.id);
-    if (cached) {
-      rawTileCacheRef.current.delete(spec.id);
-      rawTileCacheRef.current.set(spec.id, cached);
-      return cached;
-    }
-    const failedAt = failedTilesRef.current.get(spec.id);
-    if (failedAt !== undefined && Date.now() - failedAt < 5_000) return null;
+  const fetchPyramidTile = useCallback(
+    async (
+      spec: PyramidTileSpec,
+      opts?: { forceRetry?: boolean; skipBathy?: boolean; orthoPx?: number },
+    ): Promise<LoadedPyramidTile | null> => {
+      const cached = rawTileCacheRef.current.get(spec.id);
+      if (cached) {
+        rawTileCacheRef.current.delete(spec.id);
+        rawTileCacheRef.current.set(spec.id, cached);
+        return cached;
+      }
+      const failedAt = failedTilesRef.current.get(spec.id);
+      if (!opts?.forceRetry && failedAt !== undefined && Date.now() - failedAt < 1_200) return null;
 
-    const existingPromise = inFlightTilesRef.current.get(spec.id);
-    if (existingPromise) return existingPromise;
+      const existingPromise = inFlightTilesRef.current.get(spec.id);
+      const existingCtrl = inFlightControllersRef.current.get(spec.id);
+      // NEVER reuse an in-flight promise whose AbortController was already aborted by a prior pan/zoom!
+      if (existingPromise && (!existingCtrl || !existingCtrl.signal.aborted)) {
+        return existingPromise;
+      }
 
-    const controller = new AbortController();
-    inFlightControllersRef.current.set(spec.id, controller);
+      const controller = new AbortController();
+      inFlightControllersRef.current.set(spec.id, controller);
 
-    const job = (async (): Promise<LoadedPyramidTile | null> => {
-      try {
-        const sig = controller.signal;
-        const dsmSize = spec.lod === 2 ? 512 : spec.lod === 1 ? 384 : 256;
-        // High-res IGN BD ORTHO on ALL zoom levels (2048px on LOD 1 & LOD 2, 1536px on LOD 0; automatic 1024 fallback on timeout)
-        const orthoPx = spec.lod === 0 ? 1536 : 2048;
-        const bathySize = spec.lod === 0 ? 256 : 384;
+      const job = (async (): Promise<LoadedPyramidTile | null> => {
+        try {
+          const sig = controller.signal;
+          const dsmSize = spec.lod === 2 ? 512 : spec.lod === 1 ? 384 : 256;
+          // High-res IGN BD ORTHO on ALL zoom levels (or 1024px fast mode for 3D Libre progressive streaming)
+          const orthoPx = opts?.orthoPx ?? (spec.lod === 0 ? 1536 : 2048);
+          const bathySize = spec.lod === 0 ? 256 : 384;
 
-        const [dsmBuf, vectors, orthoImg, bathyBuf] = await Promise.all([
-          fetchTileDsmBuffer(spec.centerE, spec.centerN, spec.spanM, dsmSize, sig),
-          spec.lod === 2
-            ? fetchTileVectorsJson(spec.centerE, spec.centerN, spec.spanM, sig).catch((err) => {
-                if (sig.aborted) throw err;
-                return EMPTY_VECTOR_PACK;
-              })
-            : fetchTileRegionalAtlas(spec.centerE, spec.centerN, spec.spanM, sig)
-                .then((atlas) => ({
-                  ...EMPTY_VECTOR_PACK,
-                  waterPolygons: atlas.waterPolygons,
-                  landCoverPolygons: atlas.landCoverPolygons,
-                  regionalRoads: atlas.regionalRoads,
-                }))
-                .catch((err) => {
+          const [dsmBuf, vectors, orthoImg, bathyBuf] = await Promise.all([
+            fetchTileDsmBuffer(spec.centerE, spec.centerN, spec.spanM, dsmSize, sig),
+            spec.lod === 2
+              ? fetchTileVectorsJson(spec.centerE, spec.centerN, spec.spanM, sig).catch((err) => {
                   if (sig.aborted) throw err;
                   return EMPTY_VECTOR_PACK;
-                }),
-          loadTileOrthoImage(spec.centerE, spec.centerN, spec.spanM, orthoPx, sig),
-          fetchTileBathyBuffer(spec.centerE, spec.centerN, spec.spanM, bathySize, sig),
-        ]);
+                })
+              : fetchTileRegionalAtlas(spec.centerE, spec.centerN, spec.spanM, sig)
+                  .then((atlas) => ({
+                    ...EMPTY_VECTOR_PACK,
+                    waterPolygons: atlas.waterPolygons,
+                    landCoverPolygons: atlas.landCoverPolygons,
+                    regionalRoads: atlas.regionalRoads,
+                  }))
+                  .catch((err) => {
+                    if (sig.aborted) throw err;
+                    return EMPTY_VECTOR_PACK;
+                  }),
+            loadTileOrthoImage(spec.centerE, spec.centerN, spec.spanM, orthoPx, sig),
+            opts?.skipBathy
+              ? Promise.resolve(null)
+              : fetchTileBathyBuffer(spec.centerE, spec.centerN, spec.spanM, bathySize, sig),
+          ]);
 
         if (sig.aborted) return null;
 
@@ -1663,19 +1773,23 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           failedTilesRef.current.set(spec.id, Date.now());
         }
         return null;
-      } finally {
-        inFlightTilesRef.current.delete(spec.id);
-        inFlightControllersRef.current.delete(spec.id);
-      }
-    })();
+        } finally {
+          if (inFlightControllersRef.current.get(spec.id) === controller) {
+            inFlightTilesRef.current.delete(spec.id);
+            inFlightControllersRef.current.delete(spec.id);
+          }
+        }
+      })();
 
-    inFlightTilesRef.current.set(spec.id, job);
-    return job;
-  }, []);
+      inFlightTilesRef.current.set(spec.id, job);
+      return job;
+    },
+    [],
+  );
 
   const storeSynthBitmapsInRam = useCallback((synthKey: string, bitmaps: MultipassOrientationBitmaps) => {
-    // Keep RAM/VRAM lean while retaining preloaded dropdown places in RAM for instant switching
-    const MAX_SYNTH_CACHE = 240;
+    // Generous RAM LRU across all 5 orientations (SE/NE/SO/NO/PLAN) so angle switching & panning stay instant
+    const MAX_SYNTH_CACHE = 600;
     if (synthTileCacheRef.current.size >= MAX_SYNTH_CACHE) {
       const activeBitmaps = new Set<MultipassBitmapSource>();
       for (const entry of tileEntriesRef.current) {
@@ -1771,7 +1885,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         return cached;
       }
       const existing = inFlightSynthRef.current.get(synthKey);
-      if (existing) return existing;
+      // Never hand back a synthesis job whose AbortSignal was already aborted by a superseded pan/zoom!
+      if (existing && !existing.signal?.aborted) return existing.promise;
 
       if (!synthPoolRef.current) {
         synthPoolRef.current = new TileSynthWorkerPool();
@@ -1803,10 +1918,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         storeSynthBitmapsInRam(synthKey, bitmaps);
         return bitmaps;
       })().finally(() => {
-        inFlightSynthRef.current.delete(synthKey);
+        if (inFlightSynthRef.current.get(synthKey)?.promise === job) {
+          inFlightSynthRef.current.delete(synthKey);
+        }
       });
 
-      inFlightSynthRef.current.set(synthKey, job);
+      inFlightSynthRef.current.set(synthKey, { promise: job, signal });
       return job;
     },
     [storeSynthBitmapsInRam, tryLoadCachedSynthBitmaps],
@@ -1883,8 +2000,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const off = computeTileUvOffset(t.centerE, t.centerN, orient);
       const du = Math.abs(off.u - panX);
       const dv = Math.abs(off.v - panY);
-      const halfU = t.tileScale * 0.56;
-      const halfV = t.tileScale * (isPlanOrient ? 0.56 : 0.36);
+      const halfU = t.tileScale * 0.64;
+      const halfV = t.tileScale * (isPlanOrient ? 0.64 : 0.5);
       const onScreen = du <= halfVisX + halfU && dv <= halfVisY + halfV;
       const inPrefetchRing = !onScreen && du <= halfVisX + halfU * 2.1 && dv <= halfVisY + halfV * 2.1;
       const screenDist = Math.hypot(du / Math.max(0.05, halfVisX), dv / Math.max(0.05, halfVisY));
@@ -1991,85 +2108,56 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const loadedGpuIds = new Set(tileEntriesRef.current.map((e) => e.tileId));
     const notLoaded = (arr: PyramidTileSpec[]) => arr.filter((t) => !loadedGpuIds.has(t.id));
 
-    // Strict screen-uniform queue with explicit worker priority bands (visible center-first -> prefetch ring -> bg overview)
-    const queueItems: Array<{ spec: PyramidTileSpec; priority: number }> = [];
-    const pushBand = (specs: PyramidTileSpec[], basePriority: number) => {
+    // Persist current viewport coordinates/zoom/orientation to URL so refresh never resets framing
+    syncViewToUrlRef.current(vis.focusE, vis.focusN);
+
+    // Strict screen-uniform queue tagged with visibility so Fast Lane serves ALL cached/CDN tiles immediately
+    // while Slow Lane dedicates CPU synthesis exclusively to missing on-screen tiles!
+    const queueItems: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
+    const pushBand = (specs: PyramidTileSpec[], basePriority: number, isVisible: boolean) => {
       for (let i = 0; i < specs.length; i++) {
-        queueItems.push({ spec: specs[i], priority: basePriority + i });
+        queueItems.push({ spec: specs[i], priority: basePriority + i, isVisible });
       }
     };
     if (wantLod2) {
-      pushBand(notLoaded(visLod0), 0);
-      pushBand(notLoaded(visLod1), 12);
-      pushBand(notLoaded(visLod2), 24);
-      pushBand(notLoaded(ringLod2), 120);
-      pushBand(notLoaded(ringLod1), 150);
-      pushBand(notLoaded(bgLod0), 220);
+      pushBand(notLoaded(visLod0), 0, true);
+      pushBand(notLoaded(visLod1), 12, true);
+      pushBand(notLoaded(visLod2), 24, true);
+      pushBand(notLoaded(ringLod2), 120, false);
+      pushBand(notLoaded(ringLod1), 150, false);
+      pushBand(notLoaded(bgLod0), 220, false);
     } else if (wantLod1) {
-      pushBand(notLoaded(visLod0), 0);
-      pushBand(notLoaded(visLod1), 12);
-      pushBand(notLoaded(ringLod1), 120);
-      pushBand(notLoaded(bgLod0), 220);
+      pushBand(notLoaded(visLod0), 0, true);
+      pushBand(notLoaded(visLod1), 12, true);
+      pushBand(notLoaded(ringLod1), 120, false);
+      pushBand(notLoaded(bgLod0), 220, false);
     } else {
-      pushBand(notLoaded(visLod0), 0);
-      pushBand(notLoaded(bgLod0), 160);
-    }
-
-    // Predictive next-LOD warm prefetch into RAM cache when approaching a zoom threshold (silent, non-blocking)
-    const prefetchSpecs: PyramidTileSpec[] = [];
-    if (!wantLod2 && z >= LOD2_ENTER_ZOOM * 0.65) {
-      prefetchSpecs.push(
-        ...enumerateLodTilesInBounds(
-          2,
-          vis.focusE - CANONICAL_HD_SPAN_M * 0.8,
-          vis.focusE + CANONICAL_HD_SPAN_M * 0.8,
-          vis.focusN - CANONICAL_HD_SPAN_M * 0.8,
-          vis.focusN + CANONICAL_HD_SPAN_M * 0.8,
-        )
-          .sort(byScreenDist)
-          .slice(0, 4)
-          .filter((t) => !rawTileCacheRef.current.has(t.id)),
-      );
-    } else if (!wantLod1 && z >= LOD1_ENTER_ZOOM * 0.65) {
-      prefetchSpecs.push(
-        ...enumerateLodTilesInBounds(
-          1,
-          vis.focusE - REGIONAL_SPAN_M * 0.6,
-          vis.focusE + REGIONAL_SPAN_M * 0.6,
-          vis.focusN - REGIONAL_SPAN_M * 0.6,
-          vis.focusN + REGIONAL_SPAN_M * 0.6,
-        )
-          .sort(byScreenDist)
-          .slice(0, 4)
-          .filter((t) => !rawTileCacheRef.current.has(t.id)),
-      );
+      pushBand(notLoaded(visLod0), 0, true);
+      pushBand(notLoaded(bgLod0), 160, false);
     }
 
     if (queueItems.length === 0) {
       setInitialLoading(false);
-      if (prefetchSpecs.length > 0 && !playingSunRef.current) {
-        void Promise.all(prefetchSpecs.slice(0, 2).map((s) => fetchPyramidTile(s)));
-      }
-      if (zoomRef.current >= LOD2_CRISP_ZOOM) {
-        scheduleHdPromotionRef.current();
-      }
       return;
     }
 
     const visActiveIds = new Set((wantLod2 ? visLod2 : wantLod1 ? visLod1 : visLod0).map((t) => t.id));
     let anyVisibleFailed = false;
-    let nextIdx = 0;
-    const CONCURRENCY = 12;
 
-    const worker = async () => {
+    // LANE 1 — FAST LANE (RAM / IndexedDB / Bunny CDN ~40 ms, Concurrency 20):
+    // Mounts EVERY pre-baked or locally cached tile immediately with ZERO head-of-line blocking from missing tiles!
+    const slowQueue: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
+    let fastIdx = 0;
+    const FAST_CONCURRENCY = 20;
+
+    const fastWorker = async () => {
       while (seq === streamSeqRef.current) {
-        const idx = nextIdx++;
+        const idx = fastIdx++;
         if (idx >= queueItems.length) break;
-        const { spec, priority } = queueItems[idx];
-        const curZ0 = zoomRef.current;
-        const px0 = getCanvasPxForLod(spec.lod, curZ0);
+        const item = queueItems[idx];
+        const { spec } = item;
+        const px0 = getCanvasPxForLod(spec.lod, zoomRef.current);
 
-        // ZERO-LATENCY FAST PATH: restore pre-synthesized GPU bitmaps from RAM, IndexedDB, or pre-baked Bunny CDN!
         const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal);
         if (cachedBitmaps) {
           if (orientationRef.current !== orient) return;
@@ -2097,47 +2185,75 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           continue;
         }
 
-        const lt = await fetchPyramidTile(spec);
-        if (!lt) {
-          if (visActiveIds.has(spec.id) && seq === streamSeqRef.current) {
-            anyVisibleFailed = true;
-          }
-          continue;
+        // Only queue on-screen misses (or full-zone overview bgLod0) for live IGN + Web Worker CPU synthesis.
+        // Off-screen ring tiles stay CDN/IDB-only so panning never burns CPU behind the scenes!
+        if (item.isVisible || (!wantLod1 && !wantLod2)) {
+          slowQueue.push(item);
         }
-        if (orientationRef.current !== orient) continue;
-
-        const curZ = zoomRef.current;
-        const stillRelevant =
-          spec.lod === 0 ||
-          (spec.lod === 1 && curZ >= LOD1_EXIT_ZOOM) ||
-          (spec.lod === 2 && curZ >= LOD2_EXIT_ZOOM);
-        if (!stillRelevant) {
-          if (seq !== streamSeqRef.current) return;
-          continue;
-        }
-
-        const px = getCanvasPxForLod(spec.lod, curZ);
-        let bitmaps: MultipassOrientationBitmaps;
-        try {
-          bitmaps = await getOrSynthPyramidTile(lt, orient, px, streamAbort.signal, priority);
-        } catch {
-          continue;
-        }
-        if (orientationRef.current !== orient) return;
-        const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
-        upsertTileEntry({
-          spec,
-          px,
-          bitmaps,
-          offsetU: off.u,
-          offsetV: off.v,
-          depthFwd: off.depthFwd,
-        });
-        setInitialLoading(false);
       }
     };
 
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queueItems.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(FAST_CONCURRENCY, queueItems.length) }, () => fastWorker()));
+
+    // LANE 2 — SLOW LANE (Live IGN fetch + Web Worker CPU synthesis, strictly visible center-out, Concurrency 3):
+    if (seq === streamSeqRef.current && slowQueue.length > 0) {
+      slowQueue.sort((a, b) => a.priority - b.priority);
+      let slowIdx = 0;
+      const SLOW_CONCURRENCY = 3;
+
+      const slowWorker = async () => {
+        while (seq === streamSeqRef.current) {
+          const idx = slowIdx++;
+          if (idx >= slowQueue.length) break;
+          const { spec, priority } = slowQueue[idx];
+
+          const lt = await fetchPyramidTile(spec);
+          if (!lt) {
+            if (visActiveIds.has(spec.id) && seq === streamSeqRef.current) {
+              anyVisibleFailed = true;
+            }
+            continue;
+          }
+          if (orientationRef.current !== orient) continue;
+
+          const curZ = zoomRef.current;
+          const stillRelevant =
+            spec.lod === 0 ||
+            (spec.lod === 1 && curZ >= LOD1_EXIT_ZOOM) ||
+            (spec.lod === 2 && curZ >= LOD2_EXIT_ZOOM);
+          if (!stillRelevant) {
+            if (seq !== streamSeqRef.current) return;
+            continue;
+          }
+
+          const px = getCanvasPxForLod(spec.lod, curZ);
+          let bitmaps: MultipassOrientationBitmaps;
+          try {
+            bitmaps = await getOrSynthPyramidTile(lt, orient, px, streamAbort.signal, priority);
+          } catch (err) {
+            const isAbort = err instanceof DOMException && err.name === 'AbortError';
+            if (!isAbort && !streamAbort.signal.aborted && visActiveIds.has(spec.id) && seq === streamSeqRef.current) {
+              anyVisibleFailed = true;
+            }
+            continue;
+          }
+          if (orientationRef.current !== orient) return;
+          const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
+          upsertTileEntry({
+            spec,
+            px,
+            bitmaps,
+            offsetU: off.u,
+            offsetV: off.v,
+            depthFwd: off.depthFwd,
+          });
+          setInitialLoading(false);
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(SLOW_CONCURRENCY, slowQueue.length) }, () => slowWorker()));
+    }
+
     if (seq === streamSeqRef.current) {
       // Now that any freshly loaded parent tiles are on GPU, clean up obsolete zoomed-out child tiles cleanly
       evictStaleChildren();
@@ -2155,15 +2271,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           if (seq === streamSeqRef.current && !isFree3DRef.current) {
             void runViewportStreaming();
           }
-        }, 1600);
-      }
-      if (prefetchSpecs.length > 0 && !playingSunRef.current) {
-        void Promise.all(prefetchSpecs.slice(0, 4).map((s) => fetchPyramidTile(s)));
-      }
-      if (zoomRef.current >= LOD2_CRISP_ZOOM) {
-        scheduleHdPromotionRef.current();
-      } else {
-        scheduleIsoPrewarmRef.current();
+        }, 1500);
       }
     }
   }, [
@@ -2201,181 +2309,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     }, 110);
   };
 
-  // Auto-promote ALL visible on-screen 512 m HD tiles UNIFORMLY to the exact same resolution (no sharp/soft seams across viewport!)
-  scheduleHdPromotionRef.current = () => {
-    if (isFree3DRef.current) return;
-    if (hdPromoteTimerRef.current !== null) {
-      window.clearTimeout(hdPromoteTimerRef.current);
-      hdPromoteTimerRef.current = null;
-    }
-    const zNow = zoomRef.current;
-    if (zNow < LOD2_CRISP_ZOOM) return;
-    hdPromoteTimerRef.current = window.setTimeout(async () => {
-      const zCheck = zoomRef.current;
-      if (hdPromoteBusyRef.current || zCheck < LOD2_CRISP_ZOOM) return;
-      const baseDesiredPx = zCheck >= HD_PROMOTE_ZOOM ? 2048 : 1024;
-      const maxTexSz = rendererRef.current?.capabilities.maxTextureSize ?? 2048;
-      const orientSnapshot = orientationRef.current;
-      const container = mountRef.current;
-      const vw = container?.clientWidth || window.innerWidth;
-      const vh = container?.clientHeight || window.innerHeight;
-      const aspect = vw / Math.max(1, vh);
-      const halfVisX = (aspect >= 1 ? 0.5 * aspect : 0.5) / Math.max(MIN_ZOOM, zCheck);
-      const halfVisY = (aspect >= 1 ? 0.5 : 0.5 / Math.max(0.2, aspect)) / Math.max(MIN_ZOOM, zCheck);
-      const panX = panRef.current.x;
-      const panY = panRef.current.y;
-      const isPlanNow = orientSnapshot === 'PLAN';
-
-      const onScreenLod2 = tileEntriesRef.current
-        .filter((e) => {
-          if (e.lod !== 2) return false;
-          const halfU = e.tileScale * 0.56;
-          const halfV = e.tileScale * (isPlanNow ? 0.56 : 0.36);
-          return Math.abs(e.offsetU - panX) <= halfVisX + halfU && Math.abs(e.offsetV - panY) <= halfVisY + halfV;
-        })
-        .map((e) => ({
-          entry: e,
-          screenDist: Math.hypot(
-            (e.offsetU - panX) / Math.max(0.05, halfVisX),
-            (e.offsetV - panY) / Math.max(0.05, halfVisY),
-          ),
-        }))
-        .sort((a, b) => a.screenDist - b.screenDist);
-
-      // Promote ALL visible tiles uniformly to 4K when zoomed super close (<= 16 tiles on screen), or uniformly to 2K otherwise
-      const uniformTargetPx =
-        zCheck >= ULTRA_HD_PROMOTE_ZOOM && maxTexSz >= 4096 && onScreenLod2.length <= 16 ? 4096 : baseDesiredPx;
-
-      const candidates: Array<{ entry: WebGlTileEntry; targetPx: number }> = [];
-      for (const { entry } of onScreenLod2) {
-        if (entry.px < uniformTargetPx) {
-          candidates.push({ entry, targetPx: uniformTargetPx });
-        }
-      }
-      // Demote drifted off-screen 4K tiles back to 2048 px to keep GPU VRAM lean
-      for (const entry of tileEntriesRef.current) {
-        if (entry.lod === 2 && entry.px > 2048 && (zCheck < ULTRA_HD_PROMOTE_ZOOM - 0.1 || !onScreenLod2.some((x) => x.entry.tileId === entry.tileId))) {
-          candidates.push({ entry, targetPx: 2048 });
-        }
-      }
-
-      if (candidates.length === 0) {
-        scheduleIsoPrewarmRef.current();
-        return;
-      }
-      hdPromoteBusyRef.current = true;
-      hdPromoteAbortRef.current?.abort();
-      const promoteAbort = new AbortController();
-      hdPromoteAbortRef.current = promoteAbort;
-      try {
-        // Process in parallel batches of 4 across the Web Worker pool for uniform, flicker-free sharpness upgrades
-        for (let i = 0; i < candidates.length; i += 4) {
-          if (promoteAbort.signal.aborted || orientationRef.current !== orientSnapshot || zoomRef.current < LOD2_CRISP_ZOOM - 0.08) {
-            break;
-          }
-          const batch = candidates.slice(i, i + 4);
-          await Promise.all(
-            batch.map(async (cand, bIdx) => {
-              const lt = rawTileCacheRef.current.get(cand.entry.tileId);
-              if (!lt) return;
-              try {
-                const bitmaps = await getOrSynthPyramidTile(lt, orientSnapshot, cand.targetPx, promoteAbort.signal, 220 + i + bIdx);
-                if (promoteAbort.signal.aborted || orientationRef.current !== orientSnapshot) return;
-                const off = computeTileUvOffset(lt.spec.centerE, lt.spec.centerN, orientSnapshot);
-                upsertTileEntry({
-                  spec: lt.spec,
-                  px: cand.targetPx,
-                  bitmaps,
-                  offsetU: off.u,
-                  offsetV: off.v,
-                  depthFwd: off.depthFwd,
-                });
-              } catch {
-                // Ignore aborted promotion
-              }
-            }),
-          );
-        }
-      } finally {
-        hdPromoteBusyRef.current = false;
-        scheduleIsoPrewarmRef.current();
-      }
-    }, 320);
-  };
-
-  // Gently pre-warm PLAN + adjacent ISO views for ONLY currently visible tiles during true idle (never saturates workers!)
-  scheduleIsoPrewarmRef.current = () => {
-    if (isFree3DRef.current || playingSunRef.current) return;
-    const seq = ++isoPrewarmSeqRef.current;
-    isoPrewarmAbortRef.current?.abort();
-    if (isoPrewarmTimerRef.current !== null) {
-      window.clearTimeout(isoPrewarmTimerRef.current);
-      isoPrewarmTimerRef.current = null;
-    }
-    isoPrewarmTimerRef.current = window.setTimeout(async () => {
-      isoPrewarmTimerRef.current = null;
-      if (seq !== isoPrewarmSeqRef.current || isFree3DRef.current || hdPromoteBusyRef.current || playingSunRef.current) return;
-      const prewarmAbort = new AbortController();
-      isoPrewarmAbortRef.current = prewarmAbort;
-      const curOrient = orientationRef.current;
-      const zNow = zoomRef.current;
-      const targetLod: PyramidLodLevel = zNow >= LOD2_ENTER_ZOOM ? 2 : zNow >= LOD1_ENTER_ZOOM ? 1 : 0;
-      const vis = computeVisibleBounds();
-      const visibleAtLod = tileEntriesRef.current
-        .filter((e) => {
-          if (e.lod !== targetLod) return false;
-          const spanM = e.lod === 0 ? OVERVIEW_SPAN_M : e.lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
-          return (
-            e.centerE + spanM * 0.6 >= vis.eMin &&
-            e.centerE - spanM * 0.6 <= vis.eMax &&
-            e.centerN + spanM * 0.6 >= vis.nMin &&
-            e.centerN - spanM * 0.6 <= vis.nMax
-          );
-        })
-        .sort(
-          (a, b) =>
-            Math.hypot(a.centerE - vis.focusE, a.centerN - vis.focusN) -
-            Math.hypot(b.centerE - vis.focusE, b.centerN - vis.focusN),
-        )
-        .slice(0, 4);
-
-      const prewarmOrder: MapOrientation[] = (
-        curOrient === 'PLAN'
-          ? (['SE', 'SO'] as const)
-          : (['PLAN', ...(['SE', 'NE', 'SO', 'NO'] as const).filter((o) => o !== curOrient).slice(0, 1)] as const)
-      );
-      const fastPx = getCanvasPxForLod(targetLod, zNow);
-      let prewarmIdx = 0;
-      for (const nextOrient of prewarmOrder) {
-        for (const entry of visibleAtLod) {
-          if (
-            prewarmAbort.signal.aborted ||
-            seq !== isoPrewarmSeqRef.current ||
-            isFree3DRef.current ||
-            hdPromoteBusyRef.current ||
-            playingSunRef.current ||
-            orientationRef.current !== curOrient
-          ) {
-            return;
-          }
-          const lt = rawTileCacheRef.current.get(entry.tileId);
-          if (!lt) continue;
-          const synthKey = `${lt.spec.id}|${nextOrient}|${fastPx}`;
-          if (synthTileCacheRef.current.has(synthKey)) continue;
-          try {
-            await getOrSynthPyramidTile(lt, nextOrient, fastPx, prewarmAbort.signal, 500 + prewarmIdx++);
-          } catch {
-            // Ignore aborted prewarm
-          }
-        }
-      }
-    }, 1200);
-  };
-
-  // Keep workers 100% dedicated to active navigation instead of flooding background places
-  schedulePlacesPreloadRef.current = () => {
-    scheduleIsoPrewarmRef.current();
-  };
+  // Native 1024 px Bunny CDN / IndexedDB textures are already crisp: disable destructive 2K/4K re-synthesis
+  // and background multi-angle worker saturation so 100% of CPU & bandwidth stays dedicated to instant navigation.
+  scheduleHdPromotionRef.current = () => {};
+  scheduleIsoPrewarmRef.current = () => {};
+  schedulePlacesPreloadRef.current = () => {};
 
   // Mount WebGL2 multi-scale compositor once
   useEffect(() => {
@@ -2712,6 +2650,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     hdPromoteAbortRef.current?.abort();
     isoPrewarmAbortRef.current?.abort();
 
+    syncViewToUrlRef.current();
+
     (async () => {
       const fastPx = getCanvasPxForLod(targetLod, zNow);
       let swappedScene = false;
@@ -2721,7 +2661,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         clearTileEntries();
       };
 
-      // Phase 1: Instant RAM + IndexedDB cache hit pass for BOTH parent underlay AND target tiles (~4-15 ms!)
+      // Phase 1 — Fast Lane: Instant RAM + IndexedDB + Bunny CDN cache hit pass (~4-60 ms!)
       const checkList = [
         ...parentLod0Specs.map((spec) => ({ spec, px: getCanvasPxForLod(0, zNow), isParent: true })),
         ...parentLod1Specs.map((spec) => ({ spec, px: getCanvasPxForLod(1, zNow), isParent: true })),
@@ -2772,18 +2712,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         }
       }
 
-      // Phase 2: Synthesize covering parent LOD 0 tiles at top priority (0..3) so the whole viewport fills immediately with ZERO holes,
-      // while streaming uncached target tiles progressively center-out at priority 10+!
+      // Phase 2 — Bounded Slow Lane (Concurrency 3): synthesize covering parent LOD 0 first, then uncached visible primary tiles center-out!
       const synthQueue: Array<{ spec: PyramidTileSpec; px: number; priority: number }> = [
         ...missingParentLod0.map((spec, i) => ({ spec, px: getCanvasPxForLod(0, zNow), priority: i })),
         ...missingPrimarySpecs.map((spec, i) => ({ spec, px: fastPx, priority: 10 + i })),
       ];
       if (synthQueue.length > 0) {
-        await Promise.all(
-          synthQueue.map(async (item) => {
-            if (cancelled) return;
+        let nextSynthIdx = 0;
+        const ORIENT_SYNTH_CONCURRENCY = 3;
+        const runOrientWorker = async () => {
+          while (!cancelled) {
+            const idx = nextSynthIdx++;
+            if (idx >= synthQueue.length) break;
+            const item = synthQueue[idx];
             const lt = rawTileCacheRef.current.get(item.spec.id) ?? (await fetchPyramidTile(item.spec));
-            if (!lt || cancelled) return;
+            if (!lt || cancelled) continue;
             try {
               const bitmaps = await getOrSynthPyramidTile(lt, orientation, item.px, orientAbort.signal, item.priority);
               if (cancelled) return;
@@ -2800,7 +2743,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             } catch {
               // Aborted orientation switch
             }
-          }),
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(ORIENT_SYNTH_CONCURRENCY, synthQueue.length) }, () => runOrientWorker()),
         );
       } else if (!swappedScene) {
         ensureSwapped();
@@ -2808,11 +2754,6 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
       if (!cancelled) {
         void runViewportStreaming();
-        if (zoomRef.current >= LOD2_CRISP_ZOOM) {
-          scheduleHdPromotionRef.current();
-        } else {
-          scheduleIsoPrewarmRef.current();
-        }
       }
     })();
 
@@ -2835,6 +2776,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
   // Mount & dispose the real-time 3D Free-Orbit Engine centered on the current viewport location
   useEffect(() => {
+    syncViewToUrlRef.current();
     if (!isFree3D) {
       if (scene3dRef.current) {
         scene3dRef.current.dispose();
@@ -2848,26 +2790,49 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     if (!container) return;
 
     let cancelled = false;
+    let retryTimer3d: number | null = null;
     setLoading3D(true);
+
+    // Pause background 2.5D streaming so 100% of HTTP connections serve the 3D tiles immediately
+    streamAbortRef.current?.abort();
+    isoPrewarmAbortRef.current?.abort();
+    hdPromoteAbortRef.current?.abort();
 
     const vis = computeVisibleBounds();
     const cx = vis.focusE;
     const cy = vis.focusN;
-    // Exact symmetric 3×3 (1.5 × 1.5 km) square of 512 m HD tiles centered on the viewport — NEVER cut-off staircase corners!
-    const specs = buildSymmetricLod2Grid(cx, cy, 1);
+    // Exact symmetric 3×3 (1.5 × 1.5 km) square of 512 m HD tiles centered on the viewport — center tile FIRST!
+    const initialSpecs = buildSymmetricLod2Grid(cx, cy, 1);
+    const initialIds = new Set(initialSpecs.map((s) => s.id));
+    for (const [inFlightId, ctrl] of inFlightControllersRef.current) {
+      if (!initialIds.has(inFlightId)) {
+        ctrl.abort();
+      }
+    }
+
+    const fetch3dTileOpts = (forceRetry = false) => ({
+      forceRetry,
+      skipBathy: true,
+      orthoPx: 1024,
+    });
 
     (async () => {
-      const results = await Promise.all(specs.map((s) => fetchPyramidTile(s)));
+      const centerSpec = initialSpecs[0];
+      let centerTile: LoadedPyramidTile | null = null;
+      for (let attempt = 0; attempt < 3 && !centerTile && !cancelled; attempt++) {
+        centerTile = await fetchPyramidTile(centerSpec, fetch3dTileOpts(true));
+        if (!centerTile && !cancelled && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
+      }
       if (cancelled) return;
-      const valid = results.filter((r): r is LoadedPyramidTile => r !== null);
       setLoading3D(false);
-      if (valid.length === 0) {
+      if (!centerTile) {
         setError('Impossible de charger les dalles 3D sur ce secteur.');
         setIsFree3D(false);
         return;
       }
 
-      const centerTile = valid[0];
       const originE = centerTile.spec.centerE;
       const originN = centerTile.spec.centerN;
       const geo = lambert93ToWgs84(originE, originN);
@@ -2881,22 +2846,91 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         GLOBAL_MAX_ELEV_SPAN,
       );
 
-      const tileInputs: FreeOrbitTileInput[] = valid.map((lt) => ({
-        id: lt.spec.id,
-        offsetX: lt.spec.centerE - originE,
-        offsetZ: -(lt.spec.centerN - originN),
-        dsm: lt.dsm,
-        vectors: lt.vectors,
-        orthoImg: lt.orthoImg,
-      }));
+      const centerInput: FreeOrbitTileInput = {
+        id: centerTile.spec.id,
+        offsetX: 0,
+        offsetZ: 0,
+        dsm: centerTile.dsm,
+        vectors: centerTile.vectors,
+        orthoImg: centerTile.orthoImg,
+      };
 
       const inflight3d = new Set<string>();
+      const retryCounts3d = new Map<string, number>();
+      let activeWantedSpecs: PyramidTileSpec[] = initialSpecs;
+      let engineRefLocal: FreeOrbit3DScene | null = null;
+
+      const yieldFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+      // Progressive, bounded-concurrency tile streamer with automatic retry for any missing tile (zero holes!)
+      const streamTilesToEngine = (wanted: PyramidTileSpec[], forceRetry = false) => {
+        activeWantedSpecs = wanted;
+        const eng = engineRefLocal;
+        if (!eng || cancelled || scene3dRef.current !== eng) return;
+
+        const pending = wanted.filter((spec) => !eng.hasTile(spec.id) && !inflight3d.has(spec.id));
+        if (pending.length === 0) return;
+
+        let cursor = 0;
+        const CONCURRENCY_3D = 4;
+
+        const runWorker = async () => {
+          while (!cancelled && scene3dRef.current === eng) {
+            const i = cursor++;
+            if (i >= pending.length) break;
+            const spec = pending[i];
+            if (eng.hasTile(spec.id) || inflight3d.has(spec.id)) continue;
+
+            inflight3d.add(spec.id);
+            let lt: LoadedPyramidTile | null = null;
+            try {
+              lt = await fetchPyramidTile(spec, fetch3dTileOpts(forceRetry));
+            } finally {
+              inflight3d.delete(spec.id);
+            }
+            if (cancelled || scene3dRef.current !== eng) return;
+
+            if (lt) {
+              retryCounts3d.delete(spec.id);
+              // Only mount if still within the active wanted neighborhood (avoid mounting tiles already flown past)
+              if (activeWantedSpecs.some((w) => w.id === spec.id) && !eng.hasTile(spec.id)) {
+                await yieldFrame();
+                if (cancelled || scene3dRef.current !== eng || eng.hasTile(spec.id)) continue;
+                eng.addTile({
+                  id: lt.spec.id,
+                  offsetX: lt.spec.centerE - originE,
+                  offsetZ: -(lt.spec.centerN - originN),
+                  dsm: lt.dsm,
+                  vectors: lt.vectors,
+                  orthoImg: lt.orthoImg,
+                });
+              }
+            } else {
+              const prevRetries = retryCounts3d.get(spec.id) ?? 0;
+              if (prevRetries < 4 && activeWantedSpecs.some((w) => w.id === spec.id)) {
+                retryCounts3d.set(spec.id, prevRetries + 1);
+                if (retryTimer3d === null) {
+                  retryTimer3d = window.setTimeout(() => {
+                    retryTimer3d = null;
+                    if (!cancelled && scene3dRef.current === eng) {
+                      streamTilesToEngine(activeWantedSpecs, true);
+                    }
+                  }, 1500);
+                }
+              }
+            }
+          }
+        };
+
+        void Promise.all(Array.from({ length: Math.min(CONCURRENCY_3D, pending.length) }, () => runWorker()));
+      };
+
       const engine = new FreeOrbit3DScene({
         container,
         dsm: centerTile.dsm,
         vectors: centerTile.vectors,
         orthoImg: centerTile.orthoImg,
-        tiles: tileInputs,
+        tiles: [centerInput],
         mosaicSpanM: 3 * CANONICAL_HD_SPAN_M,
         globalMinMnt: GLOBAL_MIN_MNT,
         reliefScale: 1.35,
@@ -2929,39 +2963,35 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           const syncedPan = clampPanToGironde(panUv.x, panUv.y, orientationRef.current);
           panRef.current = syncedPan;
           setFocusCoords({ e: Math.round(curE), n: Math.round(curN) });
+          syncViewToUrlRef.current(curE, curN);
 
           // Dynamically stream the new exact 3×3 neighborhood around the explored sector and prune far tiles (> 5×5)
           const wanted = buildSymmetricLod2Grid(curE, curN, 1);
           const keepIds = new Set(buildSymmetricLod2Grid(curE, curN, 2).map((s) => s.id));
           engine.pruneTilesOutside(keepIds);
-
-          for (const spec of wanted) {
-            if (engine.hasTile(spec.id) || inflight3d.has(spec.id)) continue;
-            inflight3d.add(spec.id);
-            void fetchPyramidTile(spec).then((lt) => {
-              inflight3d.delete(spec.id);
-              if (cancelled || !lt || scene3dRef.current !== engine) return;
-              engine.addTile({
-                id: lt.spec.id,
-                offsetX: lt.spec.centerE - originE,
-                offsetZ: -(lt.spec.centerN - originN),
-                dsm: lt.dsm,
-                vectors: lt.vectors,
-                orthoImg: lt.orthoImg,
-              });
-            });
-          }
+          streamTilesToEngine(wanted, false);
         },
       });
+      engineRefLocal = engine;
       scene3dRef.current = engine;
+
+      // Immediately stream the surrounding 8 tiles progressively around the mounted center tile!
+      streamTilesToEngine(initialSpecs, false);
     })();
 
     return () => {
       cancelled = true;
+      if (retryTimer3d !== null) {
+        window.clearTimeout(retryTimer3d);
+        retryTimer3d = null;
+      }
       if (scene3dRef.current) {
         scene3dRef.current.dispose();
         scene3dRef.current = null;
       }
+      window.setTimeout(() => {
+        if (!isFree3DRef.current) scheduleStreamRef.current();
+      }, 60);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isFree3D]);

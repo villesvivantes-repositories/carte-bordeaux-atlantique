@@ -991,10 +991,11 @@ export class FreeOrbit3DScene {
     this.sunLight.target.position.set(0, this.centerY, 0);
 
     this.maxAniso = this.isSoftwareGl ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    this.groundTexSz = this.isSoftwareGl ? 1024 : tileInputs.length > 4 ? 1024 : 2048;
+    const isMultiTileMosaic = (init.mosaicSpanM ?? this.spanM) > 600 || tileInputs.length > 1;
+    this.groundTexSz = this.isSoftwareGl || isMultiTileMosaic ? 1024 : 2048;
 
     for (const ti of tileInputs) {
-      this.mountTile(ti, tileInputs.length === 1);
+      this.mountTile(ti, !isMultiTileMosaic);
     }
 
     // Shared archival ground apron beneath all tiles (moves smoothly with camera target!)
@@ -1911,18 +1912,21 @@ export class FreeOrbit3DScene {
         const bRT: [number, number, number] = [b.x + b.nx * hw, b.deckY, b.z + b.nz * hw];
         const bLT: [number, number, number] = [b.x - b.nx * hw, b.deckY, b.z - b.nz * hw];
 
-        const aLB: [number, number, number] = [a.x - a.nx * hw, a.deckY - thick, a.z - a.nz * hw];
-        const aRB: [number, number, number] = [a.x + a.nx * hw, a.deckY - thick, a.z + a.nz * hw];
-        const bRB: [number, number, number] = [b.x + b.nx * hw, b.deckY - thick, b.z + b.nz * hw];
-        const bLB: [number, number, number] = [b.x - b.nx * hw, b.deckY - thick, b.z - b.nz * hw];
+        const aBotY = Math.max(a.groundY - 0.12, a.deckY - thick);
+        const bBotY = Math.max(b.groundY - 0.12, b.deckY - thick);
+        const aLB: [number, number, number] = [a.x - a.nx * hw, aBotY, a.z - a.nz * hw];
+        const aRB: [number, number, number] = [a.x + a.nx * hw, aBotY, a.z + a.nz * hw];
+        const bRB: [number, number, number] = [b.x + b.nx * hw, bBotY, b.z + b.nz * hw];
+        const bLB: [number, number, number] = [b.x - b.nx * hw, bBotY, b.z - b.nz * hw];
 
         // Top deck surface
         deckBuilder.addQuad(aLT, bLT, bRT, aRT, [0, 0], [0, 1], [1, 1], [1, 0], roadCol);
-        // Underside soffit
-        structBuilder.addQuad(aLB, aRB, bRB, bLB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
-        // Left & right girder flanks
-        structBuilder.addQuad(aLB, bLB, bLT, aLT, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
-        structBuilder.addQuad(aRT, bRT, bRB, aRB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+        // Underside soffit & side girder flanks (only where elevated above ground!)
+        if (a.deckY - aBotY > 0.25 || b.deckY - bBotY > 0.25) {
+          structBuilder.addQuad(aLB, aRB, bRB, bLB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+          structBuilder.addQuad(aLB, bLB, bLT, aLT, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+          structBuilder.addQuad(aRT, bRT, bRB, aRB, [0, 0], [1, 0], [1, 1], [0, 1], flankCol);
+        }
 
         // Guardrails / stone parapets along both edges
         for (const s of [-1, 1]) {

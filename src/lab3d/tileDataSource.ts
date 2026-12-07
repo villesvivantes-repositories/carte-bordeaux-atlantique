@@ -212,10 +212,24 @@ export const EMPTY_VECTOR_PACK: VectorLayerPackClient = {
   oysterParks: [],
 };
 
-/** Optional Bunny.net Pull Zone CDN URL for static GitHub Pages deployment (zero Node backend required!) */
+/** Public Bunny.net Pull Zone CDN hosting pre-baked Gironde tiles (CORS-enabled). */
+const DEFAULT_BUNNY_CDN_BASE = 'https://bordeaux-atlantique.b-cdn.net';
+
+/** Explicit static-deployment CDN base (when set, never calls nonexistent /api/* routes). */
 export function getTileCdnBase(): string {
   const raw = (import.meta.env.VITE_TILE_CDN_BASE as string | undefined) ?? '';
   return raw.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Effective CDN base to try FIRST for fast ~80 ms tile loads.
+ * - On GitHub Pages (VITE_TILE_CDN_BASE set): CDN-only (no Node backend).
+ * - In AI Studio / local dev (VITE_TILE_CDN_BASE empty): tries Bunny CDN first, then falls back seamlessly to /api/* on 404!
+ */
+function getFastCdnBase(): { cdn: string; hasApiFallback: boolean } {
+  const explicit = getTileCdnBase();
+  if (explicit) return { cdn: explicit, hasApiFallback: false };
+  return { cdn: DEFAULT_BUNNY_CDN_BASE, hasApiFallback: true };
 }
 
 export function isInArcachonBathyEnvelope(centerE: number, centerN: number, spanM: number): boolean {
@@ -228,14 +242,51 @@ export function isInArcachonBathyEnvelope(centerE: number, centerN: number, span
   );
 }
 
-const missingCdnUrls = new Set<string>();
+// TTL-based 404 cache (60 s): prevents spamming 404s while never permanently poisoning transient glitches or newly baked tiles!
+const MISSING_CDN_TTL_MS = 60_000;
+const missingCdnUrls = new Map<string, number>();
 const EMPTY_BATHY_SENTINEL = new ArrayBuffer(4);
+
+function isCdnUrlKnownMissing(url: string): boolean {
+  const ts = missingCdnUrls.get(url);
+  if (ts === undefined) return false;
+  if (Date.now() - ts > MISSING_CDN_TTL_MS) {
+    missingCdnUrls.delete(url);
+    return false;
+  }
+  return true;
+}
+
+function markCdnUrlMissing(url: string): void {
+  missingCdnUrls.set(url, Date.now());
+}
+
+async function fetchWithRetry(
+  url: string,
+  signal?: AbortSignal,
+  maxRetries = 1,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const r = await fetch(url, { signal });
+      if (r.ok || r.status === 404 || attempt === maxRetries) return r;
+      // Retry 429 / 5xx transiently
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      lastErr = e;
+      if (attempt === maxRetries) throw e;
+    }
+    await new Promise((res) => setTimeout(res, 350 * (attempt + 1)));
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Erreur réseau');
+}
 
 /**
  * Dual-source fetch helpers:
- * - When VITE_TILE_CDN_BASE is configured (GitHub Pages + Bunny.net CDN), fetches static pre-baked tiles
- *   directly from Bunny.net WITHOUT wasting round-trips or 450 ms retries against nonexistent /api/* routes!
- * - When running locally / on Cloud Run (VITE_TILE_CDN_BASE empty), fetches live /api/* endpoints.
+ * - On GitHub Pages (VITE_TILE_CDN_BASE set): fetches static pre-baked tiles directly from Bunny CDN with retry.
+ * - In AI Studio / local dev: tries Bunny CDN first (~80 ms) and seamlessly falls back to live /api/* on 404!
  */
 export async function fetchTileDsmBuffer(
   centerE: number,
@@ -249,22 +300,33 @@ export async function fetchTileDsmBuffer(
   if (cached && cached.byteLength > 16) return cached;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const cdn = getTileCdnBase();
+  const { cdn, hasApiFallback } = getFastCdnBase();
   if (cdn) {
     const cdnUrl = `${cdn}/dsm/${spanM}/${centerE}_${centerN}.bin`;
-    if (missingCdnUrls.has(cdnUrl)) throw new Error('DSM absent du CDN');
-    const r = await fetch(cdnUrl, { signal });
-    if (!r.ok) {
-      if (r.status === 404) missingCdnUrls.add(cdnUrl);
-      throw new Error(`Erreur CDN MNT/LiDAR (${r.status})`);
+    if (!isCdnUrlKnownMissing(cdnUrl)) {
+      try {
+        const r = await fetchWithRetry(cdnUrl, signal, hasApiFallback ? 0 : 1);
+        if (r.ok) {
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength > 16) {
+            void idbPutTile(cacheKey, buf);
+            return buf;
+          }
+        } else if (r.status === 404) {
+          markCdnUrlMissing(cdnUrl);
+        }
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        if (!hasApiFallback) throw e;
+      }
     }
-    const buf = await r.arrayBuffer();
-    void idbPutTile(cacheKey, buf);
-    return buf;
+    if (!hasApiFallback) {
+      throw new Error('DSM absent du CDN');
+    }
   }
 
   const apiUrl = `/api/ign/lidar-dsm?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}&v=2`;
-  const r = await fetch(apiUrl, { signal });
+  const r = await fetchWithRetry(apiUrl, signal, 1);
   if (!r.ok) throw new Error(`Erreur MNT/LiDAR (${r.status})`);
   const buf = await r.arrayBuffer();
   void idbPutTile(cacheKey, buf);
@@ -282,27 +344,27 @@ export async function fetchTileVectorsJson(
   if (cached && Array.isArray(cached.buildings)) return cached;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const cdn = getTileCdnBase();
+  const { cdn, hasApiFallback } = getFastCdnBase();
   if (cdn) {
     const cdnUrl = `${cdn}/vectors/${centerE}_${centerN}.json`;
-    if (missingCdnUrls.has(cdnUrl)) return EMPTY_VECTOR_PACK;
-    try {
-      const r = await fetch(cdnUrl, { signal });
-      if (r.ok) {
-        const json = (await r.json()) as VectorLayerPackClient;
-        void idbPutTile(cacheKey, json);
-        return json;
+    if (!isCdnUrlKnownMissing(cdnUrl)) {
+      try {
+        const r = await fetchWithRetry(cdnUrl, signal, hasApiFallback ? 0 : 1);
+        if (r.ok) {
+          const json = (await r.json()) as VectorLayerPackClient;
+          void idbPutTile(cacheKey, json);
+          return json;
+        }
+        if (r.status === 404) markCdnUrlMissing(cdnUrl);
+      } catch (e) {
+        if (signal?.aborted) throw e;
       }
-      if (r.status === 404) missingCdnUrls.add(cdnUrl);
-      return EMPTY_VECTOR_PACK;
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      return EMPTY_VECTOR_PACK;
     }
+    if (!hasApiFallback) return EMPTY_VECTOR_PACK;
   }
 
   const apiUrl = `/api/ign/lidar-vectors?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=15`;
-  const r = await fetch(apiUrl, { signal });
+  const r = await fetchWithRetry(apiUrl, signal, 1);
   if (!r.ok) throw new Error(`Erreur vecteurs (${r.status})`);
   const json = (await r.json()) as VectorLayerPackClient;
   void idbPutTile(cacheKey, json);
@@ -327,33 +389,33 @@ export async function fetchTileRegionalAtlas(
   if (cached && Array.isArray(cached.waterPolygons)) return cached;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const cdn = getTileCdnBase();
+  const { cdn, hasApiFallback } = getFastCdnBase();
   if (cdn) {
     const cdnUrl = `${cdn}/hydro/${spanM}/${centerE}_${centerN}.json`;
-    if (missingCdnUrls.has(cdnUrl)) return empty;
-    try {
-      const r = await fetch(cdnUrl, { signal });
-      if (r.ok) {
-        const json = (await r.json()) as Partial<RegionalAtlasPackClient>;
-        const res: RegionalAtlasPackClient = {
-          waterPolygons: json.waterPolygons ?? [],
-          landCoverPolygons: json.landCoverPolygons ?? [],
-          regionalRoads: json.regionalRoads ?? [],
-        };
-        void idbPutTile(cacheKey, res);
-        return res;
+    if (!isCdnUrlKnownMissing(cdnUrl)) {
+      try {
+        const r = await fetchWithRetry(cdnUrl, signal, hasApiFallback ? 0 : 1);
+        if (r.ok) {
+          const json = (await r.json()) as Partial<RegionalAtlasPackClient>;
+          const res: RegionalAtlasPackClient = {
+            waterPolygons: json.waterPolygons ?? [],
+            landCoverPolygons: json.landCoverPolygons ?? [],
+            regionalRoads: json.regionalRoads ?? [],
+          };
+          void idbPutTile(cacheKey, res);
+          return res;
+        }
+        if (r.status === 404) markCdnUrlMissing(cdnUrl);
+      } catch (e) {
+        if (signal?.aborted) throw e;
       }
-      if (r.status === 404) missingCdnUrls.add(cdnUrl);
-      return empty;
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      return empty;
     }
+    if (!hasApiFallback) return empty;
   }
 
   const apiUrl = `/api/ign/hydro-water?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&v=4`;
   try {
-    const r = await fetch(apiUrl, { signal });
+    const r = await fetchWithRetry(apiUrl, signal, 1);
     if (!r.ok) return empty;
     const json = (await r.json()) as Partial<RegionalAtlasPackClient>;
     const res: RegionalAtlasPackClient = {
@@ -385,30 +447,30 @@ export async function fetchTileBathyBuffer(
   }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const cdn = getTileCdnBase();
+  const { cdn, hasApiFallback } = getFastCdnBase();
   if (cdn) {
     const cdnUrl = `${cdn}/bathy/${spanM}/${centerE}_${centerN}.bin`;
-    if (missingCdnUrls.has(cdnUrl)) return null;
-    try {
-      const r = await fetch(cdnUrl, { signal });
-      if (r.ok) {
-        const buf = await r.arrayBuffer();
-        if (buf.byteLength > 16) {
-          void idbPutTile(cacheKey, buf);
-          return buf;
+    if (!isCdnUrlKnownMissing(cdnUrl)) {
+      try {
+        const r = await fetchWithRetry(cdnUrl, signal, hasApiFallback ? 0 : 1);
+        if (r.ok) {
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength > 16) {
+            void idbPutTile(cacheKey, buf);
+            return buf;
+          }
+          void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
+          return null;
         }
-        void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
-        return null;
+        if (r.status === 404) {
+          markCdnUrlMissing(cdnUrl);
+          if (!hasApiFallback) void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
+        }
+      } catch (e) {
+        if (signal?.aborted) throw e;
       }
-      if (r.status === 404) {
-        missingCdnUrls.add(cdnUrl);
-        void idbPutTile(cacheKey, EMPTY_BATHY_SENTINEL);
-      }
-      return null;
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      return null;
     }
+    if (!hasApiFallback) return null;
   }
 
   const apiUrl = `/api/shom/bathy?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&size=${size}`;
@@ -469,12 +531,12 @@ export async function loadTileOrthoImage(
   }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const cdn = getTileCdnBase();
-  const fetchBlob = async (url: string): Promise<Blob | null> => {
+  const { cdn, hasApiFallback } = getFastCdnBase();
+  const fetchBlob = async (url: string, retries: number): Promise<Blob | null> => {
     try {
-      const r = await fetch(url, { signal });
+      const r = await fetchWithRetry(url, signal, retries);
       if (!r.ok) {
-        if (r.status === 404 && cdn && url.startsWith(cdn)) missingCdnUrls.add(url);
+        if (r.status === 404 && cdn && url.startsWith(cdn)) markCdnUrlMissing(url);
         return null;
       }
       const blob = await r.blob();
@@ -487,21 +549,23 @@ export async function loadTileOrthoImage(
 
   if (cdn) {
     const cdnUrl = `${cdn}/ortho/${spanM}/${centerE}_${centerN}.jpg`;
-    if (missingCdnUrls.has(cdnUrl)) return null;
-    const cdnBlob = await fetchBlob(cdnUrl);
-    if (!cdnBlob) return null;
-    const img = await decodeBlobToImage(cdnBlob);
-    if (img) {
-      void idbPutTile(cacheKey, cdnBlob);
-      return img;
+    if (!isCdnUrlKnownMissing(cdnUrl)) {
+      const cdnBlob = await fetchBlob(cdnUrl, hasApiFallback ? 0 : 1);
+      if (cdnBlob) {
+        const img = await decodeBlobToImage(cdnBlob);
+        if (img) {
+          void idbPutTile(cacheKey, cdnBlob);
+          return img;
+        }
+      }
     }
-    return null;
+    if (!hasApiFallback) return null;
   }
 
   const apiUrl = `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=${px}`;
   const fallbackApiUrl =
     px > 1024 ? `/api/ign/lidar-ortho?centerE=${centerE}&centerN=${centerN}&spanM=${spanM}&px=1024` : apiUrl;
-  const firstBlob = await fetchBlob(apiUrl);
+  const firstBlob = await fetchBlob(apiUrl, 0);
   if (firstBlob) {
     const img = await decodeBlobToImage(firstBlob);
     if (img) {
@@ -510,9 +574,9 @@ export async function loadTileOrthoImage(
     }
   }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  await new Promise((r) => setTimeout(r, 450));
+  await new Promise((r) => setTimeout(r, 350));
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  const fallbackBlob = await fetchBlob(fallbackApiUrl);
+  const fallbackBlob = await fetchBlob(fallbackApiUrl, 0);
   if (!fallbackBlob) return null;
   const img = await decodeBlobToImage(fallbackBlob);
   if (img) void idbPutTile(cacheKey, fallbackBlob);
@@ -520,7 +584,7 @@ export async function loadTileOrthoImage(
 }
 
 export async function fetchTidesJson<T>(): Promise<T | null> {
-  const cdn = getTileCdnBase();
+  const { cdn } = getFastCdnBase();
   if (cdn) {
     try {
       const r = await fetch(`${cdn}/tides.json`);
@@ -554,9 +618,24 @@ export function buildPrebakedSynthRelPaths(
   };
 }
 
+// Minimum Last-Modified timestamp (UTC) for pre-baked Bordeaux landmark bridge tiles (after bridge geometry fix)
+const BORDEAUX_BRIDGES_MIN_MTIME_MS = Date.UTC(2026, 11, 7, 9, 25, 0);
+
+function isInBordeauxBridgeRebakeZone(spanM: number, centerE: number, centerN: number): boolean {
+  if (spanM !== 512) return false;
+  // Exact 512 m tiles intersecting the 3 Bordeaux landmark bridges (so the rest of Bordeaux stays instant ~40 ms on Bunny CDN!)
+  const inAquitaine =
+    centerE >= 419200 && centerE <= 421500 && centerN >= 6426000 && centerN <= 6427200;
+  const inChaban =
+    centerE >= 419000 && centerE <= 420100 && centerN >= 6423400 && centerN <= 6424700;
+  const inPierre =
+    centerE >= 418000 && centerE <= 419100 && centerN >= 6421300 && centerN <= 6422400;
+  return inAquitaine || inChaban || inPierre;
+}
+
 /**
  * Fetches pre-baked multipass textures (albedo WebP, normal WebP, lossless height/tide PNG) directly from Bunny CDN.
- * Returns null immediately on 404 (and memoizes the miss in RAM) so any un-baked tile seamlessly falls back to live browser synthesis.
+ * Only memoizes genuine HTTP 404 misses (with a 60 s TTL) so transient network glitches are retried cleanly!
  */
 export async function fetchPrebakedSynthTile(
   spec: Pick<PyramidTileSpec, 'spanM' | 'centerE' | 'centerN'>,
@@ -564,7 +643,7 @@ export async function fetchPrebakedSynthTile(
   px: number,
   signal?: AbortSignal,
 ): Promise<{ albedo: Blob; normal: Blob; heightAo: Blob } | null> {
-  const cdn = getTileCdnBase();
+  const { cdn, hasApiFallback } = getFastCdnBase();
   if (!cdn) return null;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -573,16 +652,26 @@ export async function fetchPrebakedSynthTile(
   const nrmUrl = `${cdn}/${rel.normal}`;
   const haoUrl = `${cdn}/${rel.heightAo}`;
 
-  if (missingCdnUrls.has(albUrl) || missingCdnUrls.has(nrmUrl) || missingCdnUrls.has(haoUrl)) {
+  if (isCdnUrlKnownMissing(albUrl) || isCdnUrlKnownMissing(nrmUrl) || isCdnUrlKnownMissing(haoUrl)) {
     return null;
   }
 
+  const checkBridgeFreshness =
+    hasApiFallback && isInBordeauxBridgeRebakeZone(spec.spanM, spec.centerE, spec.centerN);
+
   const fetchOne = async (url: string): Promise<Blob | null> => {
     try {
-      const r = await fetch(url, { signal });
+      const r = await fetchWithRetry(url, signal, 1);
       if (!r.ok) {
-        if (r.status === 404) missingCdnUrls.add(url);
+        if (r.status === 404) markCdnUrlMissing(url);
         return null;
+      }
+      if (checkBridgeFreshness) {
+        const lastMod = r.headers.get('last-modified');
+        const mtime = lastMod ? Date.parse(lastMod) : 0;
+        if (!Number.isFinite(mtime) || mtime < BORDEAUX_BRIDGES_MIN_MTIME_MS) {
+          return null;
+        }
       }
       const blob = await r.blob();
       return blob.size > 128 ? blob : null;
@@ -598,9 +687,6 @@ export async function fetchPrebakedSynthTile(
     fetchOne(haoUrl),
   ]);
   if (!albedo || !normal || !heightAo) {
-    if (!albedo) missingCdnUrls.add(albUrl);
-    if (!normal) missingCdnUrls.add(nrmUrl);
-    if (!heightAo) missingCdnUrls.add(haoUrl);
     return null;
   }
   return { albedo, normal, heightAo };

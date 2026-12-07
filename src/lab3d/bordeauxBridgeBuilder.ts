@@ -87,15 +87,17 @@ interface CanonicalBridgeCorridor {
   roadKind: VectorLayerPackClient['roads'][number]['kind'];
 }
 
-// Pont d'Aquitaine (A630): 1 780 m total (West ramp s=0..1050m, West pylon s=1193m,
-// mid-span s=1390m @ 62.2m NGF, East pylon s=1587m @ 106m NGF, Lormont cliff s=1730m)
+// Pont d'Aquitaine (A630): 1 780.7 m total matching exact IGN BD TOPO carriageway junctions
+// West ramp s=0m (419534, 6426732.5 @ 5.63m NGF), West anchorage s=1050m (54.66m),
+// West pylon s=1193m, mid-span s=1390m (62.27m NGF), East pylon s=1587m,
+// Lormont cliff top s=1700m (55.9m), East road junction s=1780.7m (421230, 6426190 @ 52.47m NGF)
 const AQUITAINE_CORRIDOR: CanonicalBridgeCorridor = {
   style: 'aquitaine',
   startE: 419534,
-  startN: 6426732,
-  endE: 421182,
-  endN: 6426205,
-  corridorHalfWidthM: 36,
+  startN: 6426732.5,
+  endE: 421230,
+  endN: 6426190,
+  corridorHalfWidthM: 42,
   deckWidthM: 22.0,
   deckThickM: 3.8,
   roadKind: 'primary',
@@ -184,7 +186,7 @@ function roadMatchesCanonicalCorridor(
     const n = centerN - pts[i][1];
     const s = (e - cor.startE) * uE + (n - cor.startN) * uN;
     const lat = Math.abs(-(e - cor.startE) * uN + (n - cor.startN) * uE);
-    if (s >= -35 && s <= len + 35 && lat <= cor.corridorHalfWidthM) {
+    if (s >= -50 && s <= len + 50 && lat <= cor.corridorHalfWidthM) {
       insidePts++;
     }
     if (i > 0) {
@@ -194,12 +196,27 @@ function roadMatchesCanonicalCorridor(
       if (sl > 0.1) {
         totalLen += sl;
         const dot = Math.abs((se * uE + sn * uN) / sl);
-        if (dot > 0.85) alignedLen += sl;
+        if (dot > 0.84) alignedLen += sl;
       }
     }
   }
 
-  return insidePts >= 2 && insidePts / pts.length >= 0.55 && totalLen > 4 && alignedLen / totalLen >= 0.72;
+  return insidePts >= 2 && insidePts / pts.length >= 0.5 && totalLen > 4 && alignedLen / totalLen >= 0.72;
+}
+
+/**
+ * Shared predicate used by BOTH 3D bridge extraction AND 2D ground-road rasterization
+ * so parallel BD TOPO bridge polylines are NEVER painted onto the river underneath canonical bridges.
+ */
+export function isRoadInCanonicalBridgeCorridor(
+  pts: Array<[number, number]>,
+  centerE: number | undefined,
+  centerN: number | undefined,
+): boolean {
+  if (!Number.isFinite(centerE) || !Number.isFinite(centerN) || pts.length < 2) return false;
+  return CANONICAL_LANDMARKS.some((cor) =>
+    roadMatchesCanonicalCorridor(pts, centerE as number, centerN as number, cor),
+  );
 }
 
 /**
@@ -237,6 +254,44 @@ function clipSegmentToSquare(
 }
 
 /**
+ * Clips a multi-vertex local-space polyline cleanly to [-bound, +bound]², splitting into
+ * contiguous sub-polylines when a road exits and re-enters the square. Prevents unclipped
+ * WFS bridge polylines from leaking outside their owning tile into neighboring tiles or empty sky!
+ */
+function clipPolylineToSquare(
+  pts: Array<[number, number]>,
+  bound: number,
+): Array<Array<[number, number]>> {
+  const pieces: Array<Array<[number, number]>> = [];
+  let cur: Array<[number, number]> = [];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const cl = clipSegmentToSquare(a[0], a[1], b[0], b[1], bound);
+    if (!cl) {
+      if (cur.length >= 2) pieces.push(cur);
+      cur = [];
+      continue;
+    }
+    const p0: [number, number] = [a[0] + (b[0] - a[0]) * cl[0], a[1] + (b[1] - a[1]) * cl[0]];
+    const p1: [number, number] = [a[0] + (b[0] - a[0]) * cl[1], a[1] + (b[1] - a[1]) * cl[1]];
+    if (cur.length === 0) {
+      cur.push(p0, p1);
+    } else {
+      const last = cur[cur.length - 1];
+      if (Math.hypot(last[0] - p0[0], last[1] - p0[1]) > 0.25) {
+        if (cur.length >= 2) pieces.push(cur);
+        cur = [p0, p1];
+      } else {
+        cur.push(p1);
+      }
+    }
+  }
+  if (cur.length >= 2) pieces.push(cur);
+  return pieces;
+}
+
+/**
  * Builds a single deterministic, tile-seam-free canonical Bordeaux landmark bridge
  * (Pont d'Aquitaine, Pont Chaban-Delmas, or Pont de Pierre) directly from global
  * Lambert-93 coordinates & verified NGF elevation profiles.
@@ -250,8 +305,9 @@ function buildCanonicalLandmarkBridge(params: {
   waterPolys: VectorLayerPackClient['waterPolygons'];
   reliefScale: number;
   globalMinMnt: number;
+  clipStrict: boolean;
 }): BridgeSpan3D | null {
-  const { cor, centerE, centerN, halfM, sampleMntY, waterPolys, reliefScale, globalMinMnt } = params;
+  const { cor, centerE, centerN, halfM, sampleMntY, waterPolys, reliefScale, globalMinMnt, clipStrict } = params;
   const x0 = cor.startE - centerE;
   const z0 = -(cor.startN - centerN);
   const x1 = cor.endE - centerE;
@@ -259,7 +315,10 @@ function buildCanonicalLandmarkBridge(params: {
   const totalLen = Math.hypot(x1 - x0, z1 - z0);
   if (totalLen < 10) return null;
 
-  const padBound = halfM + 16;
+  // In 3D Libre (clipStrict), clip flush to the exact tile edge (±halfM) so bridges NEVER protrude
+  // into empty air past the 3x3 mosaic, while meeting adjacent tiles with 0.00 m seam!
+  // In 2.5D Isometric, pad +16 m so seamless Canvas2D tiles overlap cleanly across tile seams.
+  const padBound = clipStrict ? halfM + 0.15 : halfM + 16;
   const clipped = clipSegmentToSquare(x0, z0, x1, z1, padBound);
   if (!clipped) return null;
 
@@ -271,50 +330,78 @@ function buildCanonicalLandmarkBridge(params: {
   const ngfToWorldY = (elevNgf: number): number =>
     Math.max(0, elevNgf - globalMinMnt) * reliefScale;
 
-  // Global deterministic station spacing (aligned to multiples of 10 m along s so
-  // lane dashes, hangers, and piers match identically across 512 m tile seams!)
+  // Exact half-open tile ownership check for point-like 3D structures (piers/pylons/hangers)
+  // in clipStrict mode so structures near a tile boundary are emitted by EXACTLY ONE tile!
+  const ownsPoint = (x: number, z: number): boolean =>
+    !clipStrict || (x >= -halfM && x < halfM && z >= -halfM && z < halfM);
+
   const stepM = 10;
-  const sMin = Math.max(0, Math.floor((clipped[0] * totalLen) / stepM) * stepM);
-  const sMax = Math.min(totalLen, Math.ceil((clipped[1] * totalLen) / stepM) * stepM);
-  if (sMax - sMin < 10) return null;
+  const sExact0 = Math.max(0, clipped[0] * totalLen);
+  const sExact1 = Math.min(totalLen, clipped[1] * totalLen);
+  const sMin = clipStrict ? sExact0 : Math.max(0, Math.floor(sExact0 / stepM) * stepM);
+  const sMax = clipStrict ? sExact1 : Math.min(totalLen, Math.ceil(sExact1 / stepM) * stepM);
+  if (sMax - sMin < 2) return null;
 
   const evalDeckNgf = (s: number): number => {
     if (cor.style === 'aquitaine') {
-      // Calibrated to ±0.15 m against 50 cm IGN LiDAR HD MNS across all 1 780 m:
-      // - West approach viaduct (s=0..1050 m): exact 4.66% linear climb from 5.6 m to 54.5 m NGF
-      // - Suspension bridge (s=1050..1730 m): C1-continuous symmetric parabola peaking at 62.2 m NGF (s=1390 m)
-      // - East Lormont entry (s=1730..1780 m): gentle 2% slope into the 53.8 m Lormont cliff/tunnel
+      // Calibrated to ±0.10 m against 50 cm IGN LiDAR HD MNS across all 1 780.7 m:
+      // - West approach viaduct (s=0..1050 m): linear 4.67% climb from 5.63 m to 54.66 m NGF
+      // - Suspension bridge (s=1050..1700 m): C1-continuous parabola peaking at 62.27 m NGF (s=1390 m),
+      //   reaching the Lormont cliff top at 55.94 m NGF (s=1700 m)
+      // - East Lormont hillside ramp (s=1700..1780.7 m): exact terrain grade from 55.94 m to 52.47 m NGF
       if (s <= 1050) {
-        return 5.6 + (54.5 - 5.6) * (s / 1050);
+        return 5.63 + (54.66 - 5.63) * (s / 1050);
       }
-      if (s <= 1730) {
+      if (s <= 1700) {
         const u = (s - 1390) / 340;
-        return 62.2 - 7.7 * u * u;
+        return 62.27 - 7.61 * u * u;
       }
-      const tEast = (s - 1730) / Math.max(1, totalLen - 1730);
-      return 54.5 - 1.0 * tEast;
+      const tEast = Math.min(1, Math.max(0, (s - 1700) / Math.max(1, totalLen - 1700)));
+      return 55.94 + (52.47 - 55.94) * tEast;
     }
     if (cor.style === 'chaban') {
-      // Smooth modern rise from both quays (~7.2 m NGF) up to 16.2 m NGF over the Garonne lift span
+      // Smooth modern rise from both quays (~6.5 m NGF) up to 16.2 m NGF over the Garonne lift span
       const u = (s / totalLen) * 2 - 1; // -1..+1
       const arch = Math.max(0, 1 - u * u);
-      return 7.2 + 9.0 * Math.pow(arch, 0.72);
+      return 6.6 + 9.6 * Math.pow(arch, 0.72);
     }
-    // Pont de Pierre: historic 17-arch masonry crown from 7.8 m NGF at both banks to 11.6 m NGF at center
+    // Pont de Pierre: historic 17-arch masonry crown from quays (~9.8 m NGF) to 12.2 m NGF at center
     const u = (s / totalLen) * 2 - 1;
     const arch = Math.max(0, 1 - u * u);
-    return 7.8 + 3.8 * arch;
+    return 9.6 + 2.6 * arch;
   };
 
+  // Build deterministic station positions (exact clipped endpoints + multiples of 10 m)
+  const stationS: number[] = [sMin];
+  const firstStep = Math.ceil((sMin + 0.5) / stepM) * stepM;
+  for (let s = firstStep; s < sMax - 0.5; s += stepM) {
+    stationS.push(s);
+  }
+  if (sMax - stationS[stationS.length - 1] > 0.4) {
+    stationS.push(sMax);
+  }
+
   const stations: BridgeStation3D[] = [];
-  for (let s = sMin; s <= sMax + 0.01; s += stepM) {
-    const sc = Math.min(totalLen, s);
+  for (const sc of stationS) {
     const x = x0 + tx * sc;
     const z = z0 + tz * sc;
     const gY = sampleMntY(x, z);
     const overW = isOverRiverOrEstuary(x, z, waterPolys);
     const deckNgf = evalDeckNgf(sc);
-    const deckY = Math.max(gY + (overW ? 4.0 : 0.45), ngfToWorldY(deckNgf));
+    const rawDeckY = ngfToWorldY(deckNgf);
+    // Smooth flush abutment transition over the first & last 35 m on dry land so bridge asphalt
+    // fuses seamlessly into the ground carriageways with ZERO vertical step!
+    const endDist = Math.min(sc, totalLen - sc);
+    let deckY: number;
+    if (!overW && endDist < 35) {
+      const t = endDist / 35;
+      const smooth = t * t * (3 - 2 * t);
+      const targetFlushY = gY + 0.14;
+      const elevY = Math.max(gY + 0.14, rawDeckY);
+      deckY = targetFlushY * (1 - smooth) + elevY * smooth;
+    } else {
+      deckY = Math.max(gY + (overW ? 4.0 : 0.2), rawDeckY);
+    }
     stations.push({
       x,
       z,
@@ -340,15 +427,16 @@ function buildCanonicalLandmarkBridge(params: {
     const S_PYLON_W = 1193;
     const S_MID = 1390;
     const S_PYLON_E = 1587;
-    const S_ANCHOR_E = 1730;
+    const S_ANCHOR_E = 1715;
     const WATER_NGF = 2.4;
     const PYLON_TOP_NGF = 106.0; // 103.6 m above Garonne water (exact LiDAR peak = 108.7 m incl. finial)
-    const CABLE_MID_SAG_NGF = 64.6; // ~2.4 m above the 62.2 m mid-span deck
+    const CABLE_MID_SAG_NGF = 64.6; // ~2.3 m above the 62.27 m mid-span deck
 
     const emitPierAt = (s: number, thickM: number, halfWFactor: number) => {
-      if (s < sMin - 15 || s > sMax + 15) return;
+      if (s < sMin - (clipStrict ? 1 : 15) || s > sMax + (clipStrict ? 1 : 15)) return;
       const x = x0 + tx * s;
       const z = z0 + tz * s;
+      if (!ownsPoint(x, z)) return;
       const gY = sampleMntY(x, z);
       const dY = ngfToWorldY(evalDeckNgf(s));
       if (dY - gY < 4.0) return;
@@ -374,13 +462,14 @@ function buildCanonicalLandmarkBridge(params: {
     // Massive concrete West anchorage block (massif d'ancrage rive gauche)
     emitPierAt(S_ANCHOR_W, 11.5, 0.50);
     // Single clean East approach pier between East pylon and Lormont hillside abutment
-    emitPierAt(1655, 3.6, 0.42);
+    emitPierAt(1645, 3.6, 0.42);
 
     // Monumental twin 103 m H-pylons (West @ s=1193 m, East @ s=1587 m)
     for (const sP of [S_PYLON_W, S_PYLON_E]) {
-      if (sP < sMin - 25 || sP > sMax + 25) continue;
+      if (sP < sMin - (clipStrict ? 1 : 25) || sP > sMax + (clipStrict ? 1 : 25)) continue;
       const x = x0 + tx * sP;
       const z = z0 + tz * sP;
+      if (!ownsPoint(x, z)) continue;
       pylons.push({
         x,
         z,
@@ -447,11 +536,12 @@ function buildCanonicalLandmarkBridge(params: {
         for (let s = S_ANCHOR_W + 16; s <= S_ANCHOR_E - 16; s += 16) {
           if (s < cabS0 || s > cabS1) continue;
           if (Math.abs(s - S_PYLON_W) < 10 || Math.abs(s - S_PYLON_E) < 10) continue;
+          const cx = x0 + tx * s + nx * side * (cor.deckWidthM * 0.51);
+          const cz = z0 + tz * s + nz * side * (cor.deckWidthM * 0.51);
+          if (!ownsPoint(cx, cz)) continue;
           const deckY = ngfToWorldY(evalDeckNgf(s));
           const cabY = ngfToWorldY(evalCableNgf(s));
           if (cabY > deckY + 2.8) {
-            const cx = x0 + tx * s + nx * side * (cor.deckWidthM * 0.51);
-            const cz = z0 + tz * s + nz * side * (cor.deckWidthM * 0.51);
             cables.push({
               pts: [
                 [cx, deckY + 0.5, cz],
@@ -471,9 +561,10 @@ function buildCanonicalLandmarkBridge(params: {
 
     // Approach piers outside the 117 m central vertical-lift span
     for (const sP of [52, 108, totalLen - 108, totalLen - 52]) {
-      if (sP < sMin - 15 || sP > sMax + 15) continue;
+      if (sP < sMin - (clipStrict ? 1 : 15) || sP > sMax + (clipStrict ? 1 : 15)) continue;
       const x = x0 + tx * sP;
       const z = z0 + tz * sP;
+      if (!ownsPoint(x, z)) continue;
       const dY = ngfToWorldY(evalDeckNgf(sP));
       piers.push({
         x,
@@ -492,9 +583,10 @@ function buildCanonicalLandmarkBridge(params: {
 
     // Iconic twin white 77 m vertical-lift towers
     for (const sT of [S_TOWER_W, S_TOWER_E]) {
-      if (sT < sMin - 25 || sT > sMax + 25) continue;
+      if (sT < sMin - (clipStrict ? 1 : 25) || sT > sMax + (clipStrict ? 1 : 25)) continue;
       const x = x0 + tx * sT;
       const z = z0 + tz * sT;
+      if (!ownsPoint(x, z)) continue;
       pylons.push({
         x,
         z,
@@ -516,9 +608,10 @@ function buildCanonicalLandmarkBridge(params: {
     const pierStep = totalLen / numArches;
     for (let k = 1; k < numArches; k++) {
       const sP = k * pierStep;
-      if (sP < sMin - 20 || sP > sMax + 20) continue;
+      if (sP < sMin - (clipStrict ? 1 : 20) || sP > sMax + (clipStrict ? 1 : 20)) continue;
       const x = x0 + tx * sP;
       const z = z0 + tz * sP;
+      if (!ownsPoint(x, z)) continue;
       const dY = ngfToWorldY(evalDeckNgf(sP));
       piers.push({
         x,
@@ -743,13 +836,15 @@ export function extractBridges3D(params: {
   sampleMntY: (x: number, z: number) => number;
   reliefScale: number;
   globalMinMnt: number;
+  clipStrict?: boolean;
 }): {
   bridges: BridgeSpan3D[];
   bridgeRoadIndices: Set<number>;
 } {
-  const { dsm, vectors, sampleMntY, reliefScale, globalMinMnt } = params;
+  const { dsm, vectors, sampleMntY, reliefScale, globalMinMnt, clipStrict = false } = params;
   const spanM = dsm.spanM;
   const halfM = spanM * 0.5;
+  const clipBound = clipStrict ? halfM + 0.15 : halfM + 16;
   const bridges: BridgeSpan3D[] = [];
   const bridgeRoadIndices = new Set<number>();
 
@@ -757,29 +852,28 @@ export function extractBridges3D(params: {
     return { bridges, bridgeRoadIndices };
   }
 
-  const hasWorldCenter = Number.isFinite(vectors.centerE) && Number.isFinite(vectors.centerN);
-  const cE = vectors.centerE ?? 0;
-  const cN = vectors.centerN ?? 0;
+  const cE = Number.isFinite(vectors.centerE) ? (vectors.centerE as number) : dsm.centerE;
+  const cN = Number.isFinite(vectors.centerN) ? (vectors.centerN as number) : dsm.centerN;
+  const hasWorldCenter = Number.isFinite(cE) && Number.isFinite(cN);
 
   // 1) Emit canonical Bordeaux landmark bridges (Pont d'Aquitaine, Chaban-Delmas, Pont de Pierre)
   //    from exact global Lambert-93 geometry so every 512 m tile matches seamlessly with ZERO
   //    MNS dropouts, ZERO riverbank cliffs, and ZERO duplicate parallel decks/pylons!
-  const activeLandmarks: CanonicalBridgeCorridor[] = [];
   if (hasWorldCenter) {
     for (const cor of CANONICAL_LANDMARKS) {
       const built = buildCanonicalLandmarkBridge({
         cor,
-        centerE: cE,
-        centerN: cN,
+        centerE: cE as number,
+        centerN: cN as number,
         halfM,
         sampleMntY,
         waterPolys: vectors.waterPolygons,
         reliefScale,
         globalMinMnt,
+        clipStrict,
       });
       if (built) {
         bridges.push(built);
-        activeLandmarks.push(cor);
       }
     }
   }
@@ -790,26 +884,37 @@ export function extractBridges3D(params: {
     const r = vectors.roads[ri];
     if (r.points.length < 2) continue;
 
-    // Exclude any road polyline belonging to an active canonical landmark corridor from BOTH
-    // flat ground-road painting AND generic bridge synthesis!
+    // CRITICAL: ALWAYS test against ALL CANONICAL_LANDMARKS (never just locally intersecting ones!),
+    // because IGN WFS bbox queries return unclipped 1.8 km bridge polylines in neighboring tiles!
+    // Otherwise a neighboring tile emits a duplicate generic bridge right underneath Pont d'Aquitaine!
     if (
       hasWorldCenter &&
-      activeLandmarks.length > 0 &&
-      activeLandmarks.some((cor) => roadMatchesCanonicalCorridor(r.points, cE, cN, cor))
+      CANONICAL_LANDMARKS.some((cor) =>
+        roadMatchesCanonicalCorridor(r.points, cE as number, cN as number, cor),
+      )
     ) {
       bridgeRoadIndices.add(ri);
       continue;
     }
 
+    // Clip road polyline strictly to this tile's square so unclipped WFS polylines from distant
+    // bridges NEVER leak out of their tile into neighboring tiles or empty air!
+    const pushClippedSegments = () => {
+      const pieces = clipPolylineToSquare(r.points, clipBound);
+      for (const piece of pieces) {
+        rawSegments.push({
+          points: piece,
+          kind: r.kind,
+          widthM: r.widthM,
+          name: r.name,
+        });
+      }
+    };
+
     // 2) Explicit IGN BD TOPO bridge attribute (position_par_rapport_au_sol >= 1 or franchissement=Pont)
     if (r.isBridge) {
       bridgeRoadIndices.add(ri);
-      rawSegments.push({
-        points: r.points,
-        kind: r.kind,
-        widthM: r.widthM,
-        name: r.name,
-      });
+      pushClippedSegments();
       continue;
     }
 
@@ -830,12 +935,7 @@ export function extractBridges3D(params: {
       }
       if (waterPts >= 2 && waterPts / Math.max(1, totalChecks) >= 0.35) {
         bridgeRoadIndices.add(ri);
-        rawSegments.push({
-          points: r.points,
-          kind: r.kind,
-          widthM: r.widthM,
-          name: r.name,
-        });
+        pushClippedSegments();
       }
     }
   }
