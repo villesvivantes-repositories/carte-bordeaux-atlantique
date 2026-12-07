@@ -579,12 +579,80 @@ async function enumerateBordeauxTiles(marginRings: number): Promise<{
   return { tiles, source };
 }
 
+interface SharpenMasks {
+  bldgMask: Uint8Array;
+  roadMask: Uint8Array;
+}
+
 /**
- * 3x3 spike-rejection filter on above-ground LiDAR heights (mns - mnt):
- * Eliminates isolated crane booms, pylons, and noisy 30 m LiDAR spikes that otherwise turn into fake
- * triangular spires, while keeping 100% of real buildings, roofs, and historic bell towers crisp!
+ * Rasterizes IGN BD TOPO building footprints and road axes onto the exact LiDAR DSM grid (e.g. 512x512 = 0.5 m/cell)
+ * so we can sharpen vertical building walls and flatten street/courtyard LiDAR skirts WITHOUT replacing
+ * the real 12.5 cm/px IGN BD ORTHO aerial photography with synthetic cartoon roofs!
  */
-function buildDespikedElevGrid(dsm: DecodedDsmPack): Float32Array {
+function buildBdTopoSharpenMasks(dsm: DecodedDsmPack, vectors: VectorLayerPackClient): SharpenMasks | null {
+  if (!vectors.buildings || vectors.buildings.length === 0) return null;
+  const size = dsm.size;
+  const halfM = dsm.spanM * 0.5;
+  const scale = size / dsm.spanM;
+
+  const bCanvas = createCanvas(size, size);
+  const bCtx = bCanvas.getContext('2d');
+  bCtx.fillStyle = '#000000';
+  bCtx.fillRect(0, 0, size, size);
+  bCtx.fillStyle = '#ffffff';
+  for (const b of vectors.buildings) {
+    if (!b.ring || b.ring.length < 3) continue;
+    bCtx.beginPath();
+    for (let i = 0; i < b.ring.length; i++) {
+      const sx = (b.ring[i][0] + halfM) * scale;
+      const sy = (b.ring[i][1] + halfM) * scale;
+      if (i === 0) bCtx.moveTo(sx, sy);
+      else bCtx.lineTo(sx, sy);
+    }
+    bCtx.closePath();
+    bCtx.fill();
+  }
+  const bData = bCtx.getImageData(0, 0, size, size).data;
+  const bldgMask = new Uint8Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    bldgMask[i] = bData[i * 4] > 127 ? 1 : 0;
+  }
+
+  const rCanvas = createCanvas(size, size);
+  const rCtx = rCanvas.getContext('2d');
+  rCtx.fillStyle = '#000000';
+  rCtx.fillRect(0, 0, size, size);
+  rCtx.strokeStyle = '#ffffff';
+  rCtx.lineCap = 'round';
+  rCtx.lineJoin = 'round';
+  for (const r of vectors.roads ?? []) {
+    if (!r.points || r.points.length < 2) continue;
+    rCtx.lineWidth = Math.max(1.5, (r.widthM || 5) * 0.72 * scale);
+    rCtx.beginPath();
+    for (let i = 0; i < r.points.length; i++) {
+      const sx = (r.points[i][0] + halfM) * scale;
+      const sy = (r.points[i][1] + halfM) * scale;
+      if (i === 0) rCtx.moveTo(sx, sy);
+      else rCtx.lineTo(sx, sy);
+    }
+    rCtx.stroke();
+  }
+  const rData = rCtx.getImageData(0, 0, size, size).data;
+  const roadMask = new Uint8Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    roadMask[i] = rData[i * 4] > 127 ? 1 : 0;
+  }
+
+  return { bldgMask, roadMask };
+}
+
+/**
+ * 3x3 spike-rejection + BD-TOPO wall-edge sharpening on above-ground LiDAR heights (mns - mnt):
+ * - Eliminates isolated crane booms, pylons, and noisy 30 m LiDAR spikes
+ * - Keeps 100% of real 0.5 m LiDAR roof slopes, chimneys, dormers, towers, and tree canopies
+ * - Sharpens vertical building walls along exact BD TOPO footprints and flattens low LiDAR street skirts!
+ */
+function buildDespikedElevGrid(dsm: DecodedDsmPack, masks?: SharpenMasks | null): Float32Array {
   const size = dsm.size;
   const total = size * size;
   const above = new Float32Array(total);
@@ -592,7 +660,7 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack): Float32Array {
     above[i] = Math.max(0, dsm.mns[i] - dsm.mnt[i]);
   }
 
-  const out = new Float32Array(total);
+  const cleanAboveGrid = new Float32Array(total);
   const win = new Float32Array(9);
 
   for (let z = 0; z < size; z++) {
@@ -604,10 +672,8 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack): Float32Array {
       const idx = z * size + x;
       const cur = above[idx];
 
-      // Fast path for flat ground or low structures
       if (cur <= 5.5) {
-        const groundY = Math.max(0, dsm.mnt[idx] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
-        out[idx] = groundY + cur;
+        cleanAboveGrid[idx] = cur;
         continue;
       }
 
@@ -624,18 +690,60 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack): Float32Array {
       const med = win[4];
       const p75 = win[6];
 
-      // If this single pixel spikes > 6 m above the local 75th percentile (crane boom / mast / outlier), clamp to median
-      const cleanAbove = cur - p75 > 6.0 || cur - med > 11.0 ? med : cur;
-      const groundY = Math.max(0, dsm.mnt[idx] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
-      out[idx] = groundY + cleanAbove;
+      // Clamp isolated 1-pixel crane/antenna spikes (> 6 m above local p75)
+      cleanAboveGrid[idx] = cur - p75 > 6.0 || cur - med > 11.0 ? med : cur;
     }
+  }
+
+  // Optional BD-TOPO wall-edge sharpening: crisp vertical building drops & clean street canyons
+  if (masks) {
+    const { bldgMask, roadMask } = masks;
+    const refined = new Float32Array(cleanAboveGrid);
+    for (let z = 1; z < size - 1; z++) {
+      for (let x = 1; x < size - 1; x++) {
+        const idx = z * size + x;
+        const cur = cleanAboveGrid[idx];
+        if (bldgMask[idx]) {
+          // Inside building perimeter: if LiDAR shadowed down near ground along a narrow street wall,
+          // lift cleanly from highest interior building neighbor so roof edges stay crisp & straight!
+          if (cur < 3.0) {
+            let bestH = cur;
+            for (let dz = -1; dz <= 1; dz++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const nIdx = (z + dz) * size + (x + dx);
+                if (bldgMask[nIdx] && cleanAboveGrid[nIdx] > bestH) {
+                  bestH = cleanAboveGrid[nIdx];
+                }
+              }
+            }
+            if (bestH >= 3.2) refined[idx] = bestH;
+          }
+        } else {
+          // Outside building: flatten low LiDAR roof-skirt bleed on roads & right next to walls (keep tall trees >= 4.5 m!)
+          const touchesBldg =
+            bldgMask[idx - 1] || bldgMask[idx + 1] || bldgMask[idx - size] || bldgMask[idx + size];
+          if (roadMask[idx] && cur < 4.8) {
+            refined[idx] = 0;
+          } else if (touchesBldg && cur < 4.2) {
+            refined[idx] = 0;
+          }
+        }
+      }
+    }
+    cleanAboveGrid.set(refined);
+  }
+
+  const out = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const groundY = Math.max(0, dsm.mnt[i] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
+    out[i] = groundY + cleanAboveGrid[i];
   }
   return out;
 }
 
 /**
  * Software Z-buffered 3D orthographic heightfield triangle rasterizer in pure Node.js.
- * Uses the EXACT projection math of ignMultipassSynthesizer.ts (`scale = (px * 0.95) / (512 * 1.4142)`,
+ * Uses the EXACT projection math of ignMultipassSynthesizer.ts (`scale = (px * 0.95) / (targetSpanM * 1.4142)`,
  * `reliefScale = 1.35`, `GLOBAL_MIN_MNT = 0`, 1:1 physical building height above MNT)
  * so every pixel locks 1:1 to uHeightAoMap and uNormalMap in WebGL!
  */
@@ -650,8 +758,9 @@ function rasterizeHeightfieldIntoBuffer(params: {
   neutralLighting: boolean;
   depthBias: number;
   stepCells: number;
+  sharpenMasks?: SharpenMasks | null;
 }): void {
-  const { outRgba, zBuf, outPx, targetSpanM, dsm, ortho, orientation, neutralLighting, depthBias, stepCells } = params;
+  const { outRgba, zBuf, outPx, targetSpanM, dsm, ortho, orientation, neutralLighting, depthBias, stepCells, sharpenMasks } = params;
   const isPlan = orientation === 'PLAN';
   const az = ((ORIENT_AZ_DEG[orientation] ?? 45) * Math.PI) / 180;
   const sinA = Math.sin(az);
@@ -673,7 +782,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const spanM = dsm.spanM;
   const halfM = spanM * 0.5;
   const cellM = spanM / (size - 1);
-  const elevGrid = buildDespikedElevGrid(dsm);
+  const elevGrid = buildDespikedElevGrid(dsm, sharpenMasks);
 
   const gridN = Math.floor((size - 1) / stepCells) + 1;
   const vSx = new Float32Array(gridN * gridN);
@@ -1067,81 +1176,15 @@ async function buildExactIsometricOrthoLidarGuide(
     stepCells: 2,
   });
 
-  if (useCleanSynth) {
-    // Pass 2 (CLEAN ARCHITECTURAL BASE): BD TOPO + BDNB + architecturalRoofSolver + lidarRoofFitter + LiDAR CHM!
-    const vectors: VectorLayerPackClient = {
-      ...vecPack,
-      waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
-    };
-    const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
-    const seamlessPadM = 1.8 * spec.tileScale;
-    const bitmaps = synthesizeIgnVectorMultipass({
-      dsm: innerDsm,
-      vectors,
-      orthoImg,
-      bathy: null,
-      orientation,
-      reliefScale: RELIEF_SCALE,
-      canvasSize: outPx,
-      globalMinMnt: GLOBAL_MIN_MNT,
-      globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
-      seamlessPadM,
-    });
+  // Pass 2 (PHOTO-REALISTIC 1:1 CORE): 100% REAL 12.5 cm/px IGN BD ORTHO draped onto BD-TOPO-edge-sharpened 0.5 m LiDAR HD!
+  // Keeps EVERY real roof tile, chimney, Velux, dormer, courtyard, monument & street 100% authentic (ZERO cartoon synthetic roofs!)
+  // while sharpening vertical building walls & flattening street LiDAR skirts along exact BD TOPO footprints!
+  const vectors: VectorLayerPackClient = {
+    ...vecPack,
+    waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
+  };
+  const sharpenMasks = useCleanSynth ? buildBdTopoSharpenMasks(innerDsm, vectors) : null;
 
-    const albCanvas = bitmaps.albedo as unknown as Canvas;
-    const nrmCanvas = bitmaps.normal as unknown as Canvas;
-    const haoCanvas = bitmaps.heightAo as unknown as Canvas;
-    const albData = albCanvas.getContext('2d').getImageData(0, 0, outPx, outPx).data;
-    const haoData = haoCanvas.getContext('2d').getImageData(0, 0, outPx, outPx).data;
-
-    // Composite clean architectural buildings/roofs/trees onto the seamless full-bleed neighborhood corners
-    for (let p = 0; p < outPx * outPx; p++) {
-      const o = p * 4;
-      if (haoData[o + 1] > 6) {
-        outRgba[o] = albData[o];
-        outRgba[o + 1] = albData[o + 1];
-        outRgba[o + 2] = albData[o + 2];
-        outRgba[o + 3] = 255;
-      }
-    }
-
-    const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
-      .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
-      .toBuffer();
-
-    // For LOD 3 (256 m), also export 1024 px pre-baked G-buffers so WebGL loads the tile in ~50 ms directly from Bunny CDN!
-    let synthPasses1024: CleanGuideBuildResult['synthPasses1024'];
-    if (spec.lod === 3) {
-      const nrmW = nrmCanvas.width;
-      const nrmH = nrmCanvas.height;
-      const nrmData = nrmCanvas.getContext('2d').getImageData(0, 0, nrmW, nrmH).data;
-      const [albedoWebp, normalWebp, heightAoPng] = await Promise.all([
-        sharp(Buffer.from(albData.buffer, albData.byteOffset, albData.byteLength), {
-          raw: { width: outPx, height: outPx, channels: 4 },
-        })
-          .resize(1024, 1024, { kernel: 'lanczos3' })
-          .webp({ quality: 86, effort: 4 })
-          .toBuffer(),
-        sharp(Buffer.from(nrmData.buffer, nrmData.byteOffset, nrmData.byteLength), {
-          raw: { width: nrmW, height: nrmH, channels: 4 },
-        })
-          .resize(512, 512, { kernel: 'lanczos3' })
-          .webp({ quality: 84, effort: 4 })
-          .toBuffer(),
-        sharp(Buffer.from(haoData.buffer, haoData.byteOffset, haoData.byteLength), {
-          raw: { width: outPx, height: outPx, channels: 4 },
-        })
-          .resize(1024, 1024, { kernel: 'nearest' })
-          .png({ compressionLevel: 9 })
-          .toBuffer(),
-      ]);
-      synthPasses1024 = { albedoWebp, normalWebp, heightAoPng };
-    }
-
-    return { guideJpeg, synthPasses1024 };
-  }
-
-  // Fallback raw MNS heightfield pass (only if --raw-lidar-guide is explicitly passed)
   rasterizeHeightfieldIntoBuffer({
     outRgba,
     zBuf,
@@ -1153,12 +1196,60 @@ async function buildExactIsometricOrthoLidarGuide(
     neutralLighting,
     depthBias: 0,
     stepCells: 1,
+    sharpenMasks,
   });
 
   const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
-    .jpeg({ quality: 92, chromaSubsampling: '4:4:4' })
+    .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
     .toBuffer();
-  return { guideJpeg };
+
+  // For LOD 3 (256 m), also export 1024 px pre-baked WebGL G-buffers (nrm/hao/alb) via synthesizeIgnVectorMultipass
+  // so WebGL loads the tile in ~50 ms directly from Bunny CDN with pixel-exact shadows & diamond clipping!
+  let synthPasses1024: CleanGuideBuildResult['synthPasses1024'];
+  if (spec.lod === 3) {
+    const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
+    const seamlessPadM = 1.8 * spec.tileScale;
+    const bitmaps = synthesizeIgnVectorMultipass({
+      dsm: innerDsm,
+      vectors,
+      orthoImg,
+      bathy: null,
+      orientation,
+      reliefScale: RELIEF_SCALE,
+      canvasSize: 1024,
+      globalMinMnt: GLOBAL_MIN_MNT,
+      globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+      seamlessPadM,
+    });
+    const albCanvas = bitmaps.albedo as unknown as Canvas;
+    const nrmCanvas = bitmaps.normal as unknown as Canvas;
+    const haoCanvas = bitmaps.heightAo as unknown as Canvas;
+    const albData = albCanvas.getContext('2d').getImageData(0, 0, 1024, 1024).data;
+    const nrmW = nrmCanvas.width;
+    const nrmH = nrmCanvas.height;
+    const nrmData = nrmCanvas.getContext('2d').getImageData(0, 0, nrmW, nrmH).data;
+    const haoData = haoCanvas.getContext('2d').getImageData(0, 0, 1024, 1024).data;
+    const [albedoWebp, normalWebp, heightAoPng] = await Promise.all([
+      sharp(Buffer.from(albData.buffer, albData.byteOffset, albData.byteLength), {
+        raw: { width: 1024, height: 1024, channels: 4 },
+      })
+        .webp({ quality: 86, effort: 4 })
+        .toBuffer(),
+      sharp(Buffer.from(nrmData.buffer, nrmData.byteOffset, nrmData.byteLength), {
+        raw: { width: nrmW, height: nrmH, channels: 4 },
+      })
+        .webp({ quality: 84, effort: 4 })
+        .toBuffer(),
+      sharp(Buffer.from(haoData.buffer, haoData.byteOffset, haoData.byteLength), {
+        raw: { width: 1024, height: 1024, channels: 4 },
+      })
+        .png({ compressionLevel: 9 })
+        .toBuffer(),
+    ]);
+    synthPasses1024 = { albedoWebp, normalWebp, heightAoPng };
+  }
+
+  return { guideJpeg, synthPasses1024 };
 }
 
 async function fetchPanoramaxRefs(
@@ -1275,7 +1366,7 @@ async function generateMiniworldTile(params: {
   const panoBlock =
     panoramaxRefs.length > 0
       ? [
-          `- IMAGE #${panoStartIdx}${panoramaxRefs.length > 1 ? ` & IMAGE #${panoStartIdx + 1}` : ''} = REAL LOCAL PANORAMAX STREET-LEVEL PHOTOS AT THIS EXACT BORDEAUX SECTOR (${label}).`,
+          `- IMAGE #${panoStartIdx}${panoramaxRefs.length > 1 ? ` & IMAGE #${panoStartIdx + 1}` : ''} = REAL LOCAL PANORAMAX STREET-LEVEL PHOTOS IN THIS BORDEAUX NEIGHBORHOOD.`,
           '  * Use these photos strictly as a local facade stonework, window rhythm, shutter, balcony, cornice, and roof material reference (NEVER copy their street-level perspective, sky, or layout!).',
         ]
       : [];
@@ -1285,17 +1376,17 @@ async function generateMiniworldTile(params: {
     : `5. EXACT UNIFIED GOLDEN-AFTERNOON MAQUETTE LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Render under crisp, radiant golden-afternoon 15:30 sunlight coming from the UPPER-LEFT so this tile blends seamlessly edge-to-edge with adjacent Bordeaux tiles. Sculpt every window mullion, shutter, wrought-iron balcony, stone cornice, dormer, clay roof ridge, chimney, tree canopy, and miniature street detail with jewel-like 4K physical-model razor sharpness edge-to-edge. ZERO text, ZERO labels, ZERO borders.`;
 
   const basePromptLines = [
-    `Perform an ultra-crisp, PIXEL-LOCKED 1:1 geographic restoration of IMAGE #1 (${label}, Bordeaux, ${viewModeLabel}) into razor-sharp museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
-    `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: CLEAN ARCHITECTURAL BD TOPO + LIDAR HD 3D MODEL AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
+    `Perform an ultra-crisp, PIXEL-LOCKED 1:1 photographic restoration of IMAGE #1 (a real Bordeaux urban sector, ${viewModeLabel}) into razor-sharp museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
+    `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: REAL 12.5 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY DRAPED ONTO REAL 0.5 M 3D IGN LIDAR HD HEIGHTFIELD (WITH SHARPENED BUILDING WALLS) AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
     ...masterBlock,
     ...panoBlock,
-    'ABSOLUTE 1:1 GEOGRAPHIC SCALE, BUILDING HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
-    '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE building footprint, narrow street, alley, inner courtyard, plaza, roof ridge, riverbank, bridge, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER rotate, NEVER re-frame, and NEVER enlarge buildings beyond their exact pixel size in IMAGE #1!',
-    '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height and clean roof geometry visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low with proportional tiny windows; keep 3-to-4-story historic stone townhouses at their exact medium height; keep monuments/towers at their exact tall height. NEVER inflate low houses into oversized blocks and NEVER melt crisp architectural edges into rocks!',
+    'ABSOLUTE 1:1 PHOTOGRAPHIC REALITY, SCALE, HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
+    '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY A REAL AERIAL 3D PHOTO AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE real roof slope, chimney, skylight, inner courtyard, narrow street, alley, plaza, tram track, riverbank, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER rotate, NEVER invent fake churches, cathedrals, bell towers, spires, or monuments that are not physically present in IMAGE #1!',
+    '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low; keep 3-to-4-story historic stone townhouses at their exact medium height; keep tall buildings/towers at their exact tall height. NEVER replace diverse real roofs and courtyards with generic uniform boxy apartment blocks!',
     isLod3
-      ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), render RAZOR-SHARP straight limestone masonry corners, clean dark recessed multi-pane French windows with delicate shutters & wrought-iron balconies, fine horizontal stringcourses/cornices, crisp individual terracotta barrel-tile slopes & straight roof ridges, delicate stone chimneys, tiny attic dormers, clean inner courtyard walls, and distinct cobblestone/sidewalk edges even inside the narrowest shaded medieval streets!'
-      : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Refine the crisp vertical wall planes visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
-    '4. PRESERVE REAL OBSERVED ROOFS & VEGETATION: Preserve the EXACT roof type, straight ridges, silhouette, and real color visible in IMAGE #1 — weathered ochre/terracotta clay tiles on pitched roofs, blue-grey slate on historic mansards, and clean flat gravel/membrane/terrace roofs on modern buildings (NEVER invent fake gothic spires or pitched roofs on flat roofs!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
+      ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), clean up ONLY the stretched vertical LiDAR wall surfaces into RAZOR-SHARP, authentic Bordeaux blonde-limestone facades with crisp recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp roof eaves, and clean cobblestone/sidewalk edges even inside narrow shaded streets — while keeping the real photographic roofs above them 100% faithful to IMAGE #1!'
+      : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
+    '4. PRESERVE REAL PHOTOGRAPHED ROOFS & VEGETATION: Keep the EXACT real roof patina, color variations, ridges, valleys, dormers, Velux skylights, chimneys, slate mansards, weathered ochre/terracotta clay tiles, and flat gravel/zinc/terrace roofs directly observed in IMAGE #1 (NEVER repaint weathered varied real roofs into uniform bright orange triangles!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
     lightingLine,
   ];
 
@@ -1692,7 +1783,7 @@ async function main(): Promise<void> {
   console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP)`);
   console.log('===================================================================');
   console.log(` Source périmètre   : ${selectionSource}${opts.shardCount > 1 ? ` · Tranche ${opts.shardIndex}/${opts.shardCount}` : ''}`);
-  console.log(` Base géométrique   : ${opts.useCleanSynth ? 'Base architecturale nettoyée (BD TOPO + lidarRoofFitter + CHM)' : 'LiDAR MNS brut'}`);
+  console.log(` Base géométrique   : ${opts.useCleanSynth ? 'Photo réelle BD ORTHO 12,5 cm/px + LiDAR HD 0,5 m arêtes nettoyées BD TOPO' : 'Photo réelle BD ORTHO + LiDAR MNS brut'}`);
   console.log(` Style Master       : ${styleMasterJpeg ? styleMasterRelPath : 'ABSENT'}`);
   console.log(` Harmonisation RGB  : ${opts.harmonizeColors && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
   console.log(` Stockage durable   : ${bunny && opts.upload ? `Bunny Storage (${bunny.zone}/${bunnyOrientRel})${opts.bunnyOnly ? ' [Bunny uniquement]' : ' [+ local]'}` : 'Local uniquement (ajoutez --upload pour Bunny)'}`);
