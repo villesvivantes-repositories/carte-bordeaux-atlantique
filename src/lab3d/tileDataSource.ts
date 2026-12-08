@@ -643,8 +643,15 @@ function isInBordeauxBridgeRebakeZone(spanM: number, centerE: number, centerN: n
   return inAquitaine || inChaban || inPierre;
 }
 
+export interface PrebakedSynthBlobs {
+  albedo: Blob | null;
+  normal: Blob;
+  heightAo: Blob;
+}
+
 /**
  * Fetches pre-baked multipass textures (albedo WebP, normal WebP, lossless height/tide PNG) directly from Bunny CDN.
+ * When skipAlbedo=true (Miniworld tiles whose albedo comes from the Miniworld WebP), skips downloading alb.webp (~140 KB saved per tile).
  * Only memoizes genuine HTTP 404 misses (with a 60 s TTL) so transient network glitches are retried cleanly!
  */
 export async function fetchPrebakedSynthTile(
@@ -652,7 +659,8 @@ export async function fetchPrebakedSynthTile(
   orient: string,
   px: number,
   signal?: AbortSignal,
-): Promise<{ albedo: Blob; normal: Blob; heightAo: Blob } | null> {
+  skipAlbedo = false,
+): Promise<PrebakedSynthBlobs | null> {
   const { cdn, hasApiFallback } = getFastCdnBase();
   if (!cdn) return null;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -662,7 +670,7 @@ export async function fetchPrebakedSynthTile(
   const nrmUrl = `${cdn}/${rel.normal}`;
   const haoUrl = `${cdn}/${rel.heightAo}`;
 
-  if (isCdnUrlKnownMissing(albUrl) || isCdnUrlKnownMissing(nrmUrl) || isCdnUrlKnownMissing(haoUrl)) {
+  if ((!skipAlbedo && isCdnUrlKnownMissing(albUrl)) || isCdnUrlKnownMissing(nrmUrl) || isCdnUrlKnownMissing(haoUrl)) {
     return null;
   }
 
@@ -692,11 +700,11 @@ export async function fetchPrebakedSynthTile(
   };
 
   const [albedo, normal, heightAo] = await Promise.all([
-    fetchOne(albUrl),
+    skipAlbedo ? Promise.resolve(null) : fetchOne(albUrl),
     fetchOne(nrmUrl),
     fetchOne(haoUrl),
   ]);
-  if (!albedo || !normal || !heightAo) {
+  if ((!skipAlbedo && !albedo) || !normal || !heightAo) {
     return null;
   }
   return { albedo, normal, heightAo };
@@ -795,11 +803,16 @@ export function getInitialMiniworldManifest(): Promise<MiniworldManifestLoaded> 
   return initialMiniworldManifestPromise;
 }
 
+interface CachedMiniworldBlobRecord {
+  rev: string;
+  isSmFile: boolean;
+  blob: Blob;
+}
+
 /**
- * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap:
- * - tier='sm' (city-wide zoom): prefers lightweight 512px sm/ WebP (~35 KB) when listed in manifest,
- *   or downscales the 4K WebP on decode to 512x512 (64x less GPU VRAM!).
- * - tier='hd' (neighborhood/close-up zoom): decodes full 4K (4096px) on desktop and 2048px on mobile.
+ * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap, backed by local SSD IndexedDB cache:
+ * - tier='sm' (instant preview / city-wide zoom): lightweight 512px sm/ WebP (~90-130 KB, mounts in ~40-120 ms!)
+ * - tier='hd' (neighborhood/close-up zoom): full 4K (4096px) on desktop and 2048px on mobile.
  */
 export async function loadMiniworldAlbedoBitmap(
   tileKey: string,
@@ -810,8 +823,40 @@ export async function loadMiniworldAlbedoBitmap(
   revision?: string,
 ): Promise<ImageBitmap | HTMLImageElement | null> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const rev = revision && revision !== '0' ? revision : '0';
+  const idbKey = `mw_${MINIWORLD_CDN_VERSION}_${orient}_${tier}_${tileKey}`;
+  const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;
+
+  const decodeMiniworldBlob = async (blob: Blob, isSmFile: boolean): Promise<ImageBitmap | HTMLImageElement | null> => {
+    if (typeof createImageBitmap === 'function') {
+      let opts: ImageBitmapOptions;
+      if (tier === 'sm') {
+        opts = isSmFile
+          ? { imageOrientation: 'flipY', premultiplyAlpha: 'none' }
+          : { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 512, resizeHeight: 512, resizeQuality: 'high' };
+      } else if (isCompactMobile) {
+        opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' };
+      } else {
+        opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
+      }
+      return await createImageBitmap(blob, opts);
+    }
+    return await decodeBlobToImage(blob);
+  };
+
+  // Fast-path 1: local SSD IndexedDB cache (0 network bytes, ~15 ms decode!)
+  try {
+    const cached = await idbGetTile<CachedMiniworldBlobRecord>(idbKey);
+    if (cached && cached.rev === rev && cached.blob instanceof Blob && cached.blob.size > 512) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return await decodeMiniworldBlob(cached.blob, Boolean(cached.isSmFile));
+    }
+  } catch (e) {
+    if (signal?.aborted) throw e;
+  }
+
   const { cdn, hasApiFallback } = getFastCdnBase();
-  const q = revision && revision !== '0' ? `?v=${encodeURIComponent(revision)}` : '';
+  const q = rev !== '0' ? `?v=${encodeURIComponent(rev)}` : '';
 
   const relSm = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/sm/${tileKey}.webp`;
   const relFull = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
@@ -824,8 +869,6 @@ export async function loadMiniworldAlbedoBitmap(
   if (cdn) urls.push({ url: `${cdn}/${relFull}${q}`, isSmFile: false });
   if (hasApiFallback || !cdn) urls.push({ url: `/${relFull}${q}`, isSmFile: false });
 
-  const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;
-
   for (const { url, isSmFile } of urls) {
     if (cdn && url.startsWith(cdn) && isCdnUrlKnownMissing(url)) continue;
     try {
@@ -836,20 +879,9 @@ export async function loadMiniworldAlbedoBitmap(
       }
       const blob = await r.blob();
       if (blob.size <= 512) continue;
-      if (typeof createImageBitmap === 'function') {
-        let opts: ImageBitmapOptions;
-        if (tier === 'sm') {
-          opts = isSmFile
-            ? { imageOrientation: 'flipY', premultiplyAlpha: 'none' }
-            : { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 512, resizeHeight: 512, resizeQuality: 'high' };
-        } else if (isCompactMobile) {
-          opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' };
-        } else {
-          opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
-        }
-        return await createImageBitmap(blob, opts);
-      }
-      return await decodeBlobToImage(blob);
+      // Persist to local SSD IndexedDB asynchronously so page reloads & revisits are instant!
+      void idbPutTile(idbKey, { rev, isSmFile, blob } satisfies CachedMiniworldBlobRecord);
+      return await decodeMiniworldBlob(blob, isSmFile);
     } catch (e) {
       if (signal?.aborted) throw e;
     }

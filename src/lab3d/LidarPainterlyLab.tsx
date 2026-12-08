@@ -50,7 +50,7 @@ import {
 } from './ignMultipassSynthesizer';
 import type { MultipassBitmapSource, MultipassOrientationBitmaps } from './multipassZipLoader';
 import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPool';
-import { idbGetSynthTile, idbPutSynthTile } from './tileIndexedDbCache';
+import { idbGetSynthTile, idbGetTile, idbPutSynthTile, idbPutTile } from './tileIndexedDbCache';
 import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
 import { createBlockDiagramController, type BlockDiagramController } from './blockDiagramSkirt';
 import {
@@ -108,8 +108,8 @@ const LOD2_ENTER_ZOOM = 0.22;
 const LOD2_EXIT_ZOOM = 0.18;
 const LOD2_FULL_SYNTH_ZOOM = 0.44;
 const MINIWORLD_FULL_ENTER_ZOOM = 0.50;
-const LOD3_ENTER_ZOOM = 0.62;
-const LOD3_EXIT_ZOOM = 0.48;
+const LOD3_ENTER_ZOOM = 0.46;
+const LOD3_EXIT_ZOOM = 0.38;
 const FREE3D_MIN_ZOOM = 0.34;
 const CLOSEUP_HD_ZOOM = 0.90;
 
@@ -314,6 +314,18 @@ interface TileUploadItem {
   offsetU: number;
   offsetV: number;
   depthFwd: number;
+  miniworldBitmap?: ImageBitmap | HTMLImageElement | null;
+  miniworldTier?: MiniworldTextureTier;
+}
+
+let dummyAlbedoCanvasSingleton: HTMLCanvasElement | null = null;
+function getDummyAlbedoPlaceholder(): HTMLCanvasElement {
+  if (!dummyAlbedoCanvasSingleton) {
+    dummyAlbedoCanvasSingleton = document.createElement('canvas');
+    dummyAlbedoCanvasSingleton.width = 1;
+    dummyAlbedoCanvasSingleton.height = 1;
+  }
+  return dummyAlbedoCanvasSingleton;
 }
 
 /** Exact EPSG:2154 (Lambert-93 / RGF93) -> WGS84 geographic latitude/longitude */
@@ -995,6 +1007,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const miniworldSmCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
   const miniworldHdCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
   const miniworldInFlightRef = useRef<Map<string, Promise<ImageBitmap | HTMLImageElement | null>>>(new Map());
+  const miniworldHdSlotsRef = useRef<{ active: number; waiters: Array<() => void> }>({
+    active: 0,
+    waiters: [],
+  });
 
   const oceanTimeRef = useRef<number>(0);
   const cloudOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -1317,16 +1333,27 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (!quadGeo) return null;
       const caps = rendererRef.current?.capabilities;
       const isWebGL2 = caps?.isWebGL2 ?? true;
-      // Keep LinearFilter without mipmaps/anisotropy so #000 outside the ISO diamond never bleeds into
-      // bathymetry-encoded ocean borders (which would create cyan/white dotted tile seams).
-      const tAlb = makePassTexture(item.bitmaps.albedo, false, 1, isWebGL2);
+      const maxAniso = Math.min(8, caps?.getMaxAnisotropy?.() ?? 4);
+      const hasDirectMiniworld = Boolean(item.miniworldBitmap && item.miniworldTier);
+      // When a Miniworld WebP (sm or hd) is already ready, bind it DIRECTLY on first GPU mount so raw IGN synth NEVER flashes!
+      const albSource = hasDirectMiniworld ? item.miniworldBitmap! : item.bitmaps.albedo;
+      const tAlb = makePassTexture(albSource, hasDirectMiniworld, hasDirectMiniworld ? maxAniso : 1, isWebGL2);
       const tNrm = makePassTexture(item.bitmaps.normal, false, 1, isWebGL2);
       const tHao = makePassTexture(item.bitmaps.heightAo, false, 1, isWebGL2);
       const sz =
-        'width' in item.bitmaps.albedo && item.bitmaps.albedo.width > 0
-          ? item.bitmaps.albedo.width
-          : item.px || 1024;
+        'width' in albSource && albSource.width > 0
+          ? albSource.width
+          : hasDirectMiniworld
+            ? item.miniworldTier === 'hd'
+              ? 4096
+              : 512
+            : item.px || 1024;
       const { material, uniforms } = createMultipassPainterlyMaterial(tAlb, tNrm, tHao, sz);
+      if (hasDirectMiniworld) {
+        uniforms.uIsMiniworld.value = 1.0;
+        const h = 'height' in albSource && albSource.height > 0 ? albSource.height : sz;
+        uniforms.uAlbedoTexelSize.value.set(1 / Math.max(1, sz), 1 / Math.max(1, h));
+      }
       uniforms.uViewportAspect.value = aspect;
       uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
       uniforms.uZoom.value = zoomRef.current;
@@ -1354,8 +1381,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         offsetU: item.offsetU,
         offsetV: item.offsetV,
         depthFwd: item.depthFwd,
-        isMiniworld: false,
-        miniworldTier: 'none',
+        isMiniworld: hasDirectMiniworld,
+        miniworldTier: hasDirectMiniworld ? item.miniworldTier! : 'none',
         mesh,
         material,
         uniforms,
@@ -1443,49 +1470,81 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         }
       }
 
-      const cacheMap = targetTier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
-      const cacheKey = targetTier === 'hd' ? hdCacheKey : smCacheKey;
-      const maxCacheEntries = targetTier === 'hd' ? 24 : 160;
-      const hasSimplifiedFile = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
+      const runWithHdThrottle = async <T,>(fn: () => Promise<T>): Promise<T> => {
+        const MAX_HD_CONCURRENT = 4;
+        const slots = miniworldHdSlotsRef.current;
+        if (slots.active >= MAX_HD_CONCURRENT) {
+          await new Promise<void>((resolve) => slots.waiters.push(resolve));
+        }
+        slots.active++;
+        try {
+          return await fn();
+        } finally {
+          slots.active--;
+          const next = slots.waiters.shift();
+          if (next) next();
+        }
+      };
 
-      let pending = miniworldInFlightRef.current.get(cacheKey);
-      if (!pending) {
-        pending = loadMiniworldAlbedoBitmap(
-          tileKey,
-          orient,
-          targetTier,
-          hasSimplifiedFile,
-          undefined,
-          miniworldRevisionRef.current,
-        )
-          .then((bmp) => {
-            if (bmp) {
-              if (cacheMap.size >= maxCacheEntries) {
-                const activeImgs = new Set<unknown>();
-                for (const te of tileEntriesRef.current) {
-                  for (const tex of te.textures) {
-                    if (tex.image) activeImgs.add(tex.image);
+      const fetchAndCacheTier = (
+        tier: MiniworldTextureTier,
+      ): Promise<ImageBitmap | HTMLImageElement | null> => {
+        const cMap = tier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
+        const cKey = tier === 'hd' ? hdCacheKey : smCacheKey;
+        const maxEntries = tier === 'hd' ? 28 : 180;
+        const existing = cMap.get(cKey);
+        if (existing) return Promise.resolve(existing);
+        let pending = miniworldInFlightRef.current.get(cKey);
+        if (!pending) {
+          const hasSm = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
+          const exec = () =>
+            loadMiniworldAlbedoBitmap(
+              tileKey,
+              orient,
+              tier,
+              hasSm,
+              undefined,
+              miniworldRevisionRef.current,
+            );
+          pending = (tier === 'hd' ? runWithHdThrottle(exec) : exec())
+            .then((bmp) => {
+              if (bmp) {
+                if (cMap.size >= maxEntries) {
+                  const activeImgs = new Set<unknown>();
+                  for (const te of tileEntriesRef.current) {
+                    for (const tex of te.textures) {
+                      if (tex.image) activeImgs.add(tex.image);
+                    }
+                  }
+                  for (const [k, oldBmp] of cMap) {
+                    if (cMap.size < maxEntries) break;
+                    if (activeImgs.has(oldBmp)) continue;
+                    cMap.delete(k);
+                    if (typeof ImageBitmap !== 'undefined' && oldBmp instanceof ImageBitmap) {
+                      oldBmp.close();
+                    }
                   }
                 }
-                for (const [k, oldBmp] of cacheMap) {
-                  if (cacheMap.size < maxCacheEntries) break;
-                  if (activeImgs.has(oldBmp)) continue;
-                  cacheMap.delete(k);
-                  if (typeof ImageBitmap !== 'undefined' && oldBmp instanceof ImageBitmap) {
-                    oldBmp.close();
-                  }
-                }
+                cMap.set(cKey, bmp);
               }
-              cacheMap.set(cacheKey, bmp);
-            }
-            return bmp;
-          })
-          .finally(() => {
-            miniworldInFlightRef.current.delete(cacheKey);
-          });
-        miniworldInFlightRef.current.set(cacheKey, pending);
+              return bmp;
+            })
+            .finally(() => {
+              miniworldInFlightRef.current.delete(cKey);
+            });
+          miniworldInFlightRef.current.set(cKey, pending);
+        }
+        return pending;
+      };
+
+      // If upgrading straight to 4K HD from 'none' and a lightweight 512 px sm/ thumbnail exists,
+      // fetch sm/ in parallel (~100 KB, ~80 ms) so the tile snaps to Miniworld immediately before 4K finishes!
+      const hasSimplifiedFile = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
+      if (targetTier === 'hd' && entry.miniworldTier === 'none' && hasSimplifiedFile) {
+        void fetchAndCacheTier('sm').then((smBmp) => applyBitmap(smBmp, 'sm'));
       }
-      void pending.then((bmp) => applyBitmap(bmp, targetTier));
+
+      void fetchAndCacheTier(targetTier).then((bmp) => applyBitmap(bmp, targetTier));
     },
     [renderFrame],
   );
@@ -2065,41 +2124,80 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       orient: MapOrientation,
       px: number,
       signal?: AbortSignal,
+      skipAlbedo = false,
     ): Promise<MultipassOrientationBitmaps | null> => {
-      const synthKey = `${spec.id}|${orient}|${px}`;
-      const ramHit = synthTileCacheRef.current.get(synthKey);
+      const fullSynthKey = `${spec.id}|${orient}|${px}`;
+      const ramHit = synthTileCacheRef.current.get(fullSynthKey);
       if (ramHit) {
-        synthTileCacheRef.current.delete(synthKey);
-        synthTileCacheRef.current.set(synthKey, ramHit);
+        synthTileCacheRef.current.delete(fullSynthKey);
+        synthTileCacheRef.current.set(fullSynthKey, ramHit);
         return ramHit;
+      }
+      if (skipAlbedo) {
+        const mwSynthKey = `${fullSynthKey}|mw`;
+        const mwRamHit = synthTileCacheRef.current.get(mwSynthKey);
+        if (mwRamHit) {
+          synthTileCacheRef.current.delete(mwSynthKey);
+          synthTileCacheRef.current.set(mwSynthKey, mwRamHit);
+          return mwRamHit;
+        }
       }
       if (typeof createImageBitmap !== 'function') return null;
 
       const idbKey = makeSynthIdbKey(spec.id, orient, px);
-      let blobs = await idbGetSynthTile(idbKey);
+      const nhIdbKey = `synth_nh_${idbKey}`;
+      let albedoBlob: Blob | null = null;
+      let normalBlob: Blob | null = null;
+      let heightAoBlob: Blob | null = null;
       let fromCdn = false;
 
-      if (!blobs) {
+      if (skipAlbedo) {
+        const nhHit = await idbGetTile<{ normal: Blob; heightAo: Blob }>(nhIdbKey);
+        if (nhHit && nhHit.normal instanceof Blob && nhHit.heightAo instanceof Blob) {
+          normalBlob = nhHit.normal;
+          heightAoBlob = nhHit.heightAo;
+        }
+      }
+      if (!normalBlob || !heightAoBlob) {
+        const fullHit = await idbGetSynthTile(idbKey);
+        if (fullHit) {
+          albedoBlob = fullHit.albedo;
+          normalBlob = fullHit.normal;
+          heightAoBlob = fullHit.heightAo;
+        }
+      }
+
+      if (!normalBlob || !heightAoBlob || (!skipAlbedo && !albedoBlob)) {
         if (signal?.aborted) return null;
         try {
-          blobs = await fetchPrebakedSynthTile(spec, orient, px, signal);
-          fromCdn = Boolean(blobs);
+          const cdnBlobs = await fetchPrebakedSynthTile(spec, orient, px, signal, skipAlbedo);
+          if (!cdnBlobs) return null;
+          albedoBlob = cdnBlobs.albedo;
+          normalBlob = cdnBlobs.normal;
+          heightAoBlob = cdnBlobs.heightAo;
+          fromCdn = true;
         } catch {
           return null;
         }
       }
-      if (!blobs) return null;
+      if (!normalBlob || !heightAoBlob || (!skipAlbedo && !albedoBlob)) return null;
 
       try {
         const [albedo, normal, heightAo] = await Promise.all([
-          createImageBitmap(blobs.albedo, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
-          createImageBitmap(blobs.normal, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
-          createImageBitmap(blobs.heightAo, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+          skipAlbedo || !albedoBlob
+            ? Promise.resolve(getDummyAlbedoPlaceholder())
+            : createImageBitmap(albedoBlob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+          createImageBitmap(normalBlob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
+          createImageBitmap(heightAoBlob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }),
         ]);
         const bitmaps: MultipassOrientationBitmaps = { albedo, normal, heightAo };
-        storeSynthBitmapsInRam(synthKey, bitmaps);
+        storeSynthBitmapsInRam(skipAlbedo && !albedoBlob ? `${fullSynthKey}|mw` : fullSynthKey, bitmaps);
         if (fromCdn) {
-          void idbPutSynthTile(idbKey, blobs);
+          if (albedoBlob) {
+            void idbPutSynthTile(idbKey, { albedo: albedoBlob, normal: normalBlob, heightAo: heightAoBlob });
+          } else {
+            void idbPutTile(nhIdbKey, { normal: normalBlob, heightAo: heightAoBlob });
+          }
         }
         return bitmaps;
       } catch {
@@ -2423,39 +2521,42 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     // Persist current viewport coordinates/zoom/orientation to URL so refresh never resets framing
     syncViewToUrlRef.current(vis.focusE, vis.focusN);
 
-    // Strict screen-uniform queue: when zoomed into a LOD 3 sector, load LOD 3 DIRECTLY FIRST (priority 0)
-    // and skip downloading covered LOD 2 tiles underneath so the screen snaps straight to 4K LOD 3!
-    const queueItems: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
-    const pushBand = (specs: PyramidTileSpec[], basePriority: number, isVisible: boolean) => {
+    // Strict two-wave queue:
+    // - WAVE 1 = active on-screen target LOD ONLY (so coarse LOD 0/1/2 NEVER race ahead and flash before visible LOD 3/2!)
+    // - WAVE 2 = background coarse parents & off-screen prefetch ring (runs ONLY after Wave 1 has mounted!)
+    type QueueItem = { spec: PyramidTileSpec; priority: number; isVisible: boolean };
+    const wave1Items: QueueItem[] = [];
+    const wave2Items: QueueItem[] = [];
+    const pushTo = (dest: QueueItem[], specs: PyramidTileSpec[], basePriority: number, isVisible: boolean) => {
       for (let i = 0; i < specs.length; i++) {
-        queueItems.push({ spec: specs[i], priority: basePriority + i, isVisible });
+        dest.push({ spec: specs[i], priority: basePriority + i, isVisible });
       }
     };
     if (wantLod3 && visLod3.length > 0) {
-      pushBand(notLoaded(visLod3), 0, true);
-      pushBand(notLoaded(visLod2ToLoad), 20, true);
-      if (ringLod3.length > 0) pushBand(notLoaded(ringLod3), 50, false);
-      pushBand(notLoaded(visLod1), 70, true);
-      pushBand(notLoaded(visLod0), 90, true);
-      pushBand(notLoaded(ringLod2ToLoad), 120, false);
-      pushBand(notLoaded(ringLod1), 150, false);
-      pushBand(notLoaded(bgLod0), 220, false);
+      pushTo(wave1Items, notLoaded(visLod3), 0, true);
+      pushTo(wave1Items, notLoaded(visLod2ToLoad), 20, true);
+      if (ringLod3.length > 0) pushTo(wave2Items, notLoaded(ringLod3), 50, false);
+      pushTo(wave2Items, notLoaded(visLod1), 70, true);
+      pushTo(wave2Items, notLoaded(visLod0), 90, true);
+      pushTo(wave2Items, notLoaded(ringLod2ToLoad), 120, false);
+      pushTo(wave2Items, notLoaded(ringLod1), 150, false);
+      pushTo(wave2Items, notLoaded(bgLod0), 220, false);
     } else if (wantLod2) {
-      pushBand(notLoaded(visLod2), 0, true);
-      pushBand(notLoaded(visLod1), 24, true);
-      pushBand(notLoaded(visLod0), 40, true);
-      if (ringLod3.length > 0) pushBand(notLoaded(ringLod3), 112, false);
-      pushBand(notLoaded(ringLod2), 120, false);
-      pushBand(notLoaded(ringLod1), 150, false);
-      pushBand(notLoaded(bgLod0), 220, false);
+      pushTo(wave1Items, notLoaded(visLod2), 0, true);
+      pushTo(wave2Items, notLoaded(visLod1), 24, true);
+      pushTo(wave2Items, notLoaded(visLod0), 40, true);
+      if (ringLod3.length > 0) pushTo(wave2Items, notLoaded(ringLod3), 112, false);
+      pushTo(wave2Items, notLoaded(ringLod2), 120, false);
+      pushTo(wave2Items, notLoaded(ringLod1), 150, false);
+      pushTo(wave2Items, notLoaded(bgLod0), 220, false);
     } else if (wantLod1) {
-      pushBand(notLoaded(visLod1), 0, true);
-      pushBand(notLoaded(visLod0), 20, true);
-      pushBand(notLoaded(ringLod1), 120, false);
-      pushBand(notLoaded(bgLod0), 220, false);
+      pushTo(wave1Items, notLoaded(visLod1), 0, true);
+      pushTo(wave2Items, notLoaded(visLod0), 20, true);
+      pushTo(wave2Items, notLoaded(ringLod1), 120, false);
+      pushTo(wave2Items, notLoaded(bgLod0), 220, false);
     } else {
-      pushBand(notLoaded(visLod0), 0, true);
-      pushBand(notLoaded(bgLod0), 160, false);
+      pushTo(wave1Items, notLoaded(visLod0), 0, true);
+      pushTo(wave2Items, notLoaded(bgLod0), 160, false);
     }
 
     // Immediately promote already-loaded visible LOD 2/3 Miniworld tiles (never waste 5 MB upgrading a LOD 2 already covered by 4 LOD 3!)
@@ -2479,7 +2580,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       }
     }
 
-    if (queueItems.length === 0) {
+    if (wave1Items.length === 0 && wave2Items.length === 0) {
       setInitialLoading(false);
       return;
     }
@@ -2491,100 +2592,136 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     );
     let anyVisibleFailed = false;
 
-    // LANE 1 — FAST LANE (RAM / IndexedDB / Bunny CDN ~40 ms, Concurrency 20):
-    // Mounts EVERY pre-baked or locally cached tile immediately, prefetching 4K Miniworld albedo IN PARALLEL with G-buffers!
-    const slowQueue: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
-    let fastIdx = 0;
-    const FAST_CONCURRENCY = 20;
+    // LANE 1 — FAST LANE (RAM / SSD IndexedDB / Bunny CDN, strict Wave 1 -> Wave 2):
+    // For Miniworld tiles, fetches ONLY nrm+hao (skipping thrown-away alb.webp!) IN PARALLEL with the lightweight ~100 KB sm/ WebP,
+    // mounts DIRECTLY with Miniworld (0 raw-tile flash!), then upgrades center-out to 4K HD in the background!
+    const slowQueue: QueueItem[] = [];
+    const runFastWave = async (items: QueueItem[], concurrency: number) => {
+      if (items.length === 0 || seq !== streamSeqRef.current) return;
+      let idxCursor = 0;
+      const worker = async () => {
+        while (seq === streamSeqRef.current) {
+          const idx = idxCursor++;
+          if (idx >= items.length) break;
+          const item = items[idx];
+          const { spec } = item;
+          const px0 = getCanvasPxForLod(spec.lod, zoomRef.current);
 
-    const fastWorker = async () => {
-      while (seq === streamSeqRef.current) {
-        const idx = fastIdx++;
-        if (idx >= queueItems.length) break;
-        const item = queueItems[idx];
-        const { spec } = item;
-        const px0 = getCanvasPxForLod(spec.lod, zoomRef.current);
+          const isMiniworldTile = (spec.lod === 3 || spec.lod === 2) && hasMiniworldKey(spec);
+          let directMiniworldBmp: ImageBitmap | HTMLImageElement | null = null;
+          let directMiniworldTier: MiniworldTextureTier | undefined;
+          let miniworldPromise: Promise<{ bmp: ImageBitmap | HTMLImageElement | null; tier: MiniworldTextureTier }> | null =
+            null;
 
-        // Kick off Miniworld WebP prefetch IN PARALLEL with G-buffers so LOD 3 / LOD 2 mount directly at 4K with zero flash!
-        let miniworldPrefetch: Promise<ImageBitmap | HTMLImageElement | null> | null = null;
-        if ((spec.lod === 3 || spec.lod === 2) && hasMiniworldKey(spec)) {
-          const tileKey = makeMiniworldTileKey(spec.ix, spec.iy, spec.lod);
-          const prefTier: MiniworldTextureTier =
-            spec.lod === 3 || zoomRef.current >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm';
-          const cacheMap = prefTier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
-          const cacheKey = `${orient}|${prefTier}|${tileKey}`;
-          if (!cacheMap.has(cacheKey)) {
-            let pending = miniworldInFlightRef.current.get(cacheKey);
-            if (!pending) {
+          if (isMiniworldTile) {
+            const tileKey = makeMiniworldTileKey(spec.ix, spec.iy, spec.lod === 3 ? 3 : 2);
+            const hdCacheKey = `${orient}|hd|${tileKey}`;
+            const smCacheKey = `${orient}|sm|${tileKey}`;
+            const ramHd = miniworldHdCacheRef.current.get(hdCacheKey);
+            const ramSm = miniworldSmCacheRef.current.get(smCacheKey);
+            if (ramHd) {
+              directMiniworldBmp = ramHd;
+              directMiniworldTier = 'hd';
+            } else if (ramSm) {
+              directMiniworldBmp = ramSm;
+              directMiniworldTier = 'sm';
+            } else {
+              // Prefer tiny ~100 KB sm/ preview for instant ~100 ms direct mount (then hydrateMiniworld upgrades to 4K HD!)
               const hasSm = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
-              pending = loadMiniworldAlbedoBitmap(
-                tileKey,
-                orient,
-                prefTier,
-                hasSm,
-                streamAbort.signal,
-                miniworldRevisionRef.current,
-              )
-                .then((bmp) => {
-                  if (bmp) cacheMap.set(cacheKey, bmp);
-                  return bmp;
-                })
-                .catch(() => null)
-                .finally(() => {
-                  miniworldInFlightRef.current.delete(cacheKey);
-                });
-              miniworldInFlightRef.current.set(cacheKey, pending);
-            }
-            miniworldPrefetch = pending;
-          }
-        }
-
-        const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal);
-        if (cachedBitmaps) {
-          if (orientationRef.current !== orient) return;
-          // For LOD 3, wait briefly for the parallel 4K Miniworld WebP so it mounts directly in 4K without flashing raw synth!
-          if (spec.lod === 3 && miniworldPrefetch) {
-            await miniworldPrefetch;
-            if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
-          }
-          const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
-          upsertTileEntry({
-            spec,
-            px: px0,
-            bitmaps: cachedBitmaps,
-            offsetU: off.u,
-            offsetV: off.v,
-            depthFwd: off.depthFwd,
-          });
-          setInitialLoading(false);
-          // Silently hydrate perimeter LOD 0 raw tiles from local IndexedDB for block-diagram cutaway accuracy
-          const isPerimeterLod0 = spec.lod === 0 && (spec.ix === 0 || spec.ix === 4 || spec.iy === 0 || spec.iy === 5);
-          if (isPerimeterLod0 && !rawTileCacheRef.current.has(spec.id)) {
-            void fetchPyramidTile(spec).then(() => {
-              if (blockDiagramRef.current && rawTileCacheRef.current.size !== blockProfileTileCountRef.current) {
-                blockProfileTileCountRef.current = rawTileCacheRef.current.size;
-                blockDiagramRef.current.updateProfilesFromTiles(rawTileCacheRef.current.values());
-                renderFrame();
+              const quickTier: MiniworldTextureTier = hasSm ? 'sm' : 'hd';
+              const cMap = quickTier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
+              const cKey = quickTier === 'hd' ? hdCacheKey : smCacheKey;
+              let pending = miniworldInFlightRef.current.get(cKey);
+              if (!pending) {
+                pending = loadMiniworldAlbedoBitmap(
+                  tileKey,
+                  orient,
+                  quickTier,
+                  hasSm,
+                  streamAbort.signal,
+                  miniworldRevisionRef.current,
+                )
+                  .then((bmp) => {
+                    if (bmp) cMap.set(cKey, bmp);
+                    return bmp;
+                  })
+                  .catch(() => null)
+                  .finally(() => {
+                    miniworldInFlightRef.current.delete(cKey);
+                  });
+                miniworldInFlightRef.current.set(cKey, pending);
               }
-            });
+              miniworldPromise = pending.then((bmp) => ({ bmp, tier: quickTier }));
+            }
           }
-          continue;
-        }
 
-        // Only queue on-screen misses (or full-zone overview bgLod0) for live IGN + Web Worker CPU synthesis.
-        // At intermediate city-wide zoom (0.22..0.44), limit CPU synthesis on LOD 2 to Miniworld-covered tiles
-        // (cached Bunny CDN LOD 2 tiles still mount instantly on Fast Lane above!) so panning stays silky-smooth 60 FPS!
-        const allowSlowSynth =
-          (item.isVisible &&
-            (spec.lod !== 2 || z >= LOD2_FULL_SYNTH_ZOOM || hasMiniworldKey(spec))) ||
-          (!wantLod1 && !wantLod2);
-        if (allowSlowSynth) {
-          slowQueue.push(item);
+          const synthPromise = tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal, isMiniworldTile);
+          const [cachedBitmaps, mwRes] = await Promise.all([
+            synthPromise,
+            miniworldPromise ?? Promise.resolve(null),
+          ]);
+          if (mwRes && mwRes.bmp) {
+            directMiniworldBmp = mwRes.bmp;
+            directMiniworldTier = mwRes.tier;
+          }
+
+          let finalBitmaps = cachedBitmaps;
+          if (
+            finalBitmaps &&
+            isMiniworldTile &&
+            !directMiniworldBmp &&
+            finalBitmaps.albedo === getDummyAlbedoPlaceholder()
+          ) {
+            finalBitmaps = await tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal, false);
+          }
+
+          if (finalBitmaps) {
+            if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
+            const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
+            upsertTileEntry({
+              spec,
+              px: px0,
+              bitmaps: finalBitmaps,
+              offsetU: off.u,
+              offsetV: off.v,
+              depthFwd: off.depthFwd,
+              miniworldBitmap: directMiniworldBmp,
+              miniworldTier: directMiniworldTier,
+            });
+            setInitialLoading(false);
+            // Silently hydrate perimeter LOD 0 raw tiles from local IndexedDB for block-diagram cutaway accuracy
+            const isPerimeterLod0 = spec.lod === 0 && (spec.ix === 0 || spec.ix === 4 || spec.iy === 0 || spec.iy === 5);
+            if (isPerimeterLod0 && !rawTileCacheRef.current.has(spec.id)) {
+              void fetchPyramidTile(spec).then(() => {
+                if (blockDiagramRef.current && rawTileCacheRef.current.size !== blockProfileTileCountRef.current) {
+                  blockProfileTileCountRef.current = rawTileCacheRef.current.size;
+                  blockDiagramRef.current.updateProfilesFromTiles(rawTileCacheRef.current.values());
+                  renderFrame();
+                }
+              });
+            }
+            continue;
+          }
+
+          // Only queue on-screen misses (or full-zone overview bgLod0) for live IGN + Web Worker CPU synthesis.
+          const allowSlowSynth =
+            (item.isVisible &&
+              (spec.lod !== 2 || z >= LOD2_FULL_SYNTH_ZOOM || hasMiniworldKey(spec))) ||
+            (!wantLod1 && !wantLod2);
+          if (allowSlowSynth) {
+            slowQueue.push(item);
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
     };
 
-    await Promise.all(Array.from({ length: Math.min(FAST_CONCURRENCY, queueItems.length) }, () => fastWorker()));
+    // Wave 1 FIRST: mount every visible active-LOD tile before touching any coarse parent or prefetch ring!
+    await runFastWave(wave1Items, 12);
+    // Wave 2 SECOND: quietly warm coarse fallback parents & prefetch ring in background
+    if (seq === streamSeqRef.current && wave2Items.length > 0) {
+      await runFastWave(wave2Items, 10);
+    }
 
     // LANE 2 — SLOW LANE (Live IGN fetch + Web Worker CPU synthesis, strictly visible center-out, Concurrency 3):
     if (seq === streamSeqRef.current && slowQueue.length > 0) {
