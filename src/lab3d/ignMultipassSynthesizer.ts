@@ -3928,6 +3928,41 @@ export function synthesizeIgnVectorMultipass(params: {
     return false;
   };
 
+  const wallClipLim = halfM + Math.max(0.5, clipPadM);
+  const clipWallSegToTile = (
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+  ): [number, number, number, number] | null => {
+    const dx = bx - ax;
+    const dz = bz - az;
+    let t0 = 0;
+    let t1 = 1;
+    const checks: Array<[number, number]> = [
+      [-dx, ax - -wallClipLim],
+      [dx, wallClipLim - ax],
+      [-dz, az - -wallClipLim],
+      [dz, wallClipLim - az],
+    ];
+    for (const [p, q] of checks) {
+      if (Math.abs(p) < 1e-9) {
+        if (q < 0) return null;
+      } else {
+        const r = q / p;
+        if (p < 0) {
+          if (r > t1) return null;
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) return null;
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+    if (t1 <= t0) return null;
+    return [ax + dx * t0, az + dz * t0, ax + dx * t1, az + dz * t1];
+  };
+
   const pushWallPolyline = (
     pts: Array<[number, number]>,
     wallKind: 'mur' | 'cloture' | 'soutenement',
@@ -3936,8 +3971,9 @@ export function synthesizeIgnVectorMultipass(params: {
     clipByMask: boolean,
   ) => {
     for (let i = 0; i < pts.length - 1; i++) {
-      const [ax, az] = pts[i];
-      const [bx, bz] = pts[i + 1];
+      const clipped = clipWallSegToTile(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+      if (!clipped) continue;
+      const [ax, az, bx, bz] = clipped;
       const segLen = Math.hypot(bx - ax, bz - az);
       if (segLen < 1.2) continue;
       const subN = Math.max(1, Math.min(8, Math.ceil(segLen / 5.5)));

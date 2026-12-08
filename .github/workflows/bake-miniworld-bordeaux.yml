@@ -6,9 +6,11 @@ on:
       mode:
         description: 'Mode de génération'
         required: true
-        default: 'etendre-12-dalles-lod3-et-reparer'
+        default: 'verifier-et-reparer-lod3'
         type: choice
         options:
+          - verifier-et-reparer-lod3
+          - style-ligne-claire-pilote-lod3
           - etendre-12-dalles-lod3-et-reparer
           - pilote-4-dalles-lod3-256m
           - hypercentre-lod3-256m
@@ -17,6 +19,14 @@ on:
           - reparer-echelle-dalles
           - pilote-4-dalles
           - reconstruire-manifeste
+      style:
+        description: 'Style visuel (ligne-claire = Miniworld/Villes Vivantes ultra-net encré ; photo = maquette photo 4K)'
+        required: true
+        default: 'ligne-claire'
+        type: choice
+        options:
+          - ligne-claire
+          - photo
       orientation:
         description: 'Orientation isométrique'
         required: true
@@ -35,6 +45,75 @@ on:
         type: boolean
 
 jobs:
+  verify-and-repair-lod3:
+    if: ${{ inputs.mode == 'verifier-et-reparer-lod3' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Étape 1 — Réparer les G-buffers 1024 px LOD 3 (murs de quai clippés propres, 0 €)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --extend-pilot
+          --orientation=${{ inputs.orientation }}
+          --rebuild-synth
+          --upload
+          --bunny-only
+      - name: Étape 2 — Auditer les dalles LOD 3 (0 €) et régénérer uniquement celles en échec QA (auto-snap + Vision QA + quarantaine)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --extend-pilot
+          --style=${{ inputs.style }}
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --repair-bad-scale
+          --concurrency=2
+          --upload
+          --bunny-only
+
+  ligne-claire-pilot-lod3:
+    if: ${{ inputs.mode == 'style-ligne-claire-pilote-lod3' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Régénérer les 4 dalles pilotes LOD 3 en style Ligne Claire / Miniworld ultra-net (~0,30 €, QA 4 étapes)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --pilot
+          --style=ligne-claire
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --concurrency=2
+          --force
+          --upload
+          --bunny-only
+
   bake-miniworld:
     if: >-
       inputs.mode == 'bordeaux-complet-4k' ||
@@ -65,6 +144,7 @@ jobs:
         run: >
           npm run bake:miniworld:bordeaux --
           $LOD_FLAG
+          --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
           --shard=${{ matrix.shard }}/4
@@ -84,7 +164,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Étape 1 — Réparer les 3 dalles LOD 2 hors-échelle sur Bunny (~0,22 €)
+      - name: Étape 1 — Réparer les dalles LOD 2 en échec QA sur Bunny
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
@@ -93,13 +173,14 @@ jobs:
         run: >
           npm run bake:miniworld:bordeaux --
           --lod=2
+          --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
           --repair-bad-scale
           --concurrency=2
           --upload
           --bunny-only
-      - name: Étape 2 — Étendre le bloc LOD 3 (256 m) à 12 nouvelles dalles autour du pilote (~0,90 €)
+      - name: Étape 2 — Générer/mettre à jour le bloc 4×4 LOD 3 (16 dalles 256 m, QA 4 étapes)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
@@ -110,6 +191,7 @@ jobs:
           npm run bake:miniworld:bordeaux --
           --lod=3
           --extend-pilot
+          --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
           --concurrency=2
@@ -138,6 +220,7 @@ jobs:
           npm run bake:miniworld:bordeaux --
           --lod=3
           --pilot
+          --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
           --concurrency=2
@@ -163,6 +246,7 @@ jobs:
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
         run: >
           npm run bake:miniworld:bordeaux --
+          --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
           --repair-bad-scale
@@ -172,7 +256,7 @@ jobs:
 
   rebuild-manifest:
     if: ${{ always() && !cancelled() }}
-    needs: [bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
+    needs: [verify-and-repair-lod3, ligne-claire-pilot-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

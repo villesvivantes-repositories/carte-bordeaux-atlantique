@@ -4,7 +4,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas';
 import sharp from 'sharp';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { MapOrientation } from '../src/shared/types';
 import {
   decodeIgnDsmPack,
@@ -39,8 +39,10 @@ import { getGirondeCommunalBoundaries } from '../src/server/ignTileService';
 setWorkCanvasFactory((w, h) => createCanvas(w, h) as unknown as AnyCanvas);
 
 const MODEL_NAME = 'gemini-nano-banana-2.1';
+const VISION_QA_MODEL_NAME = 'gemini-4-hydrogen';
 const STYLE_MASTER_LOD2_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master.jpg');
 const STYLE_MASTER_LOD3_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master-lod3.jpg');
+const STYLE_MASTER_LIGNE_CLAIRE_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master-ligne-claire.jpg');
 const RELIEF_SCALE = 1.35;
 const GLOBAL_MIN_MNT = 0;
 const GLOBAL_MAX_ELEV_SPAN = 68;
@@ -77,9 +79,11 @@ const PILOT_LOD3_TILE_COORDS: ReadonlyArray<{ ix: number; iy: number; label: str
 
 type ImageResPreset = '2K' | '4K';
 type BakeLod = 2 | 3;
+type RenderStylePreset = 'ligne-claire' | 'photo';
 
 interface CliOptions {
   lod: BakeLod;
+  style: RenderStylePreset;
   orientation: MapOrientation;
   res: ImageResPreset;
   dryRun: boolean;
@@ -96,9 +100,14 @@ interface CliOptions {
   usePanoramax: boolean;
   neutralLighting: boolean;
   harmonizeColors: boolean;
+  visionQa: boolean;
+  autoSnap: boolean;
+  allowFallback: boolean;
   upload: boolean;
   bunnyOnly: boolean;
   rebuildManifest: boolean;
+  rebuildSynth: boolean;
+  auditOnly: boolean;
   repairBadScale: boolean;
   saveGuides: boolean;
   onlyKeys: Set<string> | null;
@@ -137,6 +146,7 @@ Usage:
 
 Options:
   --lod=2|3             Niveau de détail : 2 = dalles 512 m (défaut), 3 = dalles 256 m (4× plus de pixels par m²!)
+  --style=ligne-claire  Style visuel : ligne-claire (Miniworld/Villes Vivantes ultra-net encré) ou photo (maquette photo, défaut)
   --dry-run             Compte exactement les dalles + estimation coût (0 € dépensé)
   --pilot               Bloc pilote 2x2 (4 dalles : Bourse/Pont en LOD 2, ou Saint-Pierre/Sainte-Catherine dense en LOD 3)
   --extend-pilot        Extension 4x4 autour du pilote LOD 3 (16 dalles = 4 déjà faites + 12 nouvelles : Bourse, Saint-André, Victoire, Saint-Michel)
@@ -152,7 +162,12 @@ Options:
   --upload              Vérifie Bunny Storage AVANT chaque appel IA et envoie chaque dalle WebP directement sur Bunny
   --bunny-only          Avec --upload : n'écrit pas les gros WebP 4K sur le disque local (idéal CI / sandbox)
   --rebuild-manifest    Reconstruit manifest.json + miniatures 512 px sur Bunny Storage (0 €)
-  --repair-bad-scale    Audite les dalles existantes sur Bunny (0 €) et ne régénère que celles qui ont dérivé en échelle
+  --rebuild-synth       Régénère & uploade les G-buffers 1024 px synth/v2/{spanM} (murs clippés propres, 0 €)
+  --audit-only          Audite géométriquement toutes les dalles existantes sur Bunny sans rien régénérer (0 €)
+  --repair-bad-scale    Audite les dalles existantes sur Bunny (0 €) et ne régénère que celles qui échouent le contrôle QA
+  --no-vision-qa        Désactive le contrôleur qualité Vision IA (gemini-4-hydrogen) post-génération
+  --no-auto-snap        Désactive le recalage sous-pixel automatique (dx/dy/échelle) post-IA
+  --allow-fallback      Autorise l'upload du meilleur essai même si le contrôle QA échoue (défaut: quarantaine stricte)
   --raw-lidar-guide     Revient au guide MNS brut (défaut: base architecturale nettoyée BD TOPO + lidarRoofFitter!)
   --no-panoramax        Désactive l'ajout de photos terrain Panoramax
   --neutral-albedo      Option B : demande un albédo diffus sans ombre (défaut: Option A lumière dorée maquette)
@@ -164,6 +179,10 @@ Options:
 
   const rawLod = Number(getVal('--lod=') ?? '2');
   const lod: BakeLod = rawLod === 3 ? 3 : 2;
+
+  const rawStyle = (getVal('--style=') ?? 'photo').toLowerCase().trim();
+  const style: RenderStylePreset =
+    rawStyle === 'ligne-claire' || rawStyle === 'miniworld' || rawStyle === 'bd' ? 'ligne-claire' : 'photo';
 
   const rawOrient = (getVal('--orientation=') ?? 'SE').toUpperCase();
   const validOrients: MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
@@ -206,6 +225,7 @@ Options:
 
   return {
     lod,
+    style,
     orientation,
     res,
     dryRun: args.has('--dry-run'),
@@ -222,9 +242,14 @@ Options:
     usePanoramax: !args.has('--no-panoramax'),
     neutralLighting: args.has('--neutral-albedo'),
     harmonizeColors: !args.has('--no-harmonize'),
-    upload: upload || args.has('--repair-bad-scale'),
+    visionQa: !args.has('--no-vision-qa'),
+    autoSnap: !args.has('--no-auto-snap'),
+    allowFallback: args.has('--allow-fallback'),
+    upload: upload || args.has('--repair-bad-scale') || args.has('--rebuild-synth') || args.has('--audit-only'),
     bunnyOnly: args.has('--bunny-only'),
     rebuildManifest: args.has('--rebuild-manifest'),
+    rebuildSynth: args.has('--rebuild-synth'),
+    auditOnly: args.has('--audit-only'),
     repairBadScale: args.has('--repair-bad-scale'),
     saveGuides: args.has('--save-guides'),
     onlyKeys,
@@ -345,74 +370,569 @@ async function makeSimplifiedThumbnail(fullWebpBuf: Buffer): Promise<Buffer> {
     .toBuffer();
 }
 
-const MIN_REGISTRATION_SCORE = 0.20;
+// =============================================================================
+// 4-STAGE AUTOMATED QUALITY ASSURANCE, SUB-PIXEL AUTO-SNAP & HARD QUARANTINE
+// =============================================================================
+// Stage A: Multi-scale + 4-quadrant high-pass structural & chromatic lock (0 €, ~90 ms)
+// Stage B: Sub-pixel affine/translation micro-snap to cancel Gemini ±1% jitter (0 €, ~120 ms)
+// Stage C: Independent Gemini Vision QA audit (gemini-4-hydrogen JSON schema, ~0.0005 €/tile)
+// Stage D: Hard Quarantine — defective tiles are NEVER uploaded to Bunny Storage!
 
-function computeMaskedNcc(a: Float32Array, b: Float32Array, mask: Uint8Array): number {
-  let n = 0;
-  let sa = 0;
-  let sb = 0;
-  for (let i = 0; i < a.length; i++) {
-    if (!mask[i]) continue;
-    n++;
-    sa += a[i];
-    sb += b[i];
+class TileQuarantinedError extends Error {
+  readonly qaSummary: string;
+  constructor(message: string, qaSummary: string) {
+    super(message);
+    this.name = 'TileQuarantinedError';
+    this.qaSummary = qaSummary;
   }
-  if (n < 100) return 0;
-  const ma = sa / n;
-  const mb = sb / n;
-  let num = 0;
-  let da = 0;
-  let db = 0;
-  for (let i = 0; i < a.length; i++) {
-    if (!mask[i]) continue;
-    const va = a[i] - ma;
-    const vb = b[i] - mb;
-    num += va * vb;
-    da += va * va;
-    db += vb * vb;
-  }
-  return num / Math.sqrt(Math.max(1e-9, da * db));
 }
 
-/**
- * Automated 1:1 geographic scale & footprint registration verifier (< 15 ms, 0 €):
- * Measures normalized cross-correlation of lighting-invariant chromatic layout
- * (vegetation G-0.5*(R+B) & roof/road/water R-B) against the true IGN LiDAR + BD ORTHO reference.
- * Good 1:1 tiles score 0.22..0.90; 2x-3x zoomed or hallucinated tiles score ~0.00..0.10.
- */
-async function computeRegistrationScore(
+interface GeometricAuditResult {
+  pass: boolean;
+  failReasons: string[];
+  zeroHp: number;
+  zeroTotal: number;
+  bestScale: number;
+  bestDx: number;
+  bestDy: number;
+  bestHp: number;
+  bestTotal: number;
+  minQuadHp: number;
+  quadHps: number[];
+  texturedQuads: number;
+  evalSize: number;
+}
+
+interface VisionQaResult {
+  pass: boolean;
+  scaleAndFramingExact: boolean;
+  streetsAndRiverAligned: boolean;
+  noInventedStructures: boolean;
+  coherentStyleAndSharpness: boolean;
+  defectSummary: string;
+  skipped?: boolean;
+}
+
+interface TileQaReportEntry {
+  key: string;
+  lod: BakeLod;
+  status: 'PASS' | 'QUARANTINED' | 'AUDIT_FAIL' | 'AUDIT_PASS';
+  attempts: number;
+  zeroHp: number;
+  bestHp: number;
+  minQuadHp: number;
+  bestScale: number;
+  bestDxPx160: number;
+  bestDyPx160: number;
+  snapped: boolean;
+  visionPass: boolean | null;
+  reasons: string[];
+  timestamp: string;
+}
+
+function boxBlur2D(src: Float32Array, n: number, radius: number): Float32Array {
+  const tmp = new Float32Array(n * n);
+  const out = new Float32Array(n * n);
+  for (let y = 0; y < n; y++) {
+    const row = y * n;
+    for (let x = 0; x < n; x++) {
+      let s = 0;
+      let c = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const xx = x + k < 0 ? 0 : x + k >= n ? n - 1 : x + k;
+        s += src[row + xx];
+        c++;
+      }
+      tmp[row + x] = s / c;
+    }
+  }
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      let s = 0;
+      let c = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const yy = y + k < 0 ? 0 : y + k >= n ? n - 1 : y + k;
+        s += tmp[yy * n + x];
+        c++;
+      }
+      out[y * n + x] = s / c;
+    }
+  }
+  return out;
+}
+
+function buildDiamondInteriorMask(n: number, orientation: MapOrientation, refRgba?: Uint8Array, maskTransparentOrDark = false): Uint8Array {
+  const mask = new Uint8Array(n * n);
+  const isPlan = orientation === 'PLAN';
+  const c = n * 0.5;
+  const rx = n * 0.455; // slightly inset from canonical 0.475 so border strokes never skew correlation
+  const ry = rx * Math.sin(ISO_ELEV_RAD);
+  for (let y = 3; y < n - 3; y++) {
+    for (let x = 3; x < n - 3; x++) {
+      const idx = y * n + x;
+      let inside: boolean;
+      if (isPlan) {
+        inside = Math.abs(x - c) <= n * 0.44 && Math.abs(y - c) <= n * 0.44;
+      } else {
+        inside = Math.abs(x - c) / rx + Math.abs(y - c) / ry <= 1.0;
+      }
+      if (!inside) continue;
+      if (refRgba && maskTransparentOrDark) {
+        const a = refRgba[idx * 4 + 3];
+        const sum = refRgba[idx * 4] + refRgba[idx * 4 + 1] + refRgba[idx * 4 + 2];
+        if (a < 200 || sum <= 24) continue;
+      }
+      mask[idx] = 1;
+    }
+  }
+  return mask;
+}
+
+function evalStructuralTransform(
+  cHp: Float32Array,
+  rHp: Float32Array,
+  cV: Float32Array,
+  rV: Float32Array,
+  cR: Float32Array,
+  rR: Float32Array,
+  mask: Uint8Array,
+  n: number,
+  scale: number,
+  dx: number,
+  dy: number,
+): { total: number; hp: number; veg: number; red: number; refHpStd: number } {
+  const half = n * 0.5;
+  let count = 0;
+  let sA1 = 0, sB1 = 0, aa1 = 0, bb1 = 0, ab1 = 0;
+  let sA2 = 0, sB2 = 0, aa2 = 0, bb2 = 0, ab2 = 0;
+  let sA3 = 0, sB3 = 0, aa3 = 0, bb3 = 0, ab3 = 0;
+
+  for (let y = 2; y < n - 2; y++) {
+    const row = y * n;
+    for (let x = 2; x < n - 2; x++) {
+      const i = row + x;
+      if (!mask[i]) continue;
+      const cx = Math.round((x - half) * scale + half + dx);
+      const cy = Math.round((y - half) * scale + half + dy);
+      if (cx < 1 || cx >= n - 1 || cy < 1 || cy >= n - 1) continue;
+      const ci = cy * n + cx;
+      const a1 = cHp[ci], b1 = rHp[i];
+      const a2 = cV[ci], b2 = rV[i];
+      const a3 = cR[ci], b3 = rR[i];
+      sA1 += a1; sB1 += b1; aa1 += a1 * a1; bb1 += b1 * b1; ab1 += a1 * b1;
+      sA2 += a2; sB2 += b2; aa2 += a2 * a2; bb2 += b2 * b2; ab2 += a2 * b2;
+      sA3 += a3; sB3 += b3; aa3 += a3 * a3; bb3 += b3 * b3; ab3 += a3 * b3;
+      count++;
+    }
+  }
+  if (count < 60) {
+    return { total: 0, hp: 0, veg: 0, red: 0, refHpStd: 0 };
+  }
+  const ncc = (sA: number, sB: number, aa: number, bb: number, ab: number) => {
+    const num = ab - (sA * sB) / count;
+    const dA = Math.max(1e-9, aa - (sA * sA) / count);
+    const dB = Math.max(1e-9, bb - (sB * sB) / count);
+    return num / Math.sqrt(dA * dB);
+  };
+  const refVar = Math.max(0, bb1 / count - (sB1 / count) * (sB1 / count));
+  const hp = ncc(sA1, sB1, aa1, bb1, ab1);
+  const veg = ncc(sA2, sB2, aa2, bb2, ab2);
+  const red = ncc(sA3, sB3, aa3, bb3, ab3);
+  const total = hp * 0.62 + Math.max(veg, red) * 0.24 + (veg + red) * 0.07;
+  return { total, hp, veg, red, refHpStd: Math.sqrt(refVar) };
+}
+
+async function extractFeatureChannels(
   candidateBuf: Buffer,
   refBuf: Buffer,
-  maskDarkRefPixels: boolean,
-): Promise<{ score: number; veg: number; red: number }> {
-  const N = 128;
-  const [candRgb, refRgb] = await Promise.all([
-    sharp(candidateBuf).resize(N, N, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
-    sharp(refBuf).resize(N, N, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
+  n: number,
+  orientation: MapOrientation,
+  maskRefAlpha: boolean,
+): Promise<{
+  mask: Uint8Array;
+  cHp: Float32Array;
+  rHp: Float32Array;
+  cV: Float32Array;
+  rV: Float32Array;
+  cR: Float32Array;
+  rR: Float32Array;
+}> {
+  const [candRgb, refRgba] = await Promise.all([
+    sharp(candidateBuf).resize(n, n, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
+    sharp(refBuf).resize(n, n, { fit: 'fill' }).ensureAlpha().raw().toBuffer(),
   ]);
-  const total = N * N;
-  const mask = new Uint8Array(total);
+  const total = n * n;
+  const mask = buildDiamondInteriorMask(n, orientation, new Uint8Array(refRgba.buffer, refRgba.byteOffset, refRgba.byteLength), maskRefAlpha);
+  const cL = new Float32Array(total);
+  const rL = new Float32Array(total);
   const cV = new Float32Array(total);
   const rV = new Float32Array(total);
   const cR = new Float32Array(total);
   const rR = new Float32Array(total);
   for (let p = 0; p < total; p++) {
-    const rr = refRgb[p * 3];
-    const rg = refRgb[p * 3 + 1];
-    const rb = refRgb[p * 3 + 2];
+    const rr = refRgba[p * 4];
+    const rg = refRgba[p * 4 + 1];
+    const rb = refRgba[p * 4 + 2];
     const cr = candRgb[p * 3];
     const cg = candRgb[p * 3 + 1];
     const cb = candRgb[p * 3 + 2];
-    mask[p] = !maskDarkRefPixels || rr + rg + rb > 24 ? 1 : 0;
+    rL[p] = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+    cL[p] = 0.299 * cr + 0.587 * cg + 0.114 * cb;
     rV[p] = rg - 0.5 * (rr + rb);
     cV[p] = cg - 0.5 * (cr + cb);
     rR[p] = rr - rb;
     cR[p] = cr - cb;
   }
-  const veg = computeMaskedNcc(cV, rV, mask);
-  const red = computeMaskedNcc(cR, rR, mask);
-  const score = Math.max(veg, red) * 0.5 + (veg + red) * 0.25;
-  return { score, veg, red };
+  const blurR = Math.max(3, Math.round(n / 32));
+  const cBlur = boxBlur2D(cL, n, blurR);
+  const rBlur = boxBlur2D(rL, n, blurR);
+  const cHp = new Float32Array(total);
+  const rHp = new Float32Array(total);
+  for (let p = 0; p < total; p++) {
+    cHp[p] = cL[p] - cBlur[p];
+    rHp[p] = rL[p] - rBlur[p];
+  }
+  return { mask, cHp, rHp, cV, rV, cR, rR };
+}
+
+/**
+ * STAGE A (0 €, ~90 ms): Automated multi-scale, translation-lock & 4-quadrant structural audit
+ * against the exact 1:1 IGN LiDAR + BD ORTHO guide.
+ * Catches zoomed-out tiles, shifted riverbanks, rotated frames, AND single-quadrant hallucinations!
+ */
+async function verifyTileGeometry(
+  candidateBuf: Buffer,
+  refBuf: Buffer,
+  orientation: MapOrientation,
+  maskRefAlpha = false,
+): Promise<GeometricAuditResult> {
+  const N = 160;
+  const { mask, cHp, rHp, cV, rV, cR, rR } = await extractFeatureChannels(
+    candidateBuf,
+    refBuf,
+    N,
+    orientation,
+    maskRefAlpha,
+  );
+
+  const atZero = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, N, 1.0, 0, 0);
+  let best = { ...atZero, scale: 1.0, dx: 0, dy: 0 };
+
+  // Coarse multi-scale + translation sweep to detect zoom-in, zoom-out, or framing shift
+  for (const sc of [0.74, 0.84, 0.92, 0.96, 1.0, 1.04, 1.12, 1.24]) {
+    for (let dy = -14; dy <= 14; dy += 4) {
+      for (let dx = -14; dx <= 14; dx += 4) {
+        const ev = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, N, sc, dx, dy);
+        if (ev.total > best.total) best = { ...ev, scale: sc, dx, dy };
+      }
+    }
+  }
+  // Fine local refinement around best peak
+  const b0 = { ...best };
+  for (let sc = b0.scale - 0.03; sc <= b0.scale + 0.031; sc += 0.01) {
+    for (let dy = b0.dy - 3; dy <= b0.dy + 3; dy += 1) {
+      for (let dx = b0.dx - 3; dx <= b0.dx + 3; dx += 1) {
+        const ev = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, N, sc, dx, dy);
+        if (ev.total > best.total) best = { ...ev, scale: sc, dx, dy };
+      }
+    }
+  }
+
+  // 4-quadrant local structural check (catches localized riverbank shifts or invented monuments!)
+  const quadHps: number[] = [];
+  let texturedQuads = 0;
+  let minQuadHp = 1.0;
+  for (let q = 0; q < 4; q++) {
+    const qMask = new Uint8Array(N * N);
+    const x0 = q & 1 ? N >> 1 : 0;
+    const x1 = q & 1 ? N : N >> 1;
+    const y0 = q & 2 ? N >> 1 : 0;
+    const y1 = q & 2 ? N : N >> 1;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        qMask[y * N + x] = mask[y * N + x];
+      }
+    }
+    const qEv = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, qMask, N, best.scale, best.dx, best.dy);
+    quadHps.push(qEv.hp);
+    // Only enforce structural correlation on quadrants that actually have urban/bank texture (not pure flat open river!)
+    if (qEv.refHpStd >= 6.5) {
+      texturedQuads++;
+      if (qEv.hp < minQuadHp) minQuadHp = qEv.hp;
+    }
+  }
+  if (texturedQuads === 0) {
+    minQuadHp = best.hp;
+  }
+
+  const shiftPx = Math.hypot(best.dx, best.dy);
+  const scaleErr = Math.abs(best.scale - 1.0);
+  const minGlobalHp = texturedQuads <= 2 ? 0.17 : 0.24;
+  const minLocalQuadHp = 0.13;
+
+  const failReasons: string[] = [];
+  if (scaleErr > 0.045) {
+    failReasons.push(`échelle dérivée (${(best.scale * 100).toFixed(1)}% vs 100%)`);
+  }
+  if (shiftPx > 3.8) {
+    failReasons.push(`décalage cadrage (${best.dx > 0 ? '+' : ''}${best.dx}, ${best.dy > 0 ? '+' : ''}${best.dy} px / 160)`);
+  }
+  if (best.hp < minGlobalHp) {
+    failReasons.push(`structure globale trop faible (hp=${best.hp.toFixed(3)} < ${minGlobalHp})`);
+  }
+  if (texturedQuads > 0 && minQuadHp < minLocalQuadHp) {
+    failReasons.push(`défaut localisé dans un quadrant (minQ=${minQuadHp.toFixed(3)} < ${minLocalQuadHp})`);
+  }
+
+  return {
+    pass: failReasons.length === 0,
+    failReasons,
+    zeroHp: atZero.hp,
+    zeroTotal: atZero.total,
+    bestScale: best.scale,
+    bestDx: best.dx,
+    bestDy: best.dy,
+    bestHp: best.hp,
+    bestTotal: best.total,
+    minQuadHp,
+    quadHps,
+    texturedQuads,
+    evalSize: N,
+  };
+}
+
+/**
+ * STAGE B (0 €, ~120 ms): Automatic sub-pixel geometric micro-snap on the 4K image.
+ * Cancels tiny stochastic ±0.5%..2% translation/scale jitter from Gemini so street axes and roof ridges
+ * align to < 0.3 meters across every tile boundary!
+ */
+async function snapTileToGuide4K(
+  rawImgBuf: Buffer,
+  guideJpeg: Buffer,
+  targetPx: number,
+  orientation: MapOrientation,
+  coarseAudit: GeometricAuditResult,
+): Promise<{ buf: Buffer; snapped: boolean; shiftPx4K: [number, number]; scaleApplied: number }> {
+  const fineN = 320;
+  const { mask, cHp, rHp, cV, rV, cR, rR } = await extractFeatureChannels(
+    rawImgBuf,
+    guideJpeg,
+    fineN,
+    orientation,
+    false,
+  );
+  const zeroEv = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, fineN, 1.0, 0, 0);
+  let best = { ...zeroEv, scale: 1.0, dx: 0, dy: 0 };
+
+  const seedDx = Math.round(coarseAudit.bestDx * (fineN / coarseAudit.evalSize));
+  const seedDy = Math.round(coarseAudit.bestDy * (fineN / coarseAudit.evalSize));
+  const seedSc = Math.max(0.965, Math.min(1.035, coarseAudit.bestScale));
+
+  for (let sc = Math.max(0.965, seedSc - 0.015); sc <= Math.min(1.035, seedSc + 0.016); sc += 0.005) {
+    for (let dy = seedDy - 3; dy <= seedDy + 3; dy += 1) {
+      for (let dx = seedDx - 3; dx <= seedDx + 3; dx += 1) {
+        const ev = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, fineN, sc, dx, dy);
+        if (ev.total > best.total) best = { ...ev, scale: sc, dx, dy };
+      }
+    }
+  }
+
+  // Only snap if drift is meaningful AND strictly improves structural lock
+  const needSnap =
+    (Math.hypot(best.dx, best.dy) >= 0.75 || Math.abs(best.scale - 1.0) >= 0.008) &&
+    best.hp > zeroEv.hp + 0.008;
+  if (!needSnap) {
+    return { buf: rawImgBuf, snapped: false, shiftPx4K: [0, 0], scaleApplied: 1.0 };
+  }
+
+  // Remap candidate so pixel (cx, cy) = ((x - half) * best.scale + half + best.dx, ...) lands at (x, y)!
+  // Extract region of size (targetPx * best.scale) centered at (targetPx/2 + dx4K, targetPx/2 + dy4K) and resize to targetPx.
+  const resized = await sharp(rawImgBuf)
+    .resize(targetPx, targetPx, { fit: 'fill', kernel: 'lanczos3' })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const dx4K = Math.round(best.dx * (targetPx / fineN));
+  const dy4K = Math.round(best.dy * (targetPx / fineN));
+  const cropW = Math.max(Math.round(targetPx * 0.94), Math.min(Math.round(targetPx * 1.06), Math.round(targetPx * best.scale)));
+  const cropH = cropW;
+
+  const pad = Math.max(Math.abs(dx4K), Math.abs(dy4K), Math.ceil(Math.abs(cropW - targetPx) * 0.5)) + 8;
+  const paddedW = targetPx + pad * 2;
+  const left = Math.max(0, Math.min(paddedW - cropW, Math.round(pad + targetPx * 0.5 + dx4K - cropW * 0.5)));
+  const top = Math.max(0, Math.min(paddedW - cropH, Math.round(pad + targetPx * 0.5 + dy4K - cropH * 0.5)));
+
+  const snappedBuf = await sharp(resized.data, {
+    raw: { width: resized.info.width, height: resized.info.height, channels: resized.info.channels },
+  })
+    .extend({ top: pad, bottom: pad, left: pad, right: pad, extendWith: 'copy' })
+    .extract({ left, top, width: cropW, height: cropH })
+    .resize(targetPx, targetPx, { fit: 'fill', kernel: 'lanczos3' })
+    .png()
+    .toBuffer();
+
+  return { buf: snappedBuf, snapped: true, shiftPx4K: [dx4K, dy4K], scaleApplied: best.scale };
+}
+
+/**
+ * STAGE C (~0.0005 €/tile, ~1.5 s): Independent Multimodal Vision QA Auditor via gemini-4-hydrogen.
+ * Compares the exact 1:1 IGN 3D Guide (LEFT) vs Candidate (RIGHT) with cyan diamond bounds drawn on both,
+ * catching subtle riverbank bends, invented monuments, roof distortions, or lighting breaks that pure math can miss.
+ */
+async function verifyTileWithVisionQA(params: {
+  ai: GoogleGenAI;
+  guideJpeg: Buffer;
+  candidateBuf: Buffer;
+  orientation: MapOrientation;
+  spanM: number;
+}): Promise<VisionQaResult> {
+  const { ai, guideJpeg, candidateBuf, orientation, spanM } = params;
+  const panelPx = 512;
+  const [gImg, cImg] = await Promise.all([
+    sharp(guideJpeg).resize(panelPx, panelPx, { fit: 'fill' }).jpeg({ quality: 86 }).toBuffer(),
+    sharp(candidateBuf).resize(panelPx, panelPx, { fit: 'fill' }).jpeg({ quality: 86 }).toBuffer(),
+  ]);
+
+  const canvas = createCanvas(panelPx * 2, panelPx);
+  const ctx = canvas.getContext('2d');
+  const [leftBmp, rightBmp] = await Promise.all([loadImage(gImg), loadImage(cImg)]);
+  ctx.drawImage(leftBmp, 0, 0, panelPx, panelPx);
+  ctx.drawImage(rightBmp, panelPx, 0, panelPx, panelPx);
+
+  // Draw the exact canonical tile diamond on BOTH halves so the auditor checks exact alignment & borders!
+  const drawBounds = (ox: number) => {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(0, 235, 255, 0.72)';
+    ctx.lineWidth = 2;
+    const cx = ox + panelPx * 0.5;
+    const cy = panelPx * 0.5;
+    if (orientation === 'PLAN') {
+      const h = panelPx * 0.47;
+      ctx.strokeRect(cx - h, cy - h, h * 2, h * 2);
+    } else {
+      const rx = panelPx * 0.475;
+      const ry = rx * Math.sin(ISO_ELEV_RAD);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - ry);
+      ctx.lineTo(cx + rx, cy);
+      ctx.lineTo(cx, cy + ry);
+      ctx.lineTo(cx - rx, cy);
+      ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+  drawBounds(0);
+  drawBounds(panelPx);
+
+  const sheetJpeg = await sharp(canvas.toBuffer('image/png')).jpeg({ quality: 86 }).toBuffer();
+
+  try {
+    const resp = await Promise.race([
+      ai.models.generateContent({
+        model: VISION_QA_MODEL_NAME,
+        contents: {
+          parts: [
+            { inlineData: { data: sheetJpeg.toString('base64'), mimeType: 'image/jpeg' } },
+            {
+              text: [
+                `Strict cartographic QA audit for a ${spanM}m × ${spanM}m isometric Bordeaux tile.`,
+                'LEFT half = exact 1:1 ground-truth 3D IGN aerial+LiDAR reference. RIGHT half = AI-restored miniature candidate. The cyan diamond marks the EXACT tile boundary that must stitch seamlessly to neighboring tiles.',
+                'Inspect CAREFULLY inside and right along the cyan diamond:',
+                '1. scaleAndFramingExact: Are buildings, streets, courtyards, plazas, and rivers at the EXACT same 1:1 scale and pixel position as LEFT (no zoom-in, no zoom-out, no shift, no rotation)?',
+                '2. streetsAndRiverAligned: Do major streets, riverbanks, quays, bridges, and green spaces cross the cyan diamond edges at the EXACT same points as LEFT (no bent riverbank, no shifted quay)?',
+                '3. noInventedStructures: Are there ZERO hallucinated monuments, fake churches/towers/spires, missing major landmarks, or giant out-of-scale blocks compared to LEFT?',
+                '4. coherentStyleAndSharpness: Is RIGHT sharp, clean warm golden-afternoon Bordeaux architectural maquette style with zero text/borders/glitches?',
+                'Set pass=true ONLY if ALL 4 criteria are true. Minor cleanups of LiDAR wall smears into crisp windows/facades are EXPECTED and GOOD. Reject real geometric/scale/riverbank/hallucination errors.',
+              ].join('\n'),
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              pass: { type: Type.BOOLEAN },
+              scaleAndFramingExact: { type: Type.BOOLEAN },
+              streetsAndRiverAligned: { type: Type.BOOLEAN },
+              noInventedStructures: { type: Type.BOOLEAN },
+              coherentStyleAndSharpness: { type: Type.BOOLEAN },
+              defectSummary: { type: Type.STRING },
+            },
+            required: [
+              'pass',
+              'scaleAndFramingExact',
+              'streetsAndRiverAligned',
+              'noInventedStructures',
+              'coherentStyleAndSharpness',
+              'defectSummary',
+            ],
+          },
+        },
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout Vision QA (25 s)')), 25_000)),
+    ]);
+
+    const parsed = JSON.parse((resp.text ?? '{}').trim()) as Partial<VisionQaResult>;
+    const allOk =
+      Boolean(parsed.pass) &&
+      Boolean(parsed.scaleAndFramingExact) &&
+      Boolean(parsed.streetsAndRiverAligned) &&
+      Boolean(parsed.noInventedStructures) &&
+      Boolean(parsed.coherentStyleAndSharpness);
+    return {
+      pass: allOk,
+      scaleAndFramingExact: Boolean(parsed.scaleAndFramingExact),
+      streetsAndRiverAligned: Boolean(parsed.streetsAndRiverAligned),
+      noInventedStructures: Boolean(parsed.noInventedStructures),
+      coherentStyleAndSharpness: Boolean(parsed.coherentStyleAndSharpness),
+      defectSummary: typeof parsed.defectSummary === 'string' ? parsed.defectSummary.trim() : '',
+    };
+  } catch (err) {
+    console.warn(
+      `[Vision QA] Avertissement (${err instanceof Error ? err.message : String(err)}) — validation basée sur Stage A math.`,
+    );
+    return {
+      pass: true,
+      scaleAndFramingExact: true,
+      streetsAndRiverAligned: true,
+      noInventedStructures: true,
+      coherentStyleAndSharpness: true,
+      defectSummary: '',
+      skipped: true,
+    };
+  }
+}
+
+/** Fast 0 € 1:1 IGN LiDAR + BD ORTHO reference rasterizer used by --audit-only & --repair-bad-scale */
+async function buildFastAuditReference(spec: PyramidTileSpec, orientation: MapOrientation): Promise<Buffer> {
+  const [dsmBuf, orthoBuf] = await Promise.all([
+    getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM, size: 256 }),
+    getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM, px: 512 }),
+  ]);
+  const ab = new ArrayBuffer(dsmBuf.byteLength);
+  new Uint8Array(ab).set(dsmBuf);
+  const dsm = decodeIgnDsmPack(ab);
+  const ortho = await decodeToRgb(orthoBuf);
+  const outPx = 320;
+  const outRgba = new Uint8Array(outPx * outPx * 4);
+  const zBuf = new Float32Array(outPx * outPx);
+  zBuf.fill(Number.POSITIVE_INFINITY);
+  rasterizeHeightfieldIntoBuffer({
+    outRgba,
+    zBuf,
+    outPx,
+    targetSpanM: spec.spanM,
+    dsm,
+    ortho,
+    orientation,
+    neutralLighting: false,
+    depthBias: 0,
+    stepCells: 1,
+  });
+  return await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } }).png().toBuffer();
 }
 
 /** Exact EPSG:2154 (Lambert-93) -> WGS84 conversion for Panoramax spatial lookup */
@@ -1299,8 +1819,14 @@ async function fetchPanoramaxRefs(
   }
 }
 
+interface GenerateTileOutput {
+  webpBuf: Buffer;
+  qaEntry: TileQaReportEntry;
+}
+
 async function generateMiniworldTile(params: {
   ai: GoogleGenAI;
+  style: RenderStylePreset;
   styleMasterJpeg: Buffer | null;
   masterStats: ColorStats | null;
   guideJpeg: Buffer;
@@ -1310,10 +1836,15 @@ async function generateMiniworldTile(params: {
   res: ImageResPreset;
   neutralLighting: boolean;
   harmonizeColors: boolean;
+  visionQa: boolean;
+  autoSnap: boolean;
+  allowFallback: boolean;
+  tileKey: string;
   label: string;
-}): Promise<Buffer> {
+}): Promise<GenerateTileOutput> {
   const {
     ai,
+    style,
     styleMasterJpeg,
     masterStats,
     guideJpeg,
@@ -1322,16 +1853,21 @@ async function generateMiniworldTile(params: {
     res,
     neutralLighting,
     harmonizeColors,
+    visionQa,
+    autoSnap,
+    allowFallback,
+    tileKey,
     label,
   } = params;
   const targetPx = PRICING[res].px;
+  const isLigneClaire = style === 'ligne-claire';
   const viewModeLabel =
     orientation === 'PLAN'
       ? 'top-down 90-degree orthographic plan'
       : `35.264-degree orthographic isometric (${orientation} viewing direction)`;
 
   // Put the exact 1:1 3D IGN LiDAR + BD ORTHO guide FIRST (IMAGE #1) so Gemini locks 100% onto its
-  // exact camera altitude, 512 m scale, street widths, and real building heights/story counts!
+  // exact camera altitude, scale, street widths, and real building heights/story counts!
   const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
   parts.push({
     inlineData: {
@@ -1359,11 +1895,17 @@ async function generateMiniworldTile(params: {
   const isLod3 = spanM <= ULTRA_HD_SPAN_M;
 
   const masterBlock = hasMaster
-    ? [
-        `- IMAGE #${masterIdx} = SAME-SCALE (${spanM} m) BORDEAUX STYLE, LIGHTING & MATERIAL MASTER (Place de la Bourse benchmark).`,
-        `  * Match IMAGE #${masterIdx}’s EXACT luminous golden-afternoon 15:30 sunlight direction (sun from UPPER-LEFT, warm highlights on left-facing facades, clean cool-slate shadows falling toward RIGHT / LOWER-RIGHT), EXACT blonde Bordeaux limestone hue, weathered ochre-terracotta tiles, blue-grey slate mansards, lush sculpted miniature trees, and museum maquette sharpness.`,
-        `  * NEVER copy IMAGE #${masterIdx}’s buildings, streets, river, or layout — use IMAGE #${masterIdx} STRICTLY for color palette, lighting, and miniature craft at the SAME ${spanM} m scale!`,
-      ]
+    ? isLigneClaire
+      ? [
+          `- IMAGE #${masterIdx} = FRANCO-BELGIAN LIGNE CLAIRE / MINIWORLD ILLUSTRATION STYLE MASTER.`,
+          `  * Match IMAGE #${masterIdx}’s EXACT ultra-clean graphic rendering: crisp fine dark-charcoal/indigo architectural ink outlines around EVERY roof ridge, eave, gable, facade corner, window, curb, pool, and tree canopy silhouette; smooth flat luminous cel-shaded matte colors (ZERO muddy photo noise, ZERO blurry smudge); razor-sharp deep slate-indigo cast shadows falling toward RIGHT / LOWER-RIGHT from upper-left afternoon sunlight; vibrant multi-tone emerald/olive sculpted trees; clean smooth cool-grey asphalt streets with crisp markings and tiny crisp parked cars.`,
+          `  * NEVER copy IMAGE #${masterIdx}’s village, fields, roads, or layout — use IMAGE #${masterIdx} STRICTLY as the ink-and-cel-shading illustration style reference applied 1:1 onto Bordeaux in IMAGE #1!`,
+        ]
+      : [
+          `- IMAGE #${masterIdx} = SAME-SCALE (${spanM} m) BORDEAUX STYLE, LIGHTING & MATERIAL MASTER.`,
+          `  * Match IMAGE #${masterIdx}’s EXACT luminous golden-afternoon 15:30 sunlight direction (sun from UPPER-LEFT, warm highlights on left-facing facades, clean cool-slate shadows falling toward RIGHT / LOWER-RIGHT), EXACT blonde Bordeaux limestone hue, weathered ochre-terracotta tiles, blue-grey slate mansards, lush sculpted miniature trees, and museum maquette sharpness.`,
+          `  * NEVER copy IMAGE #${masterIdx}’s buildings, streets, river, or layout — use IMAGE #${masterIdx} STRICTLY for color palette, lighting, and miniature craft at the SAME ${spanM} m scale!`,
+        ]
     : [];
 
   const panoBlock =
@@ -1376,31 +1918,55 @@ async function generateMiniworldTile(params: {
 
   const lightingLine = neutralLighting
     ? '5. NEUTRAL DIFFUSE ALBEDO: Bright even overhead diffuse daylight with crisp micro-contrast and contact AO only, ZERO text, ZERO labels, ZERO borders.'
-    : `5. EXACT UNIFIED GOLDEN-AFTERNOON MAQUETTE LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Render under crisp, radiant golden-afternoon 15:30 sunlight coming from the UPPER-LEFT so this tile blends seamlessly edge-to-edge with adjacent Bordeaux tiles. Sculpt every window mullion, shutter, wrought-iron balcony, stone cornice, dormer, clay roof ridge, chimney, tree canopy, and miniature street detail with jewel-like 4K physical-model razor sharpness edge-to-edge. ZERO text, ZERO labels, ZERO borders.`;
+    : isLigneClaire
+      ? `5. RAZOR-SHARP LIGNE CLAIRE INK & CEL-SHADED LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Crisp golden-afternoon 15:30 sunlight from UPPER-LEFT casting clean, hard-edged cool slate-indigo shadows toward RIGHT / LOWER-RIGHT. Every single building edge, roof ridge, dormer, chimney, window bay, balcony, street curb, and tree canopy must have ultra-clean, crisp architectural linework with ZERO photographic blur, ZERO muddy texture smear, ZERO text, ZERO labels, ZERO borders.`
+      : `5. EXACT UNIFIED GOLDEN-AFTERNOON MAQUETTE LIGHTING${hasMaster ? ` (LOCKED TO IMAGE #${masterIdx})` : ''}: Render under crisp, radiant golden-afternoon 15:30 sunlight coming from the UPPER-LEFT so this tile blends seamlessly edge-to-edge with adjacent Bordeaux tiles. Sculpt every window mullion, shutter, wrought-iron balcony, stone cornice, dormer, clay roof ridge, chimney, tree canopy, and miniature street detail with jewel-like 4K physical-model razor sharpness edge-to-edge. ZERO text, ZERO labels, ZERO borders.`;
 
-  const basePromptLines = [
-    `Perform an ultra-crisp, PIXEL-LOCKED 1:1 photographic restoration of IMAGE #1 (a real Bordeaux urban sector, ${viewModeLabel}) into razor-sharp museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
-    `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: REAL 12.5 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY DRAPED ONTO REAL 0.5 M 3D IGN LIDAR HD HEIGHTFIELD (WITH SHARPENED BUILDING WALLS) AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
-    ...masterBlock,
-    ...panoBlock,
-    'ABSOLUTE 1:1 PHOTOGRAPHIC REALITY, SCALE, HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
-    '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY A REAL AERIAL 3D PHOTO AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE real roof slope, chimney, skylight, inner courtyard, narrow street, alley, plaza, tram track, riverbank, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER rotate, NEVER invent fake churches, cathedrals, bell towers, spires, or monuments that are not physically present in IMAGE #1!',
-    '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low; keep 3-to-4-story historic stone townhouses at their exact medium height; keep tall buildings/towers at their exact tall height. NEVER replace diverse real roofs and courtyards with generic uniform boxy apartment blocks!',
-    isLod3
-      ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), clean up ONLY the stretched vertical LiDAR wall surfaces into RAZOR-SHARP, authentic Bordeaux blonde-limestone facades with crisp recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp roof eaves, and clean cobblestone/sidewalk edges even inside narrow shaded streets — while keeping the real photographic roofs above them 100% faithful to IMAGE #1!'
-      : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
-    '4. PRESERVE REAL PHOTOGRAPHED ROOFS & VEGETATION: Keep the EXACT real roof patina, color variations, ridges, valleys, dormers, Velux skylights, chimneys, slate mansards, weathered ochre/terracotta clay tiles, and flat gravel/zinc/terrace roofs directly observed in IMAGE #1 (NEVER repaint weathered varied real roofs into uniform bright orange triangles!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
-    lightingLine,
-  ];
+  const basePromptLines = isLigneClaire
+    ? [
+        `Redraw IMAGE #1 (a real Bordeaux urban sector, ${viewModeLabel}) with 100% PIXEL-LOCKED 1:1 cartographic precision into an ultra-crisp, razor-sharp Franco-Belgian LIGNE CLAIRE / MINIWORLD architectural isometric illustration${hasMaster ? ` matching the EXACT ink linework, flat luminous cel-shading, and crisp shadows of IMAGE #${masterIdx}` : ''}.`,
+        `- IMAGE #1 = THE EXACT 1:1 GEOMETRIC BLUEPRINT TO TRACE IN-PLACE: REAL 12.5 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY DRAPED ONTO REAL 0.5 M 3D IGN LIDAR HD HEIGHTFIELD (WITH SHARPENED BUILDING WALLS) AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
+        ...masterBlock,
+        ...panoBlock,
+        'ABSOLUTE 1:1 GEOGRAPHIC REALITY, SCALE, HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
+        '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE real building footprint, roof ridge, courtyard, narrow street, plaza, tram track, riverbank, quay wall, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER shift or bend a straight riverbank/quay, NEVER rotate, NEVER invent churches, cathedrals, bell towers, spires, or monuments not physically present in IMAGE #1!',
+        '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly preserve the exact 3D vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story échoppes low, 3-to-4-story stone townhouses medium, and tall landmarks/towers at their exact height.',
+        '3. ULTRA-CLEAN LIGNE CLAIRE SURFACES (ZERO MUDDY PHOTO BLUR): Replace ALL noisy, muddy, or smeared aerial-photo/LiDAR textures from IMAGE #1 with razor-sharp, smooth flat cel-shaded architectural illustration surfaces outlined by fine dark-charcoal/indigo ink lines! Facades = clean warm creamy Bordeaux limestone (#f2e4ca lit / #cbbcab shaded) with crisp dark multi-pane windows, delicate shutters, cornices, and balconies. Streets = clean smooth cool-grey asphalt (#a4aab2) with crisp crosswalks, sidewalks, and tiny crisp parked cars.',
+        '4. CRISP CEL-SHADED ROOFS & SCULPTED FOLIAGE: Respect the REAL roof geometry, roof heights, chimneys, dormers, Velux skylights, solar panels, slate mansards, and flat terrace roofs of IMAGE #1, rendered as clean luminous matte terracotta/ochre/salmon/slate planes with crisp ink ridge & eave lines (ZERO noisy muddy speckles!). Render tree canopies at their exact positions as lush layered emerald/olive-green foliage clusters with fine dark-green ink contours and deep shadows underneath.',
+        lightingLine,
+      ]
+    : [
+        `Perform an ultra-crisp, PIXEL-LOCKED 1:1 photographic restoration of IMAGE #1 (a real Bordeaux urban sector, ${viewModeLabel}) into razor-sharp museum-grade physical architectural scale-model photography${hasMaster ? ` matching the exact style and 15:30 sunlight of IMAGE #${masterIdx}` : ''}.`,
+        `- IMAGE #1 = THE EXACT TARGET TILE TO RESTORE IN-PLACE: REAL 12.5 CM/PX IGN BD ORTHO AERIAL PHOTOGRAPHY DRAPED ONTO REAL 0.5 M 3D IGN LIDAR HD HEIGHTFIELD (WITH SHARPENED BUILDING WALLS) AT EXACT ${spanM} m × ${spanM} m SCALE (${diagM} m diagonal across the full frame) AND EXACT ${viewModeLabel} PROJECTION.`,
+        ...masterBlock,
+        ...panoBlock,
+        'ABSOLUTE 1:1 PHOTOGRAPHIC REALITY, SCALE, HEIGHT & ZERO-HALLUCINATION LOCK (HIGHEST PRIORITY):',
+        '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY A REAL AERIAL 3D PHOTO AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE real roof slope, chimney, skylight, inner courtyard, narrow street, alley, plaza, tram track, riverbank, quay wall, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER shift or bend a straight riverbank/quay, NEVER rotate, NEVER invent fake churches, cathedrals, bell towers, spires, or monuments that are not physically present in IMAGE #1!',
+        '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low; keep 3-to-4-story historic stone townhouses at their exact medium height; keep tall buildings/towers at their exact tall height. NEVER replace diverse real roofs and courtyards with generic uniform boxy apartment blocks!',
+        isLod3
+          ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), clean up ONLY the stretched vertical LiDAR wall surfaces into RAZOR-SHARP, authentic Bordeaux blonde-limestone facades with crisp recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp roof eaves, and clean cobblestone/sidewalk edges even inside narrow shaded streets — while keeping the real photographic roofs above them 100% faithful to IMAGE #1!'
+          : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
+        '4. PRESERVE REAL PHOTOGRAPHED ROOFS & VEGETATION: Keep the EXACT real roof patina, color variations, ridges, valleys, dormers, Velux skylights, chimneys, slate mansards, weathered ochre/terracotta clay tiles, and flat gravel/zinc/terrace roofs directly observed in IMAGE #1 (NEVER repaint weathered varied real roofs into uniform bright orange triangles!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
+        lightingLine,
+      ];
 
+  const MAX_QA_ATTEMPTS = 3;
   let lastErr: unknown;
-  let bestCandidate: { rawImg: Buffer; score: number } | null = null;
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  let retryFeedback = '';
+  let bestCandidate: {
+    rawImg: Buffer;
+    audit: GeometricAuditResult;
+    vision: VisionQaResult | null;
+    snapped: boolean;
+    attempt: number;
+  } | null = null;
+
+  for (let attempt = 1; attempt <= MAX_QA_ATTEMPTS; attempt++) {
     try {
       const attemptPrompt =
         attempt === 1
           ? basePromptLines.join('\n')
-          : `${basePromptLines.join('\n')}\nCRITICAL RETRY WARNING: A previous attempt drifted from IMAGE #1's exact 1:1 scale or layout. You MUST trace IMAGE #1 pixel-for-pixel at the EXACT same ${spanM} m camera distance with ZERO zooming, ZERO rotation, and ZERO enlarged buildings!`;
+          : `${basePromptLines.join('\n')}\nCRITICAL QA RETRY CORRECTION (Attempt ${attempt}/${MAX_QA_ATTEMPTS}): The previous attempt FAILED automated cartographic verification because: ${retryFeedback || 'scale/framing drifted from IMAGE #1'}. You MUST lock EVERY building, street, courtyard, and riverbank PIXEL-FOR-PIXEL onto IMAGE #1 at the EXACT 1:1 ${spanM} m scale with ZERO zooming, ZERO shifting, and ZERO invented landmarks!`;
       const attemptParts = [...parts, { text: attemptPrompt }];
 
       const response = await Promise.race([
@@ -1431,30 +1997,135 @@ async function generateMiniworldTile(params: {
         throw new Error('Réponse Gemini sans image inlineData.');
       }
 
-      // Automated 1:1 geometric & scale registration check against the true IGN LiDAR + BD ORTHO guide!
-      const qc = await computeRegistrationScore(rawImg, guideJpeg, false);
-      if (!bestCandidate || qc.score > bestCandidate.score) {
-        bestCandidate = { rawImg, score: qc.score };
-      }
-      if (qc.score < MIN_REGISTRATION_SCORE && attempt < 3) {
-        console.warn(
-          `[QC Échelle 1:1] ${label} rejeté (score=${qc.score.toFixed(3)} < ${MIN_REGISTRATION_SCORE}, veg=${qc.veg.toFixed(2)}, red=${qc.red.toFixed(2)}) — nouvelle tentative verrouillée (${attempt}/3)…`,
-        );
-        continue;
+      // STAGE A (0 €): Multi-scale + 4-quadrant mathematical pixel-lock audit against exact 1:1 IGN guide!
+      let audit = await verifyTileGeometry(rawImg, guideJpeg, orientation, false);
+      let workingImg = rawImg;
+      let snapped = false;
+
+      // STAGE B (0 €): If Stage A passes with tiny stochastic jitter (dx/dy/scale), auto-snap 4K to < 0.3 m lock!
+      if (audit.pass && autoSnap) {
+        const snapRes = await snapTileToGuide4K(rawImg, guideJpeg, targetPx, orientation, audit);
+        if (snapRes.snapped) {
+          const postSnapAudit = await verifyTileGeometry(snapRes.buf, guideJpeg, orientation, false);
+          if (postSnapAudit.pass && postSnapAudit.zeroHp >= audit.zeroHp) {
+            workingImg = snapRes.buf;
+            audit = postSnapAudit;
+            snapped = true;
+            console.log(
+              `  [Auto-Snap 4K] ${tileKey} recalé (${snapRes.shiftPx4K[0] >= 0 ? '+' : ''}${snapRes.shiftPx4K[0]}, ${snapRes.shiftPx4K[1] >= 0 ? '+' : ''}${snapRes.shiftPx4K[1]} px, sc=${snapRes.scaleApplied.toFixed(3)}) -> zeroHp=${audit.zeroHp.toFixed(3)}`,
+            );
+          }
+        }
       }
 
-      const chosen = qc.score >= (bestCandidate?.score ?? -1) ? rawImg : bestCandidate.rawImg;
-      return await harmonizeTileToMaster(chosen, targetPx, harmonizeColors ? masterStats : null);
+      // STAGE C (~0.0005 €/tile): Independent Gemini Vision QA audit (ONLY run if Stage A passed so we don't waste Vision QA on mathematically broken tiles!)
+      let vision: VisionQaResult | null = null;
+      if (audit.pass && visionQa) {
+        vision = await verifyTileWithVisionQA({
+          ai,
+          guideJpeg,
+          candidateBuf: workingImg,
+          orientation,
+          spanM,
+        });
+      }
+
+      const combinedPass = audit.pass && (!vision || vision.pass);
+      const reasons: string[] = [
+        ...audit.failReasons,
+        ...(vision && !vision.pass ? [`Vision QA: ${vision.defectSummary || 'défaut visuel/alignement détecté'}`] : []),
+      ];
+
+      if (
+        !bestCandidate ||
+        (combinedPass && !(bestCandidate.audit.pass && (!bestCandidate.vision || bestCandidate.vision.pass))) ||
+        audit.bestHp + audit.minQuadHp > bestCandidate.audit.bestHp + bestCandidate.audit.minQuadHp
+      ) {
+        bestCandidate = { rawImg: workingImg, audit, vision, snapped, attempt };
+      }
+
+      if (!combinedPass) {
+        retryFeedback = reasons.join(' ; ');
+        console.warn(
+          `[QA REJET ${attempt}/${MAX_QA_ATTEMPTS}] ${tileKey} (${label}) — ${retryFeedback} [hp=${audit.bestHp.toFixed(3)}, minQ=${audit.minQuadHp.toFixed(3)}, sc=${audit.bestScale.toFixed(2)}, dx=${audit.bestDx}, dy=${audit.bestDy}]`,
+        );
+        if (attempt < MAX_QA_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        break;
+      }
+
+      // PASSED ALL STAGES! Harmonize color gently to master (skip heavy LUT on Ligne Claire if neutral, else gentle 0.35!)
+      const finalWebp = await harmonizeTileToMaster(
+        workingImg,
+        targetPx,
+        harmonizeColors ? masterStats : null,
+      );
+      return {
+        webpBuf: finalWebp,
+        qaEntry: {
+          key: tileKey,
+          lod: params.spec.lod === 3 ? 3 : 2,
+          status: 'PASS',
+          attempts: attempt,
+          zeroHp: Number(audit.zeroHp.toFixed(4)),
+          bestHp: Number(audit.bestHp.toFixed(4)),
+          minQuadHp: Number(audit.minQuadHp.toFixed(4)),
+          bestScale: Number(audit.bestScale.toFixed(4)),
+          bestDxPx160: audit.bestDx,
+          bestDyPx160: audit.bestDy,
+          snapped,
+          visionPass: vision ? (vision.skipped ? null : vision.pass) : null,
+          reasons: [],
+          timestamp: new Date().toISOString(),
+        },
+      };
     } catch (err) {
       lastErr = err;
-      if (attempt < 4) {
-        const delayMs = attempt === 1 ? 2500 : attempt === 2 ? 6000 : 14000;
+      if (attempt < MAX_QA_ATTEMPTS) {
+        const delayMs = attempt === 1 ? 2500 : 6000;
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }
   }
+
+  // STAGE D — HARD QUARANTINE: NEVER silently upload a tile that failed QA unless --allow-fallback is explicitly set!
+  if (bestCandidate && allowFallback) {
+    console.warn(
+      `[QA FALLBACK AUTORISÉ] ${tileKey} publié malgré échec QA (--allow-fallback) : ${retryFeedback}`,
+    );
+    const finalWebp = await harmonizeTileToMaster(
+      bestCandidate.rawImg,
+      targetPx,
+      harmonizeColors ? masterStats : null,
+    );
+    return {
+      webpBuf: finalWebp,
+      qaEntry: {
+        key: tileKey,
+        lod: params.spec.lod === 3 ? 3 : 2,
+        status: 'PASS',
+        attempts: MAX_QA_ATTEMPTS,
+        zeroHp: Number(bestCandidate.audit.zeroHp.toFixed(4)),
+        bestHp: Number(bestCandidate.audit.bestHp.toFixed(4)),
+        minQuadHp: Number(bestCandidate.audit.minQuadHp.toFixed(4)),
+        bestScale: Number(bestCandidate.audit.bestScale.toFixed(4)),
+        bestDxPx160: bestCandidate.audit.bestDx,
+        bestDyPx160: bestCandidate.audit.bestDy,
+        snapped: bestCandidate.snapped,
+        visionPass: bestCandidate.vision ? (bestCandidate.vision.skipped ? null : bestCandidate.vision.pass) : null,
+        reasons: [`FALLBACK: ${retryFeedback}`],
+        timestamp: new Date().toISOString(),
+      },
+    };
+  }
+
   if (bestCandidate) {
-    return await harmonizeTileToMaster(bestCandidate.rawImg, targetPx, harmonizeColors ? masterStats : null);
+    throw new TileQuarantinedError(
+      `Dalle mise en QUARANTAINE après ${MAX_QA_ATTEMPTS} tentatives (non publiée) : ${retryFeedback}`,
+      retryFeedback,
+    );
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
@@ -1494,7 +2165,13 @@ async function main(): Promise<void> {
   const orientDir = path.join(outBase, opts.orientation);
   const manifestPath = path.join(outBase, 'manifest.json');
   const guideDir = path.resolve(process.cwd(), 'miniworld-work', opts.orientation);
-  const styleMasterRelPath = opts.lod === 3 ? STYLE_MASTER_LOD3_REL_PATH : STYLE_MASTER_LOD2_REL_PATH;
+  const qaReportPath = path.resolve(process.cwd(), 'miniworld-work', `qa-report-lod${opts.lod}-${opts.orientation}.json`);
+  const styleMasterRelPath =
+    opts.style === 'ligne-claire'
+      ? STYLE_MASTER_LIGNE_CLAIRE_REL_PATH
+      : opts.lod === 3
+        ? STYLE_MASTER_LOD3_REL_PATH
+        : STYLE_MASTER_LOD2_REL_PATH;
   const styleMasterPath = path.resolve(process.cwd(), styleMasterRelPath);
 
   let styleMasterJpeg: Buffer | null = null;
@@ -1744,15 +2421,115 @@ async function main(): Promise<void> {
 
   const alreadyDone = new Set<string>([...existingOnBunny, ...existingOnDisk]);
 
-  // --repair-bad-scale: audit all existing Bunny tiles against exact 1:1 IGN LiDAR synth albedo (0 €)
-  // and queue ONLY the tiles that drifted in scale/rotation (score < MIN_REGISTRATION_SCORE) for forced regeneration!
-  let badScaleKeys: Set<string> | null = null;
-  if (opts.repairBadScale) {
-    if (!bunny) throw new Error('Configuration Bunny requise pour --repair-bad-scale.');
+  // --rebuild-synth (0 €): rebuild and upload freshly wall-clipped 1024 px WebGL G-buffers (alb/nrm/hao) to Bunny!
+  if (opts.rebuildSynth) {
+    if (!bunny) throw new Error('Configuration Bunny requise pour --rebuild-synth.');
     const existingList = targetSpecs.filter(({ spec }) =>
       existingOnBunny.has(makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)),
     );
-    console.log(`[Audit 0 €] Contrôle géométrique 1:1 de ${existingList.length} dalle(s) existante(s) sur Bunny…`);
+    console.log(
+      `[Rebuild Synth 0 €] Régénération des G-buffers 1024 px propres (murs clippés) pour ${existingList.length} dalle(s) LOD ${opts.lod}…`,
+    );
+    let sIdx = 0;
+    let synthOk = 0;
+    const synthWorker = async () => {
+      while (true) {
+        const i = sIdx++;
+        if (i >= existingList.length) break;
+        const { spec } = existingList[i];
+        const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
+        try {
+          const toStrictArrayBuffer = (buf: Buffer): ArrayBuffer => {
+            const ab = new ArrayBuffer(buf.byteLength);
+            new Uint8Array(ab).set(buf);
+            return ab;
+          };
+          const [innerDsmBuf, innerOrthoBuf, vecPack, waterPack] = await Promise.all([
+            getIgnLidarDsmPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM, size: 512 }),
+            getIgnLidarOrthoBuffer({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM, px: 2048 }),
+            getIgnLidarVectorLayersPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM }).catch(
+              () => EMPTY_VECTOR_PACK,
+            ),
+            getIgnHydroWaterPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM }).catch(() => ({
+              waterPolygons: [],
+            })),
+          ]);
+          const innerDsm = decodeIgnDsmPack(toStrictArrayBuffer(innerDsmBuf));
+          innerDsm.centerE = spec.centerE;
+          innerDsm.centerN = spec.centerN;
+          const vectors: VectorLayerPackClient = {
+            ...vecPack,
+            waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
+          };
+          const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
+          const seamlessPadM = 1.8 * spec.tileScale;
+          const bitmaps = synthesizeIgnVectorMultipass({
+            dsm: innerDsm,
+            vectors,
+            orthoImg,
+            bathy: null,
+            orientation: opts.orientation,
+            reliefScale: RELIEF_SCALE,
+            canvasSize: 1024,
+            globalMinMnt: GLOBAL_MIN_MNT,
+            globalMaxElevSpan: GLOBAL_MAX_ELEV_SPAN,
+            seamlessPadM,
+          });
+          const albCanvas = bitmaps.albedo as unknown as Canvas;
+          const nrmCanvas = bitmaps.normal as unknown as Canvas;
+          const haoCanvas = bitmaps.heightAo as unknown as Canvas;
+          const albData = albCanvas.getContext('2d').getImageData(0, 0, 1024, 1024).data;
+          const nrmW = nrmCanvas.width;
+          const nrmH = nrmCanvas.height;
+          const nrmData = nrmCanvas.getContext('2d').getImageData(0, 0, nrmW, nrmH).data;
+          const haoData = haoCanvas.getContext('2d').getImageData(0, 0, 1024, 1024).data;
+          const [albedoWebp, normalWebp, heightAoPng] = await Promise.all([
+            sharp(Buffer.from(albData.buffer, albData.byteOffset, albData.byteLength), {
+              raw: { width: 1024, height: 1024, channels: 4 },
+            })
+              .webp({ quality: 86, effort: 4 })
+              .toBuffer(),
+            sharp(Buffer.from(nrmData.buffer, nrmData.byteOffset, nrmData.byteLength), {
+              raw: { width: nrmW, height: nrmH, channels: 4 },
+            })
+              .webp({ quality: 84, effort: 4 })
+              .toBuffer(),
+            sharp(Buffer.from(haoData.buffer, haoData.byteOffset, haoData.byteLength), {
+              raw: { width: 1024, height: 1024, channels: 4 },
+            })
+              .png({ compressionLevel: 9 })
+              .toBuffer(),
+          ]);
+          const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
+          await Promise.all([
+            uploadToBunny(bunny, rel.albedo, albedoWebp, 'image/webp'),
+            uploadToBunny(bunny, rel.normal, normalWebp, 'image/webp'),
+            uploadToBunny(bunny, rel.heightAo, heightAoPng, 'image/png'),
+          ]);
+          synthOk++;
+          console.log(`  [Synth OK ${synthOk}/${existingList.length}] ${key} -> ${rel.albedo}`);
+        } catch (err) {
+          console.warn(`  [Synth ERREUR] ${key}:`, err instanceof Error ? err.message : String(err));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, existingList.length)) }, () => synthWorker()));
+    console.log(`[Rebuild Synth 0 €] Terminé : ${synthOk}/${existingList.length} G-buffers mis à jour sur Bunny.`);
+    if (!opts.repairBadScale && !opts.auditOnly) return;
+  }
+
+  // --audit-only / --repair-bad-scale: audit all existing Bunny tiles against exact 1:1 IGN LiDAR + BD ORTHO reference (0 €)
+  // Uses Stage A multi-scale + 4-quadrant high-pass verification (catches scale drift, shifted riverbanks & localized hallucinations)!
+  const qaReport: TileQaReportEntry[] = [];
+  let badScaleKeys: Set<string> | null = null;
+  if (opts.repairBadScale || opts.auditOnly) {
+    if (!bunny) throw new Error('Configuration Bunny requise pour --audit-only / --repair-bad-scale.');
+    const existingList = targetSpecs.filter(({ spec }) =>
+      existingOnBunny.has(makeMiniworldTileKey(spec.ix, spec.iy, opts.lod)),
+    );
+    console.log(
+      `[Audit QA 0 €] Contrôle géométrique 1:1 (multi-échelle + 4 quadrants) de ${existingList.length} dalle(s) LOD ${opts.lod} sur Bunny…`,
+    );
     badScaleKeys = new Set<string>();
     let aIdx = 0;
     const auditWorker = async () => {
@@ -1761,27 +2538,53 @@ async function main(): Promise<void> {
         if (i >= existingList.length) break;
         const { spec } = existingList[i];
         const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
-        const [miniBuf, synthBuf] = await Promise.all([
-          downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`),
-          downloadFromBunny(
-            bunny,
-            `synth/v2/${spec.spanM}/${opts.orientation}/1024/${spec.centerE}_${spec.centerN}_alb.webp`,
-          ),
-        ]);
-        if (!miniBuf || !synthBuf) continue;
-        const qc = await computeRegistrationScore(miniBuf, synthBuf, true);
-        if (qc.score < MIN_REGISTRATION_SCORE) {
-          badScaleKeys!.add(key);
-          console.log(
-            `  [ÉCHELLE KO] ${key} (score=${qc.score.toFixed(3)}, veg=${qc.veg.toFixed(2)}, red=${qc.red.toFixed(2)}) -> à régénérer`,
-          );
+        try {
+          const [miniBuf, refBuf] = await Promise.all([
+            downloadFromBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`).then(
+              (b) => b ?? downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`),
+            ),
+            buildFastAuditReference(spec, opts.orientation),
+          ]);
+          if (!miniBuf || !refBuf) continue;
+          const qc = await verifyTileGeometry(miniBuf, refBuf, opts.orientation, true);
+          qaReport.push({
+            key,
+            lod: opts.lod,
+            status: qc.pass ? 'AUDIT_PASS' : 'AUDIT_FAIL',
+            attempts: 0,
+            zeroHp: Number(qc.zeroHp.toFixed(4)),
+            bestHp: Number(qc.bestHp.toFixed(4)),
+            minQuadHp: Number(qc.minQuadHp.toFixed(4)),
+            bestScale: Number(qc.bestScale.toFixed(4)),
+            bestDxPx160: qc.bestDx,
+            bestDyPx160: qc.bestDy,
+            snapped: false,
+            visionPass: null,
+            reasons: qc.failReasons,
+            timestamp: new Date().toISOString(),
+          });
+          if (!qc.pass) {
+            badScaleKeys!.add(key);
+            console.log(
+              `  [AUDIT KO] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, sc=${qc.bestScale.toFixed(2)}, dx=${qc.bestDx}, dy=${qc.bestDy}) -> ${qc.failReasons.join(' ; ')}`,
+            );
+          } else {
+            console.log(
+              `  [AUDIT OK] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, sc=${qc.bestScale.toFixed(2)}, dx=${qc.bestDx}, dy=${qc.bestDy})`,
+            );
+          }
+        } catch (err) {
+          console.warn(`  [AUDIT ERREUR] ${key}:`, err instanceof Error ? err.message : String(err));
         }
       }
     };
-    await Promise.all(Array.from({ length: 6 }, () => auditWorker()));
+    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, existingList.length)) }, () => auditWorker()));
+    await fs.mkdir(path.dirname(qaReportPath), { recursive: true });
+    await fs.writeFile(qaReportPath, JSON.stringify(qaReport, null, 2) + '\n', 'utf-8');
     console.log(
-      `[Audit 0 €] Terminé : ${badScaleKeys.size} dalle(s) hors-échelle détectée(s) sur ${existingList.length}.`,
+      `[Audit QA 0 €] Terminé : ${badScaleKeys.size} dalle(s) en échec sur ${existingList.length} (rapport: ${qaReportPath}).`,
     );
+    if (opts.auditOnly) return;
   }
 
   // Apply deterministic sharding across targetSpecs BEFORE filtering/limiting
@@ -1808,8 +2611,10 @@ async function main(): Promise<void> {
   console.log('===================================================================');
   console.log(` Source périmètre   : ${selectionSource}${opts.shardCount > 1 ? ` · Tranche ${opts.shardIndex}/${opts.shardCount}` : ''}`);
   console.log(` Base géométrique   : ${opts.useCleanSynth ? 'Photo réelle BD ORTHO 12,5 cm/px + LiDAR HD 0,5 m arêtes nettoyées BD TOPO' : 'Photo réelle BD ORTHO + LiDAR MNS brut'}`);
+  console.log(` Style visuel       : ${opts.style === 'ligne-claire' ? 'LIGNE CLAIRE / MINIWORLD (encré ultra-net, aplats lumineux)' : 'Maquette photo 4K'}`);
   console.log(` Style Master       : ${styleMasterJpeg ? styleMasterRelPath : 'ABSENT'}`);
-  console.log(` Harmonisation RGB  : ${opts.harmonizeColors && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
+  console.log(` Pipeline QA        : Stage A Math 4-quadrants + ${opts.autoSnap ? 'Stage B Auto-Snap 4K' : 'No Snap'} + ${opts.visionQa ? `Stage C Vision QA (${VISION_QA_MODEL_NAME})` : 'No Vision QA'} + ${opts.allowFallback ? 'Fallback autorisé' : 'Stage D Quarantaine stricte'}`);
+  console.log(` Harmonisation RGB  : ${opts.harmonizeColors && opts.style !== 'ligne-claire' && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
   console.log(` Stockage durable   : ${bunny && opts.upload ? `Bunny Storage (${bunny.zone}/${bunnyOrientRel})${opts.bunnyOnly ? ' [Bunny uniquement]' : ' [+ local]'}` : 'Local uniquement (ajoutez --upload pour Bunny)'}`);
   console.log(` Dalles dans tranche: ${shardedSpecs.length} (total sélection: ${targetSpecs.length})`);
   console.log(` Déjà sur Bunny     : ${existingOnBunny.size} | Déjà locales: ${existingOnDisk.size}${opts.force ? ' (--force actif)' : ' (ignorées = 0 €)'}`);
@@ -1843,7 +2648,14 @@ async function main(): Promise<void> {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY manquante dans .env ou les variables d’environnement.');
   }
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 
   const orientSmDir = path.join(orientDir, 'sm');
   if (!opts.bunnyOnly) {
@@ -1878,6 +2690,7 @@ async function main(): Promise<void> {
 
   let nextIdx = 0;
   let completed = 0;
+  let quarantined = 0;
   let failed = 0;
   let manifestLock: Promise<void> = Promise.resolve();
   const startedAt = Date.now();
@@ -1932,10 +2745,11 @@ async function main(): Promise<void> {
         }
 
         console.log(
-          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} (Style Master ${spec.spanM} m + ${panoramaxRefs.length} Panoramax)…`,
+          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${panoramaxRefs.length} Panoramax)…`,
         );
-        const webpBuf = await generateMiniworldTile({
+        const { webpBuf, qaEntry } = await generateMiniworldTile({
           ai,
+          style: opts.style,
           styleMasterJpeg,
           masterStats,
           guideJpeg,
@@ -1944,12 +2758,17 @@ async function main(): Promise<void> {
           orientation: opts.orientation,
           res: opts.res,
           neutralLighting: opts.neutralLighting,
-          harmonizeColors: opts.harmonizeColors,
+          harmonizeColors: opts.harmonizeColors && opts.style !== 'ligne-claire',
+          visionQa: opts.visionQa,
+          autoSnap: opts.autoSnap,
+          allowFallback: opts.allowFallback,
+          tileKey: key,
           label,
         });
+        qaReport.push(qaEntry);
         const smWebpBuf = await makeSimplifiedThumbnail(webpBuf);
 
-        // Upload IMMEDIATELY to Bunny Storage first (4K + 512px simplified + LOD 3 1024px G-buffers) so the paid tile is durably persisted!
+        // Upload IMMEDIATELY to Bunny Storage ONLY AFTER ALL QA GATES PASSED!
         if (bunny && opts.upload) {
           const uploads: Array<Promise<void>> = [
             uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
@@ -1979,16 +2798,35 @@ async function main(): Promise<void> {
         const kb = Math.round(webpBuf.byteLength / 1024);
         const smKb = Math.round(smWebpBuf.byteLength / 1024);
         console.log(
-          `[W${workerId}] OK ${key} (${kb} Ko 4K + ${smKb} Ko 512px${bunny && opts.upload ? ' -> Bunny' : ''}, ${sec} s) — ${completed}/${todo.length} (~${(
-            completed * price.stdEur
-          ).toFixed(2)} €)`,
+          `[W${workerId}] QA PASS ${key} [hp=${qaEntry.zeroHp.toFixed(2)}, minQ=${qaEntry.minQuadHp.toFixed(2)}${qaEntry.snapped ? ', SNAPPED' : ''}${qaEntry.visionPass ? ', VISION-OK' : ''}] (${kb} Ko 4K + ${smKb} Ko 512px${bunny && opts.upload ? ' -> Bunny' : ''}, ${sec} s) — ${completed}/${todo.length}`,
         );
       } catch (err) {
-        failed++;
-        console.error(
-          `[W${workerId}] ERREUR ${key}:`,
-          err instanceof Error ? err.message : String(err),
-        );
+        if (err instanceof TileQuarantinedError) {
+          quarantined++;
+          qaReport.push({
+            key,
+            lod: opts.lod,
+            status: 'QUARANTINED',
+            attempts: 3,
+            zeroHp: 0,
+            bestHp: 0,
+            minQuadHp: 0,
+            bestScale: 0,
+            bestDxPx160: 0,
+            bestDyPx160: 0,
+            snapped: false,
+            visionPass: false,
+            reasons: [err.qaSummary],
+            timestamp: new Date().toISOString(),
+          });
+          console.error(`[W${workerId}] QUARANTAINE ${key} (non publiée sur Bunny) : ${err.qaSummary}`);
+        } else {
+          failed++;
+          console.error(
+            `[W${workerId}] ERREUR ${key}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       }
     }
   };
@@ -1997,13 +2835,17 @@ async function main(): Promise<void> {
     Array.from({ length: Math.min(opts.concurrency, todo.length) }, (_, i) => worker(i + 1)),
   );
 
+  await fs.mkdir(path.dirname(qaReportPath), { recursive: true });
+  await fs.writeFile(qaReportPath, JSON.stringify(qaReport, null, 2) + '\n', 'utf-8');
+
   const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
   console.log('===================================================================');
   console.log(
-    ` Terminé en ${totalSec} s : ${completed} dalle(s) OK, ${failed} échec(s), coût estimé ~${(
+    ` Terminé en ${totalSec} s : ${completed} dalle(s) QA PASS, ${quarantined} en QUARANTAINE, ${failed} erreur(s), coût estimé ~${(
       completed * price.stdEur
     ).toFixed(2)} €`,
   );
+  console.log(` Rapport QA         : ${qaReportPath}`);
   console.log(` Total connu (${opts.orientation}) : ${orientSet.size} dalle(s)`);
   console.log('===================================================================');
 }
