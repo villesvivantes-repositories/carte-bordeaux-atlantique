@@ -68,6 +68,7 @@ import {
   enumerateLodTilesInBounds,
   EXPLORER_PLACES,
   fetchMiniworldManifest,
+  fetchPrebakedHeightAoBlob,
   fetchPrebakedSynthTile,
   fetchTidesJson,
   fetchTileBathyBuffer,
@@ -316,8 +317,9 @@ interface WebGlTileEntry {
 interface TileUploadItem {
   spec: PyramidTileSpec;
   px: number;
-  /** Null for zero-G-buffer direct Miniworld mounts (uses shared 1x1 dummy G-buffer + exact analytical diamond clip!) */
+  /** Null for Miniworld-only mounts (uses shared 1x1 dummy normal + optional heightAoBitmap for exact 3D clip & water mask!) */
   bitmaps: MultipassOrientationBitmaps | null;
+  heightAoBitmap?: ImageBitmap | null;
   offsetU: number;
   offsetV: number;
   depthFwd: number;
@@ -1056,6 +1058,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     lg: new Map(),
     hd: new Map(),
   });
+  const miniworldHaoCacheRef = useRef<Map<string, ImageBitmap>>(new Map());
+  const miniworldHaoInFlightRef = useRef<Map<string, Promise<ImageBitmap | null>>>(new Map());
   const miniworldInFlightRef = useRef<Map<string, Promise<ImageBitmap | HTMLImageElement | null>>>(new Map());
   const miniworldHdSlotsRef = useRef<{ active: number; waiters: Array<() => void> }>({
     active: 0,
@@ -1443,32 +1447,35 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const isWebGL2 = caps?.isWebGL2 ?? true;
       const maxAniso = Math.min(8, caps?.getMaxAnisotropy?.() ?? 4);
       const hasDirectMiniworld = Boolean(item.miniworldBitmap && item.miniworldTier);
-      const hasGbuffer = item.bitmaps !== null;
+      const hasFullGbuffer = item.bitmaps !== null;
+      const hasHaoMask = hasFullGbuffer || Boolean(item.heightAoBitmap);
       const albSource = hasDirectMiniworld
         ? item.miniworldBitmap!
         : item.bitmaps?.albedo ?? getDummyAlbedoPlaceholder();
       // Only generate GPU mipmaps on high-res lg/hd (2K/4K) textures; sm/md (512/1024) render razor-sharp with LinearFilter & 0 driver stall!
       const needMips = hasDirectMiniworld && (item.miniworldTier === 'lg' || item.miniworldTier === 'hd');
       const tAlb = makePassTexture(albSource, needMips, needMips ? maxAniso : 1, isWebGL2);
-      const tNrm = hasGbuffer
+      const tNrm = hasFullGbuffer
         ? makePassTexture(item.bitmaps!.normal, false, 1, isWebGL2)
         : getSharedDummyNormalTexture();
-      const tHao = hasGbuffer
-        ? makePassTexture(item.bitmaps!.heightAo, false, 1, isWebGL2)
+      const haoSource = hasFullGbuffer ? item.bitmaps!.heightAo : item.heightAoBitmap;
+      const tHao = haoSource
+        ? makePassTexture(haoSource, false, 1, isWebGL2)
         : getSharedDummyHaoTexture();
+      const haoSz = haoSource && 'width' in haoSource && haoSource.width > 0 ? haoSource.width : 1024;
       const sz =
         'width' in albSource && albSource.width > 0
           ? albSource.width
           : hasDirectMiniworld && item.miniworldTier
             ? MINIWORLD_TIER_PX[item.miniworldTier]
             : item.px || 1024;
-      const { material, uniforms } = createMultipassPainterlyMaterial(tAlb, tNrm, tHao, sz);
+      const { material, uniforms } = createMultipassPainterlyMaterial(tAlb, tNrm, tHao, hasHaoMask ? haoSz : sz);
       if (hasDirectMiniworld) {
         uniforms.uIsMiniworld.value = 1.0;
         const h = 'height' in albSource && albSource.height > 0 ? albSource.height : sz;
         uniforms.uAlbedoTexelSize.value.set(1 / Math.max(1, sz), 1 / Math.max(1, h));
       }
-      uniforms.uHasGbuffer.value = hasGbuffer ? 1.0 : 0.0;
+      uniforms.uHasGbuffer.value = hasHaoMask ? 1.0 : 0.0;
       uniforms.uViewportAspect.value = aspect;
       uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
       uniforms.uZoom.value = zoomRef.current;
@@ -1484,6 +1491,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
       const mesh = new THREE.Mesh(quadGeo, material);
       mesh.frustumCulled = false;
+      const ownedTextures: THREE.Texture[] = hasFullGbuffer
+        ? [tAlb, tNrm, tHao]
+        : item.heightAoBitmap
+          ? [tAlb, tHao]
+          : [tAlb];
       return {
         tileId: item.spec.id,
         lod: item.spec.lod,
@@ -1497,13 +1509,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         offsetV: item.offsetV,
         depthFwd: item.depthFwd,
         isMiniworld: hasDirectMiniworld,
-        hasGbuffer,
+        hasGbuffer: hasHaoMask,
         miniworldTier: hasDirectMiniworld ? item.miniworldTier! : 'none',
         mesh,
         material,
         uniforms,
         // Never include shared singleton dummy textures in per-entry disposal list!
-        textures: hasGbuffer ? [tAlb, tNrm, tHao] : [tAlb],
+        textures: ownedTextures,
       };
     },
     [],
@@ -2570,12 +2582,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
     const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3 & 4. Desired LOD 3 (256 m ultra-sharp) + LOD 2 (512 m — skipping parents already 100% covered by 4 LOD 3 children!)
+    // 3 & 4. Homogeneous LOD 2 (512 m) production grid by default — experimental partial LOD 3 patch opt-in via ?lod3=1
+    // (prevents mixed-style LOD 3 tiles from slicing across monuments like Basilique Saint-Michel & Porte de Bourgogne!)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
     const availMiniworld = miniworldManifestRef.current.get(orient);
     const hasMiniworldKey = (t: PyramidTileSpec) =>
       Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, t.lod === 3 ? 3 : 2)));
-    const wantLod3 = z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
+    const enableLod3Overlay =
+      typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lod3') === '1';
+    const wantLod3 = enableLod3Overlay && z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
     const isLod2CoveredByLod3 = (ix2: number, iy2: number): boolean => {
       if (!wantLod3 || !availMiniworld) return false;
       return (
@@ -2773,7 +2788,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             const tierAvail = getMiniworldTierAvail(orient, tileKey);
             const tileRev = getMiniworldTileRevision(orient, tileKey);
 
-            // 1. Check RAM caches (highest available >= targetTier, or instant lower tier)
+            // 1. Check RAM caches (highest available >= targetTier, or instant lower tier) + lightweight hao-only mask
             let directBmp: ImageBitmap | HTMLImageElement | null = null;
             let directTier: MiniworldTextureTier | undefined;
             for (const t of ['hd', 'lg', 'md', 'sm'] as const) {
@@ -2785,8 +2800,50 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
               }
             }
 
-            // 2. If not in RAM, load fastest crisp tier immediately (sm 512 or md 1024 if on CDN; never block Wave 1 on 4K!)
-            if (!directBmp) {
+            const haoCacheKey = `${spec.id}|${orient}|${px0}`;
+            const loadHaoOnly = async (): Promise<ImageBitmap | null> => {
+              const ramHao = miniworldHaoCacheRef.current.get(haoCacheKey);
+              if (ramHao) return ramHao;
+              let inflight = miniworldHaoInFlightRef.current.get(haoCacheKey);
+              if (!inflight) {
+                inflight = fetchPrebakedHeightAoBlob(spec, orient, px0, streamAbort.signal)
+                  .then(async (blob) => {
+                    if (!blob || typeof createImageBitmap !== 'function') return null;
+                    const bmp = await createImageBitmap(blob, {
+                      imageOrientation: 'flipY',
+                      premultiplyAlpha: 'none',
+                    });
+                    if (miniworldHaoCacheRef.current.size >= 160) {
+                      const activeImgs = new Set<unknown>();
+                      for (const te of tileEntriesRef.current) {
+                        for (const tex of te.textures) {
+                          if (tex.image) activeImgs.add(tex.image);
+                        }
+                      }
+                      for (const [k, oldBmp] of miniworldHaoCacheRef.current) {
+                        if (miniworldHaoCacheRef.current.size < 140) break;
+                        if (activeImgs.has(oldBmp)) continue;
+                        miniworldHaoCacheRef.current.delete(k);
+                        oldBmp.close();
+                      }
+                    }
+                    miniworldHaoCacheRef.current.set(haoCacheKey, bmp);
+                    return bmp;
+                  })
+                  .catch(() => null)
+                  .finally(() => {
+                    miniworldHaoInFlightRef.current.delete(haoCacheKey);
+                  });
+                miniworldHaoInFlightRef.current.set(haoCacheKey, inflight);
+              }
+              return inflight;
+            };
+
+            // 2. Fetch Miniworld albedo + lightweight hao.png mask IN PARALLEL (zero nrm.webp, zero alb.webp, zero 502 fallback!)
+            let albedoPromise: Promise<ImageBitmap | HTMLImageElement | null>;
+            if (directBmp) {
+              albedoPromise = Promise.resolve(directBmp);
+            } else {
               const quickTier: MiniworldTextureTier =
                 targetTier === 'sm'
                   ? 'sm'
@@ -2795,6 +2852,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                     : tierAvail.hasSm
                       ? 'sm'
                       : targetTier;
+              directTier = quickTier;
               const cMap = miniworldTierCachesRef.current[quickTier];
               const cKey = `${orient}|${quickTier}|${tileKey}`;
               let pending = miniworldInFlightRef.current.get(cKey);
@@ -2817,9 +2875,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                   });
                 miniworldInFlightRef.current.set(cKey, pending);
               }
-              directBmp = await pending;
-              directTier = quickTier;
+              albedoPromise = pending;
             }
+
+            const [resolvedBmp, haoBmp] = await Promise.all([albedoPromise, loadHaoOnly()]);
+            directBmp = resolvedBmp;
 
             if (directBmp && directTier) {
               if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
@@ -2828,6 +2888,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 spec,
                 px: MINIWORLD_TIER_PX[directTier],
                 bitmaps: null,
+                heightAoBitmap: haoBmp,
                 offsetU: off.u,
                 offsetV: off.v,
                 depthFwd: off.depthFwd,

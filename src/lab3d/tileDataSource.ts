@@ -710,7 +710,61 @@ export async function fetchPrebakedSynthTile(
   return { albedo, normal, heightAo };
 }
 
+/**
+ * Lightweight heightAo-only fetcher for Miniworld tiles (skips alb.webp AND nrm.webp completely!).
+ * Supplies the exact 3D MNT-projected diamond clip (G channel) and IGN Garonne/water polygon mask (B channel)
+ * so Miniworld tiles have pixel-exact LOD2<->LOD3 joins and 100% homogeneous river water with 0 slow-API fallbacks.
+ */
+export async function fetchPrebakedHeightAoBlob(
+  spec: Pick<PyramidTileSpec, 'spanM' | 'centerE' | 'centerN'>,
+  orient: string,
+  px: number,
+  signal?: AbortSignal,
+): Promise<Blob | null> {
+  const cacheKey = `hao_only_${SYNTH_CDN_VERSION}_${spec.spanM}_${orient}_${px}_${spec.centerE}_${spec.centerN}`;
+  try {
+    const cached = await idbGetTile<Blob>(cacheKey);
+    if (cached instanceof Blob && cached.size > 128) return cached;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+  }
+
+  const { cdn } = getFastCdnBase();
+  if (!cdn) return null;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const rel = buildPrebakedSynthRelPaths(spec.spanM, orient, px, spec.centerE, spec.centerN);
+  const haoUrl = `${cdn}/${rel.heightAo}`;
+  if (isCdnUrlKnownMissing(haoUrl)) return null;
+
+  try {
+    const r = await fetchWithRetry(haoUrl, signal, 1);
+    if (!r.ok) {
+      if (r.status === 404) markCdnUrlMissing(haoUrl);
+      return null;
+    }
+    const blob = await r.blob();
+    if (blob.size <= 128) return null;
+    void idbPutTile(cacheKey, blob);
+    return blob;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return null;
+  }
+}
+
 export const MINIWORLD_CDN_VERSION = 'v1';
+
+/** Returns 'miniworld-tiles/staging/v1' when ?tiles=staging is active, else production 'miniworld-tiles/v1'. */
+export function getMiniworldPathPrefix(): string {
+  if (typeof window !== 'undefined') {
+    const channel = new URLSearchParams(window.location.search).get('tiles');
+    if (channel === 'staging') {
+      return `miniworld-tiles/staging/${MINIWORLD_CDN_VERSION}`;
+    }
+  }
+  return `miniworld-tiles/${MINIWORLD_CDN_VERSION}`;
+}
 
 export interface MiniworldManifest {
   version: string;
@@ -724,6 +778,8 @@ export interface MiniworldManifest {
   large?: Partial<Record<string, string[]>>;
   /** Optional per-tile revision map (orient -> tileKey -> etag/mtime) so updating 1 tile never busts other tiles! */
   revisions?: Partial<Record<string, Record<string, string>>>;
+  /** Optional per-tile style tag (orient -> tileKey -> 'photo' | 'ligne-claire'); non-'photo' tiles are rejected in prod! */
+  styles?: Partial<Record<string, Record<string, string>>>;
 }
 
 export function makeMiniworldTileKey(ix: number, iy: number, lod: 2 | 3 = 2): string {
@@ -756,23 +812,43 @@ export interface MiniworldManifestLoaded {
   revision: string;
 }
 
-const MANIFEST_LS_KEY = 'mw_manifest_swr_v2';
+function getManifestLsKey(): string {
+  return `mw_manifest_swr_v2_${getMiniworldPathPrefix()}`;
+}
 
 function parseManifestJsonInto(
   json: Partial<MiniworldManifest>,
   target: MiniworldManifestLoaded,
 ): void {
+  const rejectedByOrient = new Map<string, Set<string>>();
+  if (json.styles && typeof json.styles === 'object') {
+    for (const [orient, styleMap] of Object.entries(json.styles)) {
+      if (!styleMap || typeof styleMap !== 'object') continue;
+      for (const [key, st] of Object.entries(styleMap)) {
+        if (typeof st === 'string' && st !== 'photo') {
+          let rej = rejectedByOrient.get(orient);
+          if (!rej) {
+            rej = new Set<string>();
+            rejectedByOrient.set(orient, rej);
+          }
+          rej.add(key);
+        }
+      }
+    }
+  }
+
   const mergeKeyMap = (src: Partial<Record<string, string[]>> | undefined, dest: Map<string, Set<string>>) => {
     if (!src || typeof src !== 'object') return;
     for (const [orient, list] of Object.entries(src)) {
       if (!Array.isArray(list)) continue;
+      const rej = rejectedByOrient.get(orient);
       let set = dest.get(orient);
       if (!set) {
         set = new Set<string>();
         dest.set(orient, set);
       }
       for (const key of list) {
-        if (typeof key === 'string' && key.length > 0) set.add(key);
+        if (typeof key === 'string' && key.length > 0 && !rej?.has(key)) set.add(key);
       }
     }
   };
@@ -834,7 +910,7 @@ function persistManifestToLocalStorage(loaded: MiniworldManifestLoaded): void {
       large: toRec(loaded.largeByOrient),
       revisions: revRec,
     };
-    window.localStorage.setItem(MANIFEST_LS_KEY, JSON.stringify(payload));
+    window.localStorage.setItem(getManifestLsKey(), JSON.stringify(payload));
   } catch {
     // Ignore storage quota errors
   }
@@ -844,7 +920,7 @@ function persistManifestToLocalStorage(loaded: MiniworldManifestLoaded): void {
 export function getCachedMiniworldManifestSync(): MiniworldManifestLoaded | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
-    const raw = window.localStorage.getItem(MANIFEST_LS_KEY);
+    const raw = window.localStorage.getItem(getManifestLsKey());
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<MiniworldManifest>;
     if (!parsed || !parsed.orientations) return null;
@@ -874,14 +950,14 @@ export function chooseOptimalMiniworldTier(params: {
   const { tileScale, zoom, viewportHeight, dpr, hasSmFile, hasMdFile, hasLgFile, isCompactMobile } = params;
   const physicalPx = tileScale * zoom * Math.max(320, viewportHeight) * Math.min(2, Math.max(1, dpr));
 
-  // <= 660 physical px: 512px sm/ tile (~100 KB) is already near 1:1 native sharpness!
-  if (physicalPx <= 660 && hasSmFile) return 'sm';
+  // <= 640 physical px: 512px sm/ tile (~100 KB) is already near 1:1 native sharpness!
+  if (physicalPx <= 640 && hasSmFile) return 'sm';
 
-  // 660..1380 physical px: ideal tier is 1024px md/ (~220 KB when pre-baked on CDN).
-  // Before md/ is published on CDN, keep lightweight sm/ up to 1350 physical px to avoid downloading 4 MB 4K tiles during casual zoom!
-  if (physicalPx <= 1380) {
+  // 640..1340 physical px: ideal tier is 1024px md/ (~220 KB when published on CDN).
+  // Before md/ is published, keep sm/ up to 1050 physical px (city-wide zoom), then promote to md (1024px) in close-up so landmarks stay razor-sharp!
+  if (physicalPx <= 1340) {
     if (hasMdFile) return 'md';
-    if (physicalPx <= 1350 && hasSmFile) return 'sm';
+    if (physicalPx <= 1050 && hasSmFile) return 'sm';
     return 'md';
   }
 
@@ -903,12 +979,13 @@ export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded>
   const { cdn, hasApiFallback } = getFastCdnBase();
   // 60s bucket in both dev & prod keeps CDN edge cache warm while surfacing newly baked tiles within 1 min
   const bust = `?t=${Math.floor(Date.now() / 60_000)}`;
+  const prefix = getMiniworldPathPrefix();
   const urls: string[] = [];
   if (cdn) {
-    urls.push(`${cdn}/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
+    urls.push(`${cdn}/${prefix}/manifest.json${bust}`);
   }
   if (hasApiFallback || urls.length === 0) {
-    urls.push(`/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
+    urls.push(`/${prefix}/manifest.json${bust}`);
   }
 
   await Promise.all(
@@ -975,7 +1052,8 @@ export async function loadMiniworldAlbedoBitmap(
 
   // Per-tile revision (or stable 'v1' when manifest has no per-tile revision -> zero mass invalidation!)
   const rev = tileRevision && tileRevision !== '0' ? tileRevision : 'v1';
-  const idbKey = `mw2_${MINIWORLD_CDN_VERSION}_${orient}_${tier}_${tileKey}`;
+  const prefix = getMiniworldPathPrefix();
+  const idbKey = `mw2_${prefix}_${orient}_${tier}_${tileKey}`;
   const targetPx = MINIWORLD_TIER_PX[tier];
 
   const decodeMiniworldBlob = async (
@@ -1006,8 +1084,8 @@ export async function loadMiniworldAlbedoBitmap(
     const out: Array<{ url: string; sourceTier: MiniworldTextureTier }> = [];
     const pushTier = (subDir: string | null, sTier: MiniworldTextureTier) => {
       const rel = subDir
-        ? `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${subDir}/${tileKey}.webp`
-        : `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
+        ? `${prefix}/${orient}/${subDir}/${tileKey}.webp`
+        : `${prefix}/${orient}/${tileKey}.webp`;
       if (cdn) out.push({ url: `${cdn}/${rel}${q}`, sourceTier: sTier });
       if (hasApiFallback || !cdn) out.push({ url: `/${rel}${q}`, sourceTier: sTier });
     };

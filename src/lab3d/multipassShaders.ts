@@ -618,13 +618,15 @@ export function createMultipassPainterlyMaterial(
 
         // =========================================================================
         // FAST PATH: Dedicated Miniworld Maquette Fragment Branch (~1-5 tex taps)
-        // Bypasses 100% of unused IGN normal/edge detection, bathymetry, painterly
-        // fBm harmonization, and 62-tap shadow raymarching for locked 60 FPS!
+        // Uses exact 3D MNT diamond clip (mwHao.g) + seamless world-continuous
+        // Garonne water unification (mwHao.b) while bypassing 100% of unused
+        // IGN normals, outlines, painterly fBm, and 62-tap shadow raymarching!
         // =========================================================================
         if (uIsMiniworld > 0.5 && uDaMode < 2.5) {
           float mwHeight = 0.0;
+          vec3 mwHao = vec3(0.0, 1.0, 0.0);
           if (uHasGbuffer > 0.5) {
-            vec3 mwHao = texture2D(uHeightAoMap, mapUv).rgb;
+            mwHao = texture2D(uHeightAoMap, mapUv).rgb;
             if (mwHao.g <= (uTransparentBg > 0.5 ? 0.66 : 0.14)) {
               if (uTransparentBg > 0.5) discard;
               gl_FragColor = vec4(paperBg, 1.0);
@@ -636,7 +638,6 @@ export function createMultipassPainterlyMaterial(
             if (uIsPlan > 0.5) {
               if (d.x > 0.4708 || d.y > 0.4708) discard;
             } else {
-              // Exact 1:1 canonical opaque isometric diamond (rx = 0.475 + 0.0025 seamless overlap, ry = rx * sin(35.264°))
               float rx = 0.4775;
               float ry = rx * 0.57735027;
               if (d.x / rx + d.y / ry > 1.0) discard;
@@ -653,6 +654,81 @@ export function createMultipassPainterlyMaterial(
             vec3 a4 = texture2D(uAlbedoMap, clamp(mapUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
             vec3 detail = clamp(mwAlb - (a1 + a2 + a3 + a4) * 0.25, vec3(-0.08), vec3(0.08));
             mwAlb = clamp(mwAlb + detail * (0.28 * mwZoomT), 0.0, 1.0);
+          }
+
+          // World-continuous homogeneous Garonne/Estuaire water unification (0 extra taps on land/buildings!)
+          // Eliminates 100% of tile squares, 1px diagonal hairlines, hallucinated AI piers in river, and cut AI water shadows
+          // by using the exact IGN BD TOPO water mask (mwHao.b) + real 8-step LiDAR cast shadows (mwHao.r) from bridges & quays!
+          if (uHasGbuffer > 0.5 && mwHeight <= 0.16) {
+            // Un-blend bilinear 1px diamond border fade (where g in [0.66..0.96] mixes water b=12 with outside b=0) -> 0 hairlines!
+            float bUnblended = mwHao.g < 0.96 ? (mwHao.b / max(0.66, mwHao.g)) : mwHao.b;
+            float bByte = bUnblended * 255.0;
+            if (bByte >= 6.5 && bByte <= 15.8) {
+              // 4-neighbor guard against 1-texel Canvas2D AA fringes next to quay walls (128) or trees (255).
+              // Neighbors outside the tile diamond (g <= 0.66) are treated as valid water so 0 diagonal 1px hairlines appear!
+              vec2 hOff = uTexelSize * 1.15;
+              vec3 nR = texture2D(uHeightAoMap, clamp(mapUv + vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nL = texture2D(uHeightAoMap, clamp(mapUv - vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nU = texture2D(uHeightAoMap, clamp(mapUv + vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nD = texture2D(uHeightAoMap, clamp(mapUv - vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
+              float bR = nR.g > 0.66 ? nR.b : mwHao.b;
+              float bL = nL.g > 0.66 ? nL.b : mwHao.b;
+              float bU = nU.g > 0.66 ? nU.b : mwHao.b;
+              float bD = nD.g > 0.66 ? nD.b : mwHao.b;
+              float maxNb = max(max(bR, bL), max(bU, bD));
+              if (maxNb <= 0.46) {
+                float wHits =
+                  step(6.5, bR * 255.0) * step(bR * 255.0, 15.8) +
+                  step(6.5, bL * 255.0) * step(bL * 255.0, 15.8) +
+                  step(6.5, bU * 255.0) * step(bU * 255.0, 15.8) +
+                  step(6.5, bD * 255.0) * step(bD * 255.0, 15.8);
+                if (wHits >= 2.0) {
+                  float riverFlow = noise2(mosaicUv * 18.0 + vec2(1.7, -2.3)) * 0.65 +
+                                    noise2(mosaicUv * 42.0 + vec2(-3.1, 2.6)) * 0.35;
+                  float siltFine = noise2(mosaicUv * 110.0) - 0.5;
+                  if (bByte >= 11.2) {
+                    // Unified golden-ochre Bordeaux Garonne sediment in world-continuous mosaicUv (ZERO tile seams!)
+                    vec3 garonneCol = mix(vec3(0.58, 0.47, 0.33), vec3(0.65, 0.54, 0.38), riverFlow);
+                    garonneCol += vec3(0.016, 0.013, 0.008) * siltFine;
+
+                    // Fast 8-step physical LiDAR cast shadow on water (real Pont de Pierre & riverbank trees/quays ONLY!)
+                    float wOcc = 0.0;
+                    if (uShadowStrength > 0.05) {
+                      float slopeW = max(0.35, uHeightRaySlope);
+                      float maxDistW = min(0.045, 0.55 / slopeW);
+                      float stepW = maxDistW / 8.0;
+                      for (int k = 1; k <= 8; k++) {
+                        float dUv = stepW * (float(k) + 0.25);
+                        vec2 sUv = mapUv + uSunDir2D * dUv;
+                        if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
+                        vec3 sH = texture2D(uHeightAoMap, sUv).rgb;
+                        if (sH.g <= 0.66) break;
+                        float rayH = mwHeight + dUv * slopeW;
+                        float diff = sH.r - rayH;
+                        if (diff > 0.012) {
+                          float edgeFade = smoothstep(maxDistW, maxDistW * 0.45, dUv);
+                          wOcc = max(wOcc, smoothstep(0.012, 0.045, diff) * edgeFade);
+                          if (wOcc > 0.95) break;
+                        }
+                      }
+                    }
+                    vec3 shCol = garonneCol * vec3(0.46, 0.50, 0.58);
+                    vec3 unifiedWater = mix(garonneCol, shCol, wOcc * clamp(uShadowStrength * 0.78, 0.0, 0.78));
+
+                    // Keep ONLY pure bright-white riverboat hulls/wakes (never beige/grey hallucinated piers!)
+                    float minC = min(mwAlb.r, min(mwAlb.g, mwAlb.b));
+                    float maxC = max(mwAlb.r, max(mwAlb.g, mwAlb.b));
+                    float isPureWhiteBoat = smoothstep(0.84, 0.93, minC) * (1.0 - smoothstep(0.04, 0.12, maxC - minC));
+
+                    float edgeSoft = smoothstep(1.5, 3.5, wHits);
+                    mwAlb = mix(mwAlb, unifiedWater, edgeSoft * (1.0 - isPureWhiteBoat * 0.85));
+                  } else {
+                    // Clear inland lake / pond: gentle continuous tonal flow
+                    mwAlb *= 0.96 + 0.08 * riverFlow;
+                  }
+                }
+              }
+            }
           }
 
           vec3 sunDirN = normalize(uSunDir);

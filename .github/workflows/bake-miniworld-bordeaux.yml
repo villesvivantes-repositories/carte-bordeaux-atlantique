@@ -6,9 +6,11 @@ on:
       mode:
         description: 'Mode de génération'
         required: true
-        default: 'restaurer-7-dalles-photo'
+        default: 'reconstruire-manifeste'
         type: choice
         options:
+          - reconstruire-manifeste
+          - auditer-dalles-lod2
           - restaurer-7-dalles-photo
           - verifier-et-reparer-lod3
           - etendre-12-dalles-lod3-et-reparer
@@ -18,16 +20,13 @@ on:
           - bordeaux-complet-4k
           - reparer-echelle-dalles
           - pilote-4-dalles
-          - style-ligne-claire-pilote-lod3
-          - reconstruire-manifeste
       style:
-        description: 'Style visuel (photo = maquette photo 4K recommandée ; ligne-claire = BD encrée)'
+        description: 'Style visuel validé (photo uniquement en production)'
         required: true
         default: 'photo'
         type: choice
         options:
           - photo
-          - ligne-claire
       orientation:
         description: 'Orientation isométrique'
         required: true
@@ -132,8 +131,8 @@ jobs:
           --upload
           --bunny-only
 
-  ligne-claire-pilot-lod3:
-    if: ${{ inputs.mode == 'style-ligne-claire-pilote-lod3' }}
+  audit-lod2:
+    if: ${{ inputs.mode == 'auditer-dalles-lod2' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -142,23 +141,23 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Régénérer les 4 dalles pilotes LOD 3 en style Ligne Claire / Miniworld ultra-net (~0,30 €, QA 4 étapes)
+      - name: Auditer géométriquement toutes les dalles LOD 2 sur Bunny (0 € IA)
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
         run: >
           npm run bake:miniworld:bordeaux --
-          --lod=3
-          --pilot
-          --style=ligne-claire
-          --res=4K
+          --lod=2
           --orientation=${{ inputs.orientation }}
-          --concurrency=2
-          --force
-          --upload
-          --bunny-only
+          --audit-only
+      - name: Publier le rapport QA JSON en artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-audit-lod2-${{ inputs.orientation }}
+          path: miniworld-work/qa-report-*.json
+          if-no-files-found: warn
 
   bake-miniworld:
     if: >-
@@ -301,8 +300,8 @@ jobs:
           --bunny-only
 
   rebuild-manifest:
-    if: ${{ always() && !cancelled() }}
-    needs: [restore-7-photo-tiles, verify-and-repair-lod3, ligne-claire-pilot-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
+    if: ${{ always() && !cancelled() && inputs.mode != 'auditer-dalles-lod2' }}
+    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
