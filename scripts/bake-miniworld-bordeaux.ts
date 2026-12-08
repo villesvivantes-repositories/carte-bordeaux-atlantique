@@ -698,8 +698,9 @@ async function auditFineScaleAndDarkVoids512(
     cc2 += cc * cc;
     rc2 += rc * rc;
 
-    // Flag pitch-black hallucinated voids/tunnels painted over bright/medium flat IGN guide surfaces
-    if (cL[p] < 28 && rL[p] > 68) {
+    // Flag truly pitch-black hallucinated voids/tunnels painted over bright IGN guide surfaces
+    // (tight threshold cL < 20 & rL > 76 avoids false positives on deep 15h30 building shadows or dark canal water)
+    if (cL[p] < 20 && rL[p] > 76) {
       darkFlags[p] = 1;
     }
   }
@@ -851,8 +852,8 @@ async function verifyTileGeometry(
       `immeubles surdimensionnés / granularité trop grossière (scaleRatio=${fineAudit.scaleRatio512.toFixed(2)} < 0.66)`,
     );
   }
-  if (fineAudit.maxDarkBlobPx >= 110) {
-    failReasons.push(`tunnel/fosse noire halluciné sur voirie claire (${fineAudit.maxDarkBlobPx} px >= 110)`);
+  if (fineAudit.maxDarkBlobPx >= 260) {
+    failReasons.push(`tunnel/fosse noire halluciné sur voirie claire (${fineAudit.maxDarkBlobPx} px >= 260)`);
   }
 
   return {
@@ -931,16 +932,34 @@ async function snapTileToGuide4K(
   const cropW = Math.max(Math.round(targetPx * 0.94), Math.min(Math.round(targetPx * 1.06), Math.round(targetPx * best.scale)));
   const cropH = cropW;
 
-  const pad = Math.max(Math.abs(dx4K), Math.abs(dy4K), Math.ceil(Math.abs(cropW - targetPx) * 0.5)) + 8;
-  const paddedW = targetPx + pad * 2;
-  const left = Math.max(0, Math.min(paddedW - cropW, Math.round(pad + targetPx * 0.5 + dx4K - cropW * 0.5)));
-  const top = Math.max(0, Math.min(paddedW - cropH, Math.round(pad + targetPx * 0.5 + dy4K - cropH * 0.5)));
+  const pad = Math.max(Math.abs(dx4K), Math.abs(dy4K), Math.ceil(Math.abs(cropW - targetPx) * 0.5)) + 16;
 
-  const snappedBuf = await sharp(resized.data, {
+  // IMPORTANT: Materialize .extend() BEFORE .extract()! In sharp/libvips, chaining .extend().extract()
+  // in a single pipeline evaluates .extract() on the pre-extended dimensions and throws "bad extract area".
+  const extended = await sharp(resized.data, {
     raw: { width: resized.info.width, height: resized.info.height, channels: resized.info.channels },
   })
     .extend({ top: pad, bottom: pad, left: pad, right: pad, extendWith: 'copy' })
-    .extract({ left, top, width: cropW, height: cropH })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const extW = extended.info.width;
+  const extH = extended.info.height;
+  const safeCropW = Math.max(1, Math.min(extW, cropW));
+  const safeCropH = Math.max(1, Math.min(extH, cropH));
+  const left = Math.max(
+    0,
+    Math.min(extW - safeCropW, Math.round(pad + resized.info.width * 0.5 + dx4K - safeCropW * 0.5)),
+  );
+  const top = Math.max(
+    0,
+    Math.min(extH - safeCropH, Math.round(pad + resized.info.height * 0.5 + dy4K - safeCropH * 0.5)),
+  );
+
+  const snappedBuf = await sharp(extended.data, {
+    raw: { width: extW, height: extH, channels: extended.info.channels },
+  })
+    .extract({ left, top, width: safeCropW, height: safeCropH })
     .resize(targetPx, targetPx, { fit: 'fill', kernel: 'lanczos3' })
     .png()
     .toBuffer();
@@ -3093,6 +3112,9 @@ async function main(): Promise<void> {
   let failed = 0;
   let manifestLock: Promise<void> = Promise.resolve();
   const startedAt = Date.now();
+  const excludedNeighborKeys = new Set<string>(
+    badScaleKeys ? Array.from(badScaleKeys) : opts.force && opts.onlyKeys ? Array.from(opts.onlyKeys) : [],
+  );
 
   const registerTileInManifest = async (key: string): Promise<void> => {
     const prev = manifestLock;
@@ -3147,7 +3169,7 @@ async function main(): Promise<void> {
           bunnyOrientRel,
           orientDir,
           validNeighborKeys: orientSet,
-          excludedKeys: badScaleKeys,
+          excludedKeys: excludedNeighborKeys.size > 0 ? excludedNeighborKeys : null,
         });
 
         if (opts.saveGuides) {
@@ -3217,6 +3239,7 @@ async function main(): Promise<void> {
         }
 
         await registerTileInManifest(key);
+        excludedNeighborKeys.delete(key);
         completed++;
         const sec = ((Date.now() - t0) / 1000).toFixed(1);
         const kb = Math.round(webpBuf.byteLength / 1024);

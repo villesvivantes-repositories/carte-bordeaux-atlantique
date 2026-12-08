@@ -43,6 +43,11 @@ on:
         required: false
         default: false
         type: boolean
+      only_keys:
+        description: 'Optionnel (reparer-echelle-dalles) : clés exactes à réparer séparées par des virgules (ex: lod2_130_77,lod2_132_75)'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   restore-7-photo-tiles:
@@ -283,21 +288,43 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Auditer l'échelle 1:1 (0 €) et réparer uniquement les dalles décalées -> Bunny Storage
+      - name: Auditer l'échelle 1:1 (0 €) et réparer uniquement les dalles ciblées ou décalées -> Bunny Storage
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
-        run: >
-          npm run bake:miniworld:bordeaux --
-          --style=${{ inputs.style }}
-          --res=4K
-          --orientation=${{ inputs.orientation }}
-          --repair-bad-scale
-          --concurrency=2
-          --upload
-          --bunny-only
+          ONLY_KEYS: ${{ inputs.only_keys }}
+        run: |
+          if [ -n "$ONLY_KEYS" ]; then
+            npm run bake:miniworld:bordeaux -- \
+              --lod=2 \
+              --style=${{ inputs.style }} \
+              --res=4K \
+              --orientation=${{ inputs.orientation }} \
+              --only="$ONLY_KEYS" \
+              --force \
+              --concurrency=2 \
+              --upload \
+              --bunny-only
+          else
+            npm run bake:miniworld:bordeaux -- \
+              --lod=2 \
+              --style=${{ inputs.style }} \
+              --res=4K \
+              --orientation=${{ inputs.orientation }} \
+              --repair-bad-scale \
+              --concurrency=2 \
+              --upload \
+              --bunny-only
+          fi
+      - name: Publier le rapport QA JSON en artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-repair-lod2-${{ inputs.orientation }}
+          path: miniworld-work/qa-report-*.json
+          if-no-files-found: warn
 
   rebuild-manifest:
     if: ${{ always() && !cancelled() && inputs.mode != 'auditer-dalles-lod2' }}
