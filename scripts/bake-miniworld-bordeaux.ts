@@ -442,6 +442,7 @@ interface VisionQaResult {
   noInventedStructures: boolean;
   noOversizedBuildings: boolean;
   noInventedTunnels: boolean;
+  noMeltedLidarGeometry: boolean;
   coherentStyleAndSharpness: boolean;
   defectSummary: string;
   skipped?: boolean;
@@ -1036,9 +1037,10 @@ async function verifyTileWithVisionQA(params: {
                 '2. streetsAndRiverAligned: Do major streets, riverbanks, quays, bridges, and green spaces cross the cyan diamond edges at the EXACT same points as LEFT (no bent riverbank, no shifted quay, no extra traffic lanes)?',
                 '3. noInventedStructures: Are there ZERO hallucinated monuments, fake churches/towers/spires, piers in the river, or missing major landmarks compared to LEFT?',
                 '4. noOversizedBuildings: Do individual houses, roofs, and windows match the EXACT miniature architectural granularity of LEFT (REJECT if Gemini merged 3-4 small houses into 1 giant oversized building or drew 2x-3x too large windows/floors)?',
-                '5. noInventedTunnels: Are there ZERO invented highway tunnels, sunken underpasses, black road pits, or altered bridges that do NOT exist in LEFT?',
-                '6. coherentStyleAndSharpness: Is RIGHT sharp, clean warm golden-afternoon Bordeaux architectural maquette style with zero text/borders/glitches?',
-                'Set pass=true ONLY if ALL 6 criteria are true. Minor cleanups of LiDAR wall smears into crisp windows/facades are EXPECTED and GOOD. Reject ANY oversized buildings, invented tunnels, or geometric/riverbank errors.',
+                '5. noInventedTunnels: Are there ZERO invented highway tunnels, sunken road pits, or altered bridges that do NOT exist in LEFT?',
+                '6. noMeltedLidarGeometry: Are ALL building walls, facades, and roof edges crisp, planar, and architecturally clean (REJECT if ANY building shows melted-wax vertical photo smears, curved triangular concrete ramps/waterfalls stretching from a roof down to the street/courtyard, or jagged LiDAR stalagmite spikes)?',
+                '7. coherentStyleAndSharpness: Is RIGHT sharp, clean warm golden-afternoon Bordeaux architectural maquette style with zero text/borders/glitches?',
+                'Set pass=true ONLY if ALL 7 criteria are true. Turning clean flat stone wall planes from LEFT into crisp Bordeaux limestone facades with aligned windows/shutters/cornices is EXPECTED and GOOD. Reject ANY melted LiDAR geometry, oversized buildings, invented tunnels, or riverbank errors.',
               ].join('\n'),
             },
           ],
@@ -1055,6 +1057,7 @@ async function verifyTileWithVisionQA(params: {
               noInventedStructures: { type: Type.BOOLEAN },
               noOversizedBuildings: { type: Type.BOOLEAN },
               noInventedTunnels: { type: Type.BOOLEAN },
+              noMeltedLidarGeometry: { type: Type.BOOLEAN },
               coherentStyleAndSharpness: { type: Type.BOOLEAN },
               defectSummary: { type: Type.STRING },
             },
@@ -1065,6 +1068,7 @@ async function verifyTileWithVisionQA(params: {
               'noInventedStructures',
               'noOversizedBuildings',
               'noInventedTunnels',
+              'noMeltedLidarGeometry',
               'coherentStyleAndSharpness',
               'defectSummary',
             ],
@@ -1082,6 +1086,7 @@ async function verifyTileWithVisionQA(params: {
       Boolean(parsed.noInventedStructures) &&
       Boolean(parsed.noOversizedBuildings) &&
       Boolean(parsed.noInventedTunnels) &&
+      Boolean(parsed.noMeltedLidarGeometry) &&
       Boolean(parsed.coherentStyleAndSharpness);
     return {
       pass: allOk,
@@ -1090,6 +1095,7 @@ async function verifyTileWithVisionQA(params: {
       noInventedStructures: Boolean(parsed.noInventedStructures),
       noOversizedBuildings: Boolean(parsed.noOversizedBuildings),
       noInventedTunnels: Boolean(parsed.noInventedTunnels),
+      noMeltedLidarGeometry: Boolean(parsed.noMeltedLidarGeometry),
       coherentStyleAndSharpness: Boolean(parsed.coherentStyleAndSharpness),
       defectSummary: typeof parsed.defectSummary === 'string' ? parsed.defectSummary.trim() : '',
     };
@@ -1104,6 +1110,7 @@ async function verifyTileWithVisionQA(params: {
       noInventedStructures: true,
       noOversizedBuildings: true,
       noInventedTunnels: true,
+      noMeltedLidarGeometry: true,
       coherentStyleAndSharpness: true,
       defectSummary: '',
       skipped: true,
@@ -1432,41 +1439,100 @@ async function enumerateBordeauxTiles(marginRings: number): Promise<{
 
 interface SharpenMasks {
   bldgMask: Uint8Array;
+  bldgIdGrid: Int32Array;
+  bldgCount: number;
   roadMask: Uint8Array;
+  treeMask: Uint8Array;
+  waterMask: Uint8Array;
 }
 
 /**
- * Rasterizes IGN BD TOPO building footprints and road axes onto the exact LiDAR DSM grid (e.g. 512x512 = 0.5 m/cell)
- * so we can sharpen vertical building walls and flatten street/courtyard LiDAR skirts WITHOUT replacing
- * the real 12.5 cm/px IGN BD ORTHO aerial photography with synthetic cartoon roofs!
+ * Exact non-antialiased scanline rasterizer for polygon footprints (with optional holes via even-odd rule).
+ * Gives every building its exact integer bldgId with zero Canvas2D anti-aliasing bleed!
  */
-function buildBdTopoSharpenMasks(dsm: DecodedDsmPack, vectors: VectorLayerPackClient): SharpenMasks | null {
+function rasterizePolygonId(
+  grid: Int32Array,
+  size: number,
+  halfM: number,
+  scale: number,
+  ring: Array<[number, number]>,
+  holes: Array<Array<[number, number]>> | undefined,
+  id: number,
+): void {
+  const rings: Array<Array<[number, number]>> = [ring, ...(holes ?? [])];
+  let minY = size;
+  let maxY = -1;
+  const polyPts: Array<Array<[number, number]>> = [];
+  for (const r of rings) {
+    if (!r || r.length < 3) continue;
+    const pts: Array<[number, number]> = new Array(r.length);
+    for (let i = 0; i < r.length; i++) {
+      const sx = (r[i][0] + halfM) * scale;
+      const sy = (r[i][1] + halfM) * scale;
+      pts[i] = [sx, sy];
+      if (sy < minY) minY = sy;
+      if (sy > maxY) maxY = sy;
+    }
+    polyPts.push(pts);
+  }
+  if (polyPts.length === 0) return;
+  const yStart = Math.max(0, Math.floor(minY));
+  const yEnd = Math.min(size - 1, Math.ceil(maxY));
+  const xs: number[] = [];
+
+  for (let y = yStart; y <= yEnd; y++) {
+    const py = y + 0.5;
+    xs.length = 0;
+    for (const pts of polyPts) {
+      const n = pts.length;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const [x0, y0] = pts[j];
+        const [x1, y1] = pts[i];
+        if ((y0 > py) !== (y1 > py)) {
+          xs.push(x0 + ((py - y0) * (x1 - x0)) / (y1 - y0));
+        }
+      }
+    }
+    if (xs.length < 2) continue;
+    xs.sort((a, b) => a - b);
+    const rowOff = y * size;
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const x0 = Math.max(0, Math.ceil(xs[k] - 0.5));
+      const x1 = Math.min(size - 1, Math.floor(xs[k + 1] - 0.5));
+      for (let x = x0; x <= x1; x++) {
+        grid[rowOff + x] = id;
+      }
+    }
+  }
+}
+
+/**
+ * Builds crisp architectural masks on the exact LiDAR DSM grid (e.g. 512x512 = 0.5 m/cell):
+ * - Exact per-building ID grid from IGN BD TOPO (zero AA bleed)
+ * - Ortho-based green tree-canopy mask (distinguishes real trees from slanted LiDAR building ramps!)
+ * - Road & water masks (preserves real river bridges while flattening street/courtyard LiDAR skirts)
+ */
+function buildBdTopoSharpenMasks(
+  dsm: DecodedDsmPack,
+  vectors: VectorLayerPackClient,
+  ortho?: DecodedRgbImage,
+): SharpenMasks | null {
   if (!vectors.buildings || vectors.buildings.length === 0) return null;
   const size = dsm.size;
+  const total = size * size;
   const halfM = dsm.spanM * 0.5;
   const scale = size / dsm.spanM;
 
-  const bCanvas = createCanvas(size, size);
-  const bCtx = bCanvas.getContext('2d');
-  bCtx.fillStyle = '#000000';
-  bCtx.fillRect(0, 0, size, size);
-  bCtx.fillStyle = '#ffffff';
+  const bldgIdGrid = new Int32Array(total);
+  let nextId = 0;
   for (const b of vectors.buildings) {
     if (!b.ring || b.ring.length < 3) continue;
-    bCtx.beginPath();
-    for (let i = 0; i < b.ring.length; i++) {
-      const sx = (b.ring[i][0] + halfM) * scale;
-      const sy = (b.ring[i][1] + halfM) * scale;
-      if (i === 0) bCtx.moveTo(sx, sy);
-      else bCtx.lineTo(sx, sy);
-    }
-    bCtx.closePath();
-    bCtx.fill();
+    nextId++;
+    rasterizePolygonId(bldgIdGrid, size, halfM, scale, b.ring, undefined, nextId);
   }
-  const bData = bCtx.getImageData(0, 0, size, size).data;
-  const bldgMask = new Uint8Array(size * size);
-  for (let i = 0; i < size * size; i++) {
-    bldgMask[i] = bData[i * 4] > 127 ? 1 : 0;
+  const bldgMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (bldgIdGrid[i] > 0) bldgMask[i] = 1;
   }
 
   const rCanvas = createCanvas(size, size);
@@ -1489,19 +1555,83 @@ function buildBdTopoSharpenMasks(dsm: DecodedDsmPack, vectors: VectorLayerPackCl
     rCtx.stroke();
   }
   const rData = rCtx.getImageData(0, 0, size, size).data;
-  const roadMask = new Uint8Array(size * size);
-  for (let i = 0; i < size * size; i++) {
+  const roadMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
     roadMask[i] = rData[i * 4] > 127 ? 1 : 0;
   }
 
-  return { bldgMask, roadMask };
+  // Water polygon mask so river bridges (roadMask && waterMask) stay elevated!
+  const waterIdGrid = new Int32Array(total);
+  for (const wp of vectors.waterPolygons ?? []) {
+    if (!wp.ring || wp.ring.length < 3) continue;
+    rasterizePolygonId(waterIdGrid, size, halfM, scale, wp.ring, wp.holes, 1);
+  }
+  const waterMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (waterIdGrid[i] > 0) waterMask[i] = 1;
+  }
+
+  // Ortho excess-green vegetation mask (dilated 1 cell) so real tree canopies outside bldgMask stay 3D
+  // while slanted grey/beige LiDAR wall skirts & ski-ramps are cleanly flattened to ground!
+  const rawTree = new Uint8Array(total);
+  if (ortho && ortho.width > 0 && ortho.height > 0) {
+    const ow = ortho.width;
+    const oh = ortho.height;
+    const od = ortho.data;
+    for (let z = 0; z < size; z++) {
+      const vv = Math.min(oh - 1, Math.round((z / (size - 1)) * (oh - 1)));
+      const rowOff = z * size;
+      for (let x = 0; x < size; x++) {
+        const uu = Math.min(ow - 1, Math.round((x / (size - 1)) * (ow - 1)));
+        const oIdx = (vv * ow + uu) * 3;
+        const r = od[oIdx];
+        const g = od[oIdx + 1];
+        const b = od[oIdx + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Authentic foliage green (dark shaded crowns or sunlit emerald crowns; never beige stone or grey asphalt!)
+        if (g - Math.max(r * 0.92, b) > 5 && g > 34 && luma < 185) {
+          rawTree[rowOff + x] = 1;
+        }
+      }
+    }
+  }
+  const treeMask = new Uint8Array(total);
+  for (let z = 0; z < size; z++) {
+    const z0 = Math.max(0, z - 1);
+    const z2 = Math.min(size - 1, z + 1);
+    for (let x = 0; x < size; x++) {
+      const idx = z * size + x;
+      if (bldgMask[idx]) continue;
+      if (rawTree[idx]) {
+        treeMask[idx] = 1;
+        continue;
+      }
+      let hit = 0;
+      const x0 = Math.max(0, x - 1);
+      const x2 = Math.min(size - 1, x + 1);
+      for (let dz = z0; dz <= z2 && !hit; dz++) {
+        const ro = dz * size;
+        for (let dx = x0; dx <= x2; dx++) {
+          if (rawTree[ro + dx]) {
+            hit = 1;
+            break;
+          }
+        }
+      }
+      treeMask[idx] = hit;
+    }
+  }
+
+  return { bldgMask, bldgIdGrid, bldgCount: nextId, roadMask, treeMask, waterMask };
 }
 
 /**
- * 3x3 spike-rejection + BD-TOPO wall-edge sharpening on above-ground LiDAR heights (mns - mnt):
- * - Eliminates isolated crane booms, pylons, and noisy 30 m LiDAR spikes
- * - Keeps 100% of real 0.5 m LiDAR roof slopes, chimneys, dormers, towers, and tree canopies
- * - Sharpens vertical building walls along exact BD TOPO footprints and flattens low LiDAR street skirts!
+ * Architectural BD-TOPO + LiDAR Elevation Cleaner (eliminates melted LiDAR ramps & roof stalagmites!):
+ * 1. Global 3x3 spike rejection removes cranes, antennas, and single-pixel laser hits
+ * 2. Hard exterior cut around every BD TOPO building polygon (4-cell skirt radius) flattens 100% of
+ *    slanted LiDAR "ski-ramps / concrete waterfalls" spilling into courtyards & streets (even 15 m tall!),
+ *    while preserving real 3D tree canopies (treeMask) and real river bridges (roadMask && waterMask)
+ * 3. Per-building ID eave lift + 5x5 intra-building despiking keeps roof edges razor-straight & planar!
  */
 function buildDespikedElevGrid(dsm: DecodedDsmPack, masks?: SharpenMasks | null): Float32Array {
   const size = dsm.size;
@@ -1546,42 +1676,138 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack, masks?: SharpenMasks | null)
     }
   }
 
-  // Optional BD-TOPO wall-edge sharpening: crisp vertical building drops & clean street canyons
   if (masks) {
-    const { bldgMask, roadMask } = masks;
-    const refined = new Float32Array(cleanAboveGrid);
+    const { bldgMask, bldgIdGrid, bldgCount, roadMask, treeMask, waterMask } = masks;
+
+    // 1. Precompute per-building median roof height strictly from interior roof hits (>= 2.2 m)
+    const bldgSamples: number[][] = Array.from({ length: bldgCount + 1 }, () => []);
+    for (let i = 0; i < total; i++) {
+      const id = bldgIdGrid[i];
+      if (id > 0 && cleanAboveGrid[i] >= 2.2) {
+        bldgSamples[id].push(cleanAboveGrid[i]);
+      }
+    }
+    const bldgMed = new Float32Array(bldgCount + 1);
+    for (let id = 1; id <= bldgCount; id++) {
+      const arr = bldgSamples[id];
+      if (arr.length === 0) continue;
+      arr.sort((a, b) => a - b);
+      bldgMed[id] = arr[arr.length >> 1];
+    }
+
+    // 2. Precompute a 4-cell building proximity mask (outside bldgMask) to erase ALL slanted LiDAR ramps/skirts
+    const nearBldg = new Uint8Array(total);
+    const skirtR = 4;
+    for (let z = 0; z < size; z++) {
+      const z0 = Math.max(0, z - skirtR);
+      const z2 = Math.min(size - 1, z + skirtR);
+      for (let x = 0; x < size; x++) {
+        const idx = z * size + x;
+        if (bldgMask[idx]) continue;
+        const x0 = Math.max(0, x - skirtR);
+        const x2 = Math.min(size - 1, x + skirtR);
+        let found = 0;
+        for (let dz = z0; dz <= z2 && !found; dz++) {
+          const ro = dz * size;
+          for (let dx = x0; dx <= x2; dx++) {
+            if (bldgMask[ro + dx]) {
+              found = 1;
+              break;
+            }
+          }
+        }
+        nearBldg[idx] = found;
+      }
+    }
+
+    // 3. Pass A: Lift shadowed interior eaves & hard-cut ALL exterior non-tree LiDAR ramps/skirts
+    const passA = new Float32Array(cleanAboveGrid);
     for (let z = 1; z < size - 1; z++) {
       for (let x = 1; x < size - 1; x++) {
         const idx = z * size + x;
         const cur = cleanAboveGrid[idx];
-        if (bldgMask[idx]) {
-          // Inside building perimeter: if LiDAR shadowed down near ground along a narrow street wall,
-          // lift cleanly from highest interior building neighbor so roof edges stay crisp & straight!
-          if (cur < 3.0) {
-            let bestH = cur;
-            for (let dz = -1; dz <= 1; dz++) {
-              for (let dx = -1; dx <= 1; dx++) {
-                const nIdx = (z + dz) * size + (x + dx);
-                if (bldgMask[nIdx] && cleanAboveGrid[nIdx] > bestH) {
-                  bestH = cleanAboveGrid[nIdx];
+        const id = bldgIdGrid[idx];
+        if (id > 0) {
+          const med = bldgMed[id];
+          // Lift LiDAR-shadowed building border/eave pixels strictly from same-building neighbors!
+          if (med >= 3.0 && cur < Math.max(2.6, med * 0.58)) {
+            let bestH = 0;
+            let bestDist2 = 999;
+            for (let dz = -2; dz <= 2; dz++) {
+              const nz = z + dz;
+              if (nz < 0 || nz >= size) continue;
+              for (let dx = -2; dx <= 2; dx++) {
+                const nx = x + dx;
+                if (nx < 0 || nx >= size) continue;
+                const nIdx = nz * size + nx;
+                if (bldgIdGrid[nIdx] === id && cleanAboveGrid[nIdx] >= med * 0.65) {
+                  const d2 = dx * dx + dz * dz;
+                  if (d2 < bestDist2) {
+                    bestDist2 = d2;
+                    bestH = cleanAboveGrid[nIdx];
+                  }
                 }
               }
             }
-            if (bestH >= 3.2) refined[idx] = bestH;
+            passA[idx] = bestH > 0 ? bestH : med * 0.85;
           }
         } else {
-          // Outside building: flatten low LiDAR roof-skirt bleed on roads & right next to walls (keep tall trees >= 4.5 m!)
-          const touchesBldg =
-            bldgMask[idx - 1] || bldgMask[idx + 1] || bldgMask[idx - size] || bldgMask[idx + size];
-          if (roadMask[idx] && cur < 4.8) {
-            refined[idx] = 0;
-          } else if (touchesBldg && cur < 4.2) {
-            refined[idx] = 0;
+          // Outside building footprints:
+          // - Keep real 3D tree crowns (treeMask) and real elevated river bridges (roadMask && waterMask)
+          // - Hard-flatten ALL slanted LiDAR building skirts/waterfalls (nearBldg), street clutter, & courtyard noise!
+          if (treeMask[idx]) {
+            passA[idx] = Math.min(28.0, cur);
+          } else if (roadMask[idx] && waterMask[idx]) {
+            passA[idx] = cur;
+          } else if (nearBldg[idx]) {
+            passA[idx] = 0;
+          } else if (roadMask[idx] && cur < 5.5) {
+            passA[idx] = 0;
+          } else if (cur < 3.5) {
+            passA[idx] = 0;
+          } else {
+            // Isolated non-building bump far from buildings: keep only if solid 3x3 structure (monument/bridge), else flatten
+            const minNb = Math.min(
+              cleanAboveGrid[idx - 1],
+              cleanAboveGrid[idx + 1],
+              cleanAboveGrid[idx - size],
+              cleanAboveGrid[idx + size],
+            );
+            if (minNb < 2.2) passA[idx] = 0;
           }
         }
       }
     }
-    cleanAboveGrid.set(refined);
+
+    // 4. Pass B: Same-building 5x5 spike removal (eliminates parapet teeth, AC-unit stalagmites & noisy roof spikes
+    //    without EVER bleeding across wall boundaries or smoothing real gables/spires!)
+    const passB = new Float32Array(passA);
+    const roofWin: number[] = [];
+    for (let z = 2; z < size - 2; z++) {
+      for (let x = 2; x < size - 2; x++) {
+        const idx = z * size + x;
+        const id = bldgIdGrid[idx];
+        if (id <= 0) continue;
+        roofWin.length = 0;
+        for (let dz = -2; dz <= 2; dz++) {
+          const ro = (z + dz) * size;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nIdx = ro + (x + dx);
+            if (bldgIdGrid[nIdx] === id) {
+              roofWin.push(passA[nIdx]);
+            }
+          }
+        }
+        if (roofWin.length >= 5) {
+          roofWin.sort((a, b) => a - b);
+          const localMed = roofWin[roofWin.length >> 1];
+          if (Math.abs(passA[idx] - localMed) > 1.8) {
+            passB[idx] = localMed;
+          }
+        }
+      }
+    }
+    cleanAboveGrid.set(passB);
   }
 
   const out = new Float32Array(total);
@@ -1639,10 +1865,14 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const vSx = new Float32Array(gridN * gridN);
   const vSy = new Float32Array(gridN * gridN);
   const vDepth = new Float32Array(gridN * gridN);
+  const vWx = new Float32Array(gridN * gridN);
+  const vWy = new Float32Array(gridN * gridN);
+  const vWz = new Float32Array(gridN * gridN);
+  const vAboveY = new Float32Array(gridN * gridN);
+  const vTree = new Uint8Array(gridN * gridN);
   const vU = new Float32Array(gridN * gridN);
   const vV = new Float32Array(gridN * gridN);
   const vShade = new Float32Array(gridN * gridN);
-  const vWall = new Float32Array(gridN * gridN);
 
   // Match the exact golden-afternoon 15:30 WSW sunlight direction of miniworld-style-master.jpg!
   // (Light comes from upper-left/left in SE view -> sunlit west/south facades, crisp shadows to right/bottom-right)
@@ -1669,7 +1899,9 @@ function rasterizeHeightfieldIntoBuffer(params: {
       const uNorm = gx / (size - 1);
       const wx = -halfM + uNorm * spanM;
 
-      const y = elevAt(gx, gz);
+      const dsmIdx = gz * size + gx;
+      const y = elevGrid[dsmIdx];
+      const groundY = Math.max(0, dsm.mnt[dsmIdx] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
       const sx = (wx * rx + wz * rz) * scale + centerPx;
       const depthFwd = wx * fx + wz * fz;
       const sy = -depthFwd * sinIso * scale - y * cosIso * scale + centerPx;
@@ -1689,17 +1921,31 @@ function rasterizeHeightfieldIntoBuffer(params: {
       const nnz = nz / nLen;
 
       const ndl = Math.max(0, nnx * dlx + nny * dly + nnz * dlz);
-      const shade = neutralLighting ? 0.90 + 0.14 * ndl : 0.72 + 0.34 * ndl;
-      const wallT = Math.max(0, Math.min(1, (0.55 - nny) / 0.40));
+      const shade = neutralLighting ? 0.90 + 0.14 * ndl : 0.74 + 0.32 * ndl;
 
       const k = j * gridN + i;
       vSx[k] = sx;
       vSy[k] = sy;
       vDepth[k] = depth;
+      vWx[k] = wx;
+      vWy[k] = y;
+      vWz[k] = wz;
+      vAboveY[k] = Math.max(0, y - groundY);
+      if (sharpenMasks) {
+        vTree[k] = sharpenMasks.treeMask[dsmIdx];
+      } else {
+        const ou = Math.min(ortho.width - 1, Math.round(uNorm * (ortho.width - 1)));
+        const ov = Math.min(ortho.height - 1, Math.round(vNorm * (ortho.height - 1)));
+        const oi = (ov * ortho.width + ou) * 3;
+        const or = ortho.data[oi];
+        const og = ortho.data[oi + 1];
+        const ob = ortho.data[oi + 2];
+        const ol = 0.299 * or + 0.587 * og + 0.114 * ob;
+        vTree[k] = og - Math.max(or * 0.92, ob) > 5 && og > 34 && ol < 185 ? 1 : 0;
+      }
       vU[k] = uNorm * (ortho.width - 1);
       vV[k] = vNorm * (ortho.height - 1);
       vShade[k] = shade;
-      vWall[k] = wallT;
     }
   }
 
@@ -1725,6 +1971,52 @@ function rasterizeHeightfieldIntoBuffer(params: {
     if (Math.abs(area) < 1e-4) return;
     const invArea = 1 / area;
 
+    // Exact 3D geometric triangle face normal (detects 100% of vertical building walls cleanly — ZERO stretched ortho!)
+    const e1x = vWx[i1] - vWx[i0];
+    const e1y = vWy[i1] - vWy[i0];
+    const e1z = vWz[i1] - vWz[i0];
+    const e2x = vWx[i2] - vWx[i0];
+    const e2y = vWy[i2] - vWy[i0];
+    const e2z = vWz[i2] - vWz[i0];
+    let fnx = e1y * e2z - e1z * e2y;
+    let fny = e1z * e2x - e1x * e2z;
+    let fnz = e1x * e2y - e1y * e2x;
+    if (fny < 0) {
+      fnx = -fnx;
+      fny = -fny;
+      fnz = -fnz;
+    }
+    const fLen = Math.hypot(fnx, fny, fnz) || 1;
+    fnx /= fLen;
+    fny /= fLen;
+    fnz /= fLen;
+
+    const minWy = Math.min(vWy[i0], vWy[i1], vWy[i2]);
+    const maxWy = Math.max(vWy[i0], vWy[i1], vWy[i2]);
+    const triHeightSpan = maxWy - minWy;
+    const isTreeTri = vTree[i0] + vTree[i1] + vTree[i2] >= 2;
+    const isWallTri = fny < 0.62 && triHeightSpan > 1.4 && !isTreeTri;
+
+    // Precompute crisp planar Bordeaux blonde-limestone facade color for vertical walls (ZERO stretched aerial photo!)
+    let wallR = 220;
+    let wallG = 208;
+    let wallB = 186;
+    if (isWallTri) {
+      const wallNdl = Math.max(0, fnx * dlx + fny * dly + fnz * dlz);
+      if (neutralLighting) {
+        const lit = 0.84 + 0.16 * wallNdl;
+        wallR = 232 * lit;
+        wallG = 221 * lit;
+        wallB = 199 * lit;
+      } else {
+        // Warm sunlit Bordeaux stone (#ede0c6) vs clean cool slate shadow (#9aa2b2) under 15:30 sunlight
+        const t = Math.pow(wallNdl, 0.78);
+        wallR = 148 + (242 - 148) * t;
+        wallG = 152 + (228 - 152) * t;
+        wallB = 166 + (200 - 166) * t;
+      }
+    }
+
     const d0 = vDepth[i0];
     const d1 = vDepth[i1];
     const d2 = vDepth[i2];
@@ -1737,9 +2029,9 @@ function rasterizeHeightfieldIntoBuffer(params: {
     const s0 = vShade[i0];
     const s1 = vShade[i1];
     const s2 = vShade[i2];
-    const w0v = vWall[i0];
-    const w1v = vWall[i1];
-    const w2v = vWall[i2];
+    const a0 = vAboveY[i0];
+    const a1 = vAboveY[i1];
+    const a2 = vAboveY[i2];
 
     for (let py = minY; py <= maxY; py++) {
       const cy = py + 0.5;
@@ -1758,16 +2050,28 @@ function rasterizeHeightfieldIntoBuffer(params: {
         if (z >= zBuf[pIdx]) continue;
         zBuf[pIdx] = z;
 
-        const uu = Math.max(0, Math.min(ow - 1, Math.round(b0 * u0 + b1 * u1 + b2 * u2)));
-        const vv = Math.max(0, Math.min(oh - 1, Math.round(b0 * vv0 + b1 * vv1 + b2 * vv2)));
-        const oIdx = (vv * ow + uu) * 3;
-        const sh = b0 * s0 + b1 * s1 + b2 * s2;
-        const wallMix = (b0 * w0v + b1 * w1v + b2 * w2v) * 0.44;
-
-        // Warm Bordeaux blonde-limestone readability on steep vertical LiDAR walls
-        const r = Math.min(255, Math.round((orthoData[oIdx] * (1 - wallMix) + 232 * wallMix) * sh));
-        const g = Math.min(255, Math.round((orthoData[oIdx + 1] * (1 - wallMix) + 219 * wallMix) * sh));
-        const b = Math.min(255, Math.round((orthoData[oIdx + 2] * (1 - wallMix) + 195 * wallMix) * sh));
+        let r: number;
+        let g: number;
+        let b: number;
+        if (isWallTri) {
+          // Clean planar limestone facade with gentle ground-contact AO + subtle 3.3 m story cornice rhythm
+          const hAbove = b0 * a0 + b1 * a1 + b2 * a2;
+          const baseAo = 0.88 + 0.12 * Math.min(1, hAbove / 3.5);
+          const floorPhase = (hAbove % 3.3) / 3.3;
+          const cornice = floorPhase > 0.90 ? 0.93 : 1.0;
+          const mul = baseAo * cornice;
+          r = Math.min(255, Math.round(wallR * mul));
+          g = Math.min(255, Math.round(wallG * mul));
+          b = Math.min(255, Math.round(wallB * mul));
+        } else {
+          const uu = Math.max(0, Math.min(ow - 1, Math.round(b0 * u0 + b1 * u1 + b2 * u2)));
+          const vv = Math.max(0, Math.min(oh - 1, Math.round(b0 * vv0 + b1 * vv1 + b2 * vv2)));
+          const oIdx = (vv * ow + uu) * 3;
+          const sh = b0 * s0 + b1 * s1 + b2 * s2;
+          r = Math.min(255, Math.round(orthoData[oIdx] * sh));
+          g = Math.min(255, Math.round(orthoData[oIdx + 1] * sh));
+          b = Math.min(255, Math.round(orthoData[oIdx + 2] * sh));
+        }
 
         const outIdx = pIdx * 4;
         outRgba[outIdx] = r;
@@ -2081,7 +2385,7 @@ async function buildExactIsometricOrthoLidarGuide(
     ...vecPack,
     waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
   };
-  const sharpenMasks = useCleanSynth ? buildBdTopoSharpenMasks(innerDsm, vectors) : null;
+  const sharpenMasks = useCleanSynth ? buildBdTopoSharpenMasks(innerDsm, vectors, innerOrtho) : null;
 
   rasterizeHeightfieldIntoBuffer({
     outRgba,
@@ -2328,8 +2632,8 @@ async function generateMiniworldTile(params: {
         '1. EXACT 1:1 SCALE & PIXEL-FOR-PIXEL REGISTRATION: IMAGE #1 IS ALREADY A REAL AERIAL 3D PHOTO AT THE FINAL CAMERA ALTITUDE, ANGLE, AND FRAMING. Keep EVERY SINGLE real roof slope, chimney, skylight, inner courtyard, narrow street, alley, plaza, tram track, riverbank, quay wall, tree cluster, and frame edge at its EXACT (x, y) pixel position in IMAGE #1. NEVER zoom in, NEVER zoom out, NEVER shift or bend a straight riverbank/quay, NEVER rotate, NEVER invent fake churches, cathedrals, bell towers, spires, or monuments that are not physically present in IMAGE #1!',
         '2. EXACT REAL BUILDING HEIGHTS, STORY COUNTS & GABARIT: Strictly respect the exact 3D vertical height visible in IMAGE #1 for every single building — keep 1-to-2-story Bordeaux échoppes low; keep 3-to-4-story historic stone townhouses at their exact medium height; keep tall buildings/towers at their exact tall height. NEVER replace diverse real roofs and courtyards with generic uniform boxy apartment blocks!',
         isLod3
-          ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), clean up ONLY the stretched vertical LiDAR wall surfaces into RAZOR-SHARP, authentic Bordeaux blonde-limestone facades with crisp recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp roof eaves, and clean cobblestone/sidewalk edges even inside narrow shaded streets — while keeping the real photographic roofs above them 100% faithful to IMAGE #1!'
-          : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
+          ? '3. ULTRA-FINE 256 m PLANAR ARCHITECTURAL FACADES (ZERO MELTED LIDAR SHAPES): Vertical walls in IMAGE #1 are rendered as clean flat sunlit/shaded Bordeaux stone planes with subtle 3.3 m story-height lines. Sculpt EVERY vertical facade into RAZOR-SHARP, straight, planar Bordeaux blonde-limestone masonry with aligned recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp straight roof eaves, and clean sidewalks — NEVER paint melted-wax smears, stretched vertical photo streaks, curved triangular concrete ramps, or jagged LiDAR roof spikes! Keep all real photographed roofs above them 100% faithful to IMAGE #1.'
+          : '3. SCULPT CLEAN PLANAR ARCHITECTURAL FACADES (ZERO MELTED LIDAR SHAPES): Vertical walls in IMAGE #1 are clean flat stone planes with subtle floor-height lines. Sculpt EVERY vertical facade into sharp, planar, geographically proportional miniature architecture (blonde Bordeaux limestone with aligned recessed windows & shutters on historic buildings; crisp concrete/glass/cladding on modern buildings) — NEVER render melted-wax photo smears, curved triangular LiDAR ramps, or jagged roof spikes!',
         '4. PRESERVE REAL PHOTOGRAPHED ROOFS & VEGETATION: Keep the EXACT real roof patina, color variations, ridges, valleys, dormers, Velux skylights, chimneys, slate mansards, weathered ochre/terracotta clay tiles, and flat gravel/zinc/terrace roofs directly observed in IMAGE #1 (NEVER repaint weathered varied real roofs into uniform bright orange triangles!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
         '5. ZERO INFRASTRUCTURE HALLUCINATION & STRICT BUILDING GRANULARITY LOCK: NEVER invent highway tunnels, sunken road underpasses, dark road pits, extra traffic lanes, new bridges, or fake piers in the Garonne river! NEVER merge 3-4 small Bordeaux townhouses into 1 giant oversized building — every single house width, roof division, and window scale MUST match IMAGE #1 pixel-for-pixel!',
         ...(neighborCount > 0
