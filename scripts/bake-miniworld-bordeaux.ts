@@ -107,6 +107,7 @@ interface CliOptions {
   bunnyOnly: boolean;
   rebuildManifest: boolean;
   composePyramid: boolean;
+  composeLod1Only: boolean;
   rebuildSynth: boolean;
   auditOnly: boolean;
   repairBadScale: boolean;
@@ -181,6 +182,7 @@ Options:
 
   const rawLod = Number(getVal('--lod=') ?? '2');
   const lod: BakeLod = rawLod === 3 ? 3 : 2;
+  const composeLod1Only = args.has('--compose-lod1-only');
 
   const rawStyle = (getVal('--style=') ?? 'photo').toLowerCase().trim();
   const style: RenderStylePreset =
@@ -255,7 +257,8 @@ Options:
       args.has('--compose-pyramid'),
     bunnyOnly: args.has('--bunny-only'),
     rebuildManifest: args.has('--rebuild-manifest'),
-    composePyramid: args.has('--compose-pyramid'),
+    composePyramid: args.has('--compose-pyramid') || composeLod1Only,
+    composeLod1Only,
     rebuildSynth: args.has('--rebuild-synth'),
     auditOnly: args.has('--audit-only'),
     repairBadScale: args.has('--repair-bad-scale'),
@@ -3094,6 +3097,8 @@ async function main(): Promise<void> {
     }
 
     // PASS 1: Compose LOD 2 (512 m, 4096 px) from LOD 3 (256 m, 2048 px lg/)
+    let lod2Done = 0;
+    if (!opts.composeLod1Only) {
     const lod2Parents = new Map<string, { ix: number; iy: number }>();
     for (const { ix, iy } of lod3Coords.values()) {
       const ix2 = Math.floor(ix / 2);
@@ -3145,7 +3150,6 @@ async function main(): Promise<void> {
 
     const lod2ParentList = Array.from(lod2Parents.entries()).sort((a, b) => a[0].localeCompare(b[0]));
     let p1Idx = 0;
-    let lod2Done = 0;
     const lod2Worker = async () => {
       while (true) {
         const i = p1Idx++;
@@ -3215,12 +3219,14 @@ async function main(): Promise<void> {
     };
     await Promise.all(Array.from({ length: 3 }, () => lod2Worker()));
     lod3Cache.clear();
+    }
 
-    // PASS 2: Compose LOD 1 (2048 m, 4096 px) from the freshly composed LOD 2 (512 m, 1024 px md/)
+    // PASS 2: Compose LOD 1 (4096 m = 8x8 LOD 2 tiles!, 4096 px) from the freshly composed LOD 2 (512 m, 512 px sm/)
+    const lod1ChildFactor = 8; // REGIONAL_SPAN_M (4096) / CANONICAL_HD_SPAN_M (512)
     const lod1ChildCounts = new Map<string, { ix: number; iy: number; count: number }>();
     for (const { ix, iy } of lod2Coords.values()) {
-      const ix1 = Math.floor(ix / 4);
-      const iy1 = Math.floor(iy / 4);
+      const ix1 = Math.floor(ix / lod1ChildFactor);
+      const iy1 = Math.floor(iy / lod1ChildFactor);
       const k1 = makeMiniworldTileKey(ix1, iy1, 1);
       const prev = lod1ChildCounts.get(k1);
       if (prev) prev.count++;
@@ -3231,25 +3237,26 @@ async function main(): Promise<void> {
       .sort((a, b) => a[0].localeCompare(b[0]));
 
     console.log(
-      `[Pyramide Zooms 0 € · ${orient}] Étape 2/2 : reconstruction de ${lod1ParentList.length} dalle(s) LOD 1 (2048 m) depuis ${lod2Coords.size} dalle(s) LOD 2 (512 m)…`,
+      `[Pyramide Zooms 0 € · ${orient}] Étape 2/2 : reconstruction de ${lod1ParentList.length} dalle(s) LOD 1 (4096 m, grille 8×8) depuis ${lod2Coords.size} dalle(s) LOD 2 (512 m)…`,
     );
 
     const lod2Cache = new Map<string, Promise<DecodedChild | null>>();
     const loadLod2Child = (key: string, spec: PyramidTileSpec): Promise<DecodedChild | null> => {
       const cached = lod2Cache.get(key);
       if (cached) return cached;
-      if (lod2Cache.size >= 120) {
+      if (lod2Cache.size >= 180) {
         const firstKey = lod2Cache.keys().next().value;
         if (firstKey) lod2Cache.delete(firstKey);
       }
       const p = (async (): Promise<DecodedChild | null> => {
         const imgBuf =
+          (await downloadFromBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`)) ??
           (await downloadFromBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`)) ??
           (await downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`));
         if (!imgBuf || imgBuf.byteLength < 1024) return null;
         const synthRel = buildPrebakedSynthRelPaths(spec.spanM, orient, 1024, spec.centerE, spec.centerN);
         const [rgbRes, haoBuf] = await Promise.all([
-          sharp(imgBuf).resize(1024, 1024, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
+          sharp(imgBuf).resize(512, 512, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
           downloadFromBunny(bunny, synthRel.heightAo),
         ]);
         let haoG: Uint8Array | null = null;
@@ -3262,7 +3269,7 @@ async function main(): Promise<void> {
         }
         return {
           rgb: new Uint8Array(rgbRes.buffer, rgbRes.byteOffset, rgbRes.byteLength),
-          w: 1024,
+          w: 512,
           haoG,
           haoW,
         };
@@ -3306,10 +3313,10 @@ async function main(): Promise<void> {
           }
 
           const children: Array<{ key: string; spec: PyramidTileSpec; depthFwd: number }> = [];
-          for (let dy = -1; dy <= 4; dy++) {
-            for (let dx = -1; dx <= 4; dx++) {
-              const cx = ix1 * 4 + dx;
-              const cy = iy1 * 4 + dy;
+          for (let dy = -1; dy <= lod1ChildFactor; dy++) {
+            for (let dx = -1; dx <= lod1ChildFactor; dx++) {
+              const cx = ix1 * lod1ChildFactor + dx;
+              const cy = iy1 * lod1ChildFactor + dy;
               const ck = makeMiniworldTileKey(cx, cy, 2);
               if (!lod2Coords.has(ck)) continue;
               const cSpec = makePyramidTile(2, cx, cy);
@@ -3341,7 +3348,7 @@ async function main(): Promise<void> {
             uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key1}.webp`, lgBuf, 'image/webp'),
           ]);
           lod1Done++;
-          console.log(`  [LOD 1 <- LOD 2] ${lod1Done}/${lod1ParentList.length} dalles 2048 m reconstruites (${key1})`);
+          console.log(`  [LOD 1 <- LOD 2] ${lod1Done}/${lod1ParentList.length} dalles 4096 m reconstruites (${key1})`);
         } catch (err) {
           console.warn(`  [LOD 1 <- LOD 2 ERREUR] ${key1}:`, err instanceof Error ? err.message : String(err));
         }
@@ -3349,7 +3356,7 @@ async function main(): Promise<void> {
     };
     await Promise.all(Array.from({ length: 3 }, () => lod1Worker()));
     console.log(
-      `[Pyramide Zooms 0 € · ${orient}] Terminé : ${lod2Done} dalles LOD 2 + ${lod1Done} dalles LOD 1 reconstruites depuis les dalles 4K LOD 3 (0,00 € d'IA !).`,
+      `[Pyramide Zooms 0 € · ${orient}] Terminé : ${lod2Done} dalles LOD 2 + ${lod1Done} dalles LOD 1 (4096 m) reconstruites depuis les dalles 4K LOD 3 (0,00 € d'IA !).`,
     );
     return;
   }

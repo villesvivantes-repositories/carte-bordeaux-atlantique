@@ -2024,7 +2024,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           hydrateMiniworldAlbedoForEntry(entry, curOrient, undefined, sig);
         }
       }
-      if (!hadKeys && zoomRef.current >= LOD2_ENTER_ZOOM) {
+      if (!hadKeys && zoomRef.current >= LOD1_ENTER_ZOOM) {
         scheduleStreamRef.current();
       }
     });
@@ -2532,9 +2532,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const orient = orientationRef.current;
     const z = zoomRef.current;
 
-    // On cold boot (no cached localStorage manifest yet) at high zoom, wait briefly (<= 280 ms) for manifest
-    // so LOD 3/2 Miniworld tiles load DIRECTLY without wasting bandwidth on coarse LODs underneath!
-    if (z >= LOD2_ENTER_ZOOM && miniworldManifestRef.current.size === 0) {
+    // On cold boot (no cached localStorage manifest yet) at LOD 1/2/3 zoom, wait briefly (<= 280 ms) for manifest
+    // so Miniworld tiles load DIRECTLY without wasting bandwidth on coarse synth tiles underneath!
+    if (z >= LOD1_ENTER_ZOOM && miniworldManifestRef.current.size === 0) {
       const loaded = await Promise.race([
         getInitialMiniworldManifest().catch(() => null),
         new Promise<null>((r) => setTimeout(() => r(null), 280)),
@@ -2769,15 +2769,18 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushTo(wave2Items, notLoaded(bgLod0), 160, false);
     }
 
-    // Immediately upgrade already-loaded VISIBLE LOD 2/3 Miniworld tiles strictly to their screen-pixel optimal tier!
-    if (wantLod2) {
+    // Immediately upgrade already-loaded VISIBLE LOD 1/2/3 Miniworld tiles strictly to their screen-pixel optimal tier!
+    if (wantLod1) {
+      const visLod1IdSet = new Set(visLod1.map((t) => t.id));
       const visLod2IdSet = new Set(visLod2.map((t) => t.id));
       const visLod3IdSet = new Set(visLod3.map((t) => t.id));
       for (const entry of tileEntriesRef.current) {
-        if (entry.lod === 3 && visLod3IdSet.has(entry.tileId)) {
+        if (entry.lod === 3 && wantLod3 && visLod3IdSet.has(entry.tileId)) {
           hydrateMiniworldAlbedoForEntry(entry, orient, undefined, streamAbort.signal);
-        } else if (entry.lod === 2 && visLod2IdSet.has(entry.tileId)) {
+        } else if (entry.lod === 2 && wantLod2 && visLod2IdSet.has(entry.tileId)) {
           if (isLod2CoveredByLod3(entry.ix, entry.iy)) continue;
+          hydrateMiniworldAlbedoForEntry(entry, orient, undefined, streamAbort.signal);
+        } else if (entry.lod === 1 && !wantLod2 && visLod1IdSet.has(entry.tileId)) {
           hydrateMiniworldAlbedoForEntry(entry, orient, undefined, streamAbort.signal);
         }
       }
