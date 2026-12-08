@@ -84,6 +84,7 @@ interface CliOptions {
   res: ImageResPreset;
   dryRun: boolean;
   pilot: boolean;
+  extendPilot: boolean;
   hypercentre: boolean;
   margin: number;
   maxTiles: number;
@@ -138,6 +139,7 @@ Options:
   --lod=2|3             Niveau de détail : 2 = dalles 512 m (défaut), 3 = dalles 256 m (4× plus de pixels par m²!)
   --dry-run             Compte exactement les dalles + estimation coût (0 € dépensé)
   --pilot               Bloc pilote 2x2 (4 dalles : Bourse/Pont en LOD 2, ou Saint-Pierre/Sainte-Catherine dense en LOD 3)
+  --extend-pilot        Extension 4x4 autour du pilote LOD 3 (16 dalles = 4 déjà faites + 12 nouvelles : Bourse, Saint-André, Victoire, Saint-Michel)
   --hypercentre         Cœur historique de Bordeaux (64 dalles LOD 3 = 2 km × 2 km Quinconces/Bourse/Saint-André/Victoire)
   --res=4K              Résolution Gemini : 4K (défaut, ~0,075 €/dalle) ou 2K (~0,049 €/dalle)
   --orientation=SE      Orientation isométrique cible (défaut: SE ; valeurs: SE, NE, SO, NO, PLAN)
@@ -208,6 +210,7 @@ Options:
     res,
     dryRun: args.has('--dry-run'),
     pilot: args.has('--pilot'),
+    extendPilot: args.has('--extend-pilot'),
     hypercentre: args.has('--hypercentre'),
     margin,
     maxTiles,
@@ -1510,6 +1513,27 @@ async function main(): Promise<void> {
     targetSpecs = PILOT_LOD3_TILE_COORDS.map((p) => ({
       spec: makePyramidTile(3, p.ix, p.iy),
       label: p.label,
+    }));
+  } else if (opts.extendPilot && opts.lod === 3) {
+    // 4x4 contiguous 1 km x 1 km historic Bordeaux showcase right around the 4 already-baked tiles (ix3=254..257, iy3=155..158):
+    // 4 already on Bunny (0 €) + 12 new tiles (~0.90 €) covering Bourse, Grand Théâtre, Saint-André, Saint-Pierre, Victoire & Saint-Michel!
+    selectionSource =
+      'Extension 4×4 LOD 3 (16 dalles 256 m = 4 déjà faites + 12 nouvelles : Bourse / Saint-André / Saint-Pierre / Victoire / Saint-Michel)';
+    const focusE = 417920;
+    const focusN = 6421760;
+    const list: PyramidTileSpec[] = [];
+    for (let iy = 155; iy <= 158; iy++) {
+      for (let ix = 254; ix <= 257; ix++) {
+        list.push(makePyramidTile(3, ix, iy));
+      }
+    }
+    list.sort(
+      (a, b) =>
+        Math.hypot(a.centerE - focusE, a.centerN - focusN) - Math.hypot(b.centerE - focusE, b.centerN - focusN),
+    );
+    targetSpecs = list.map((spec) => ({
+      spec,
+      label: `Bordeaux Centre LOD 3 · ${makeMiniworldTileKey(spec.ix, spec.iy, 3)} (${spec.centerE}E / ${spec.centerN}N)`,
     }));
   } else if (opts.pilot) {
     selectionSource = 'Bloc pilote 2x2 — Place de la Bourse & Pont de Pierre (4 dalles 512 m)';

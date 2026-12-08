@@ -6,9 +6,10 @@ on:
       mode:
         description: 'Mode de génération'
         required: true
-        default: 'pilote-4-dalles-lod3-256m'
+        default: 'etendre-12-dalles-lod3-et-reparer'
         type: choice
         options:
+          - etendre-12-dalles-lod3-et-reparer
           - pilote-4-dalles-lod3-256m
           - hypercentre-lod3-256m
           - bordeaux-complet-lod3-256m
@@ -73,6 +74,49 @@ jobs:
           $SCOPE_FLAG
           $FORCE_FLAG
 
+  extend-lod3-and-repair:
+    if: ${{ inputs.mode == 'etendre-12-dalles-lod3-et-reparer' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Étape 1 — Réparer les 3 dalles LOD 2 hors-échelle sur Bunny (~0,22 €)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=2
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --repair-bad-scale
+          --concurrency=2
+          --upload
+          --bunny-only
+      - name: Étape 2 — Étendre le bloc LOD 3 (256 m) à 12 nouvelles dalles autour du pilote (~0,90 €)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --extend-pilot
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --concurrency=2
+          --upload
+          --bunny-only
+          $FORCE_FLAG
+
   pilot-lod3:
     if: ${{ inputs.mode == 'pilote-4-dalles-lod3-256m' }}
     runs-on: ubuntu-latest
@@ -128,7 +172,7 @@ jobs:
 
   rebuild-manifest:
     if: ${{ always() && !cancelled() }}
-    needs: [bake-miniworld, pilot-lod3, repair-bad-scale]
+    needs: [bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

@@ -73,6 +73,7 @@ import {
   fetchTileDsmBuffer,
   fetchTileRegionalAtlas,
   fetchTileVectorsJson,
+  getInitialMiniworldManifest,
   GIRONDE_BOUNDS,
   loadMiniworldAlbedoBitmap,
   loadTileOrthoImage,
@@ -1720,12 +1721,16 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     };
   }, [renderFrame]);
 
-  // Load Miniworld 4K tile availability manifest on mount (and refresh every 15 s in dev so newly baked tiles appear live!)
+  // Load Miniworld 4K tile availability manifest on mount (using the eagerly started module-level fetch!)
   useEffect(() => {
     let cancelled = false;
+    let first = true;
     const syncManifest = () => {
-      void fetchMiniworldManifest().then((loaded) => {
+      const p = first ? getInitialMiniworldManifest() : fetchMiniworldManifest();
+      first = false;
+      void p.then((loaded) => {
         if (cancelled) return;
+        const hadKeys = miniworldManifestRef.current.size > 0;
         miniworldManifestRef.current = loaded.byOrient;
         miniworldSimplifiedManifestRef.current = loaded.simplifiedByOrient;
         miniworldRevisionRef.current = loaded.revision;
@@ -1733,8 +1738,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         for (const entry of tileEntriesRef.current) {
           hydrateMiniworldAlbedoForEntry(entry, curOrient);
         }
-        // If LOD 3 tiles are present in the manifest and we're already zoomed in, immediately stream them!
-        if (zoomRef.current >= LOD3_ENTER_ZOOM) {
+        // If LOD 3 tiles are newly discovered and we're already zoomed in, stream them immediately!
+        if (!hadKeys && zoomRef.current >= LOD3_ENTER_ZOOM) {
           const orientKeys = loaded.byOrient.get(curOrient);
           if (orientKeys) {
             for (const k of orientKeys) {
@@ -2214,6 +2219,22 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     streamAbortRef.current = streamAbort;
     const orient = orientationRef.current;
     const z = zoomRef.current;
+
+    // On first high-zoom load, wait up to 400 ms for the eagerly started Miniworld manifest so LOD 3 tiles
+    // load DIRECTLY first instead of wasting bandwidth downloading older LOD 2 tiles underneath!
+    if (z >= LOD2_ENTER_ZOOM && miniworldManifestRef.current.size === 0) {
+      const loaded = await Promise.race([
+        getInitialMiniworldManifest().catch(() => null),
+        new Promise<null>((r) => setTimeout(() => r(null), 400)),
+      ]);
+      if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
+      if (loaded && loaded.byOrient.size > 0) {
+        miniworldManifestRef.current = loaded.byOrient;
+        miniworldSimplifiedManifestRef.current = loaded.simplifiedByOrient;
+        miniworldRevisionRef.current = loaded.revision;
+      }
+    }
+
     const vis = computeVisibleBounds();
 
     setFocusCoords((prev) =>
@@ -2274,10 +2295,37 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
     const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3. Desired LOD 2 (512 m full architectural HD tiles — kept active down to city-wide Bordeaux zoom 0.22 in simplified 512px mode!)
+    // 3 & 4. Desired LOD 3 (256 m ultra-sharp) + LOD 2 (512 m — skipping parents already 100% covered by 4 LOD 3 children!)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
     const availMiniworld = miniworldManifestRef.current.get(orient);
-    const hasMiniworldKey = (t: PyramidTileSpec) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy)));
+    const hasMiniworldKey = (t: PyramidTileSpec) =>
+      Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, t.lod === 3 ? 3 : 2)));
+    const wantLod3 = z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
+    const isLod2CoveredByLod3 = (ix2: number, iy2: number): boolean => {
+      if (!wantLod3 || !availMiniworld) return false;
+      return (
+        availMiniworld.has(makeMiniworldTileKey(ix2 * 2, iy2 * 2, 3)) &&
+        availMiniworld.has(makeMiniworldTileKey(ix2 * 2 + 1, iy2 * 2, 3)) &&
+        availMiniworld.has(makeMiniworldTileKey(ix2 * 2, iy2 * 2 + 1, 3)) &&
+        availMiniworld.has(makeMiniworldTileKey(ix2 * 2 + 1, iy2 * 2 + 1, 3))
+      );
+    };
+
+    const allCandLod3 = wantLod3
+      ? enumerateLodTilesInBounds(
+          3,
+          vis.eMin - ULTRA_HD_SPAN_M * 0.9,
+          vis.eMax + ULTRA_HD_SPAN_M * 0.9,
+          vis.nMin - ULTRA_HD_SPAN_M * 0.9,
+          vis.nMax + ULTRA_HD_SPAN_M * 0.9,
+        )
+          .filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 3))))
+          .sort(byScreenDist)
+      : [];
+    const visLod3 = allCandLod3.filter((t) => screenMetrics(t).onScreen);
+    const ringLod3 = allCandLod3.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 4);
+    const desiredLod3 = [...visLod3, ...ringLod3];
+
     const allCandLod2 = wantLod2
       ? enumerateLodTilesInBounds(
           2,
@@ -2301,23 +2349,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         ? allCandLod2.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6)
         : [];
     const desiredLod2 = [...visLod2, ...ringLod2];
-
-    // 4. Desired LOD 3 (256 m ultra-sharp Miniworld 4K tiles — mounted strictly where baked in manifest.json!)
-    const wantLod3 = z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
-    const allCandLod3 = wantLod3
-      ? enumerateLodTilesInBounds(
-          3,
-          vis.eMin - ULTRA_HD_SPAN_M * 0.9,
-          vis.eMax + ULTRA_HD_SPAN_M * 0.9,
-          vis.nMin - ULTRA_HD_SPAN_M * 0.9,
-          vis.nMax + ULTRA_HD_SPAN_M * 0.9,
-        )
-          .filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 3))))
-          .sort(byScreenDist)
-      : [];
-    const visLod3 = allCandLod3.filter((t) => screenMetrics(t).onScreen);
-    const ringLod3 = allCandLod3.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 4);
-    const desiredLod3 = [...visLod3, ...ringLod3];
+    // Skip downloading brand-new LOD 2 tiles when all 4 of their LOD 3 children are already available at this zoom!
+    const visLod2ToLoad = wantLod3 ? visLod2.filter((t) => !isLod2CoveredByLod3(t.ix, t.iy)) : visLod2;
+    const ringLod2ToLoad = wantLod3 ? ringLod2.filter((t) => !isLod2CoveredByLod3(t.ix, t.iy)) : ringLod2;
 
     // Abort stale in-flight HTTP downloads that have scrolled completely outside the current desired LOD sets!
     const allDesiredIds = new Set<string>([
@@ -2389,26 +2423,34 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     // Persist current viewport coordinates/zoom/orientation to URL so refresh never resets framing
     syncViewToUrlRef.current(vis.focusE, vis.focusN);
 
-    // Strict screen-uniform queue tagged with visibility so Fast Lane serves ALL cached/CDN tiles immediately
-    // while Slow Lane dedicates CPU synthesis exclusively to missing on-screen tiles!
+    // Strict screen-uniform queue: when zoomed into a LOD 3 sector, load LOD 3 DIRECTLY FIRST (priority 0)
+    // and skip downloading covered LOD 2 tiles underneath so the screen snaps straight to 4K LOD 3!
     const queueItems: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
     const pushBand = (specs: PyramidTileSpec[], basePriority: number, isVisible: boolean) => {
       for (let i = 0; i < specs.length; i++) {
         queueItems.push({ spec: specs[i], priority: basePriority + i, isVisible });
       }
     };
-    if (wantLod2) {
-      pushBand(notLoaded(visLod0), 0, true);
-      pushBand(notLoaded(visLod1), 12, true);
-      pushBand(notLoaded(visLod2), 24, true);
-      if (visLod3.length > 0) pushBand(notLoaded(visLod3), 36, true);
+    if (wantLod3 && visLod3.length > 0) {
+      pushBand(notLoaded(visLod3), 0, true);
+      pushBand(notLoaded(visLod2ToLoad), 20, true);
+      if (ringLod3.length > 0) pushBand(notLoaded(ringLod3), 50, false);
+      pushBand(notLoaded(visLod1), 70, true);
+      pushBand(notLoaded(visLod0), 90, true);
+      pushBand(notLoaded(ringLod2ToLoad), 120, false);
+      pushBand(notLoaded(ringLod1), 150, false);
+      pushBand(notLoaded(bgLod0), 220, false);
+    } else if (wantLod2) {
+      pushBand(notLoaded(visLod2), 0, true);
+      pushBand(notLoaded(visLod1), 24, true);
+      pushBand(notLoaded(visLod0), 40, true);
       if (ringLod3.length > 0) pushBand(notLoaded(ringLod3), 112, false);
       pushBand(notLoaded(ringLod2), 120, false);
       pushBand(notLoaded(ringLod1), 150, false);
       pushBand(notLoaded(bgLod0), 220, false);
     } else if (wantLod1) {
-      pushBand(notLoaded(visLod0), 0, true);
-      pushBand(notLoaded(visLod1), 12, true);
+      pushBand(notLoaded(visLod1), 0, true);
+      pushBand(notLoaded(visLod0), 20, true);
       pushBand(notLoaded(ringLod1), 120, false);
       pushBand(notLoaded(bgLod0), 220, false);
     } else {
@@ -2416,7 +2458,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushBand(notLoaded(bgLod0), 160, false);
     }
 
-    // Immediately promote already-loaded visible LOD 2/3 Miniworld tiles when zooming in past MINIWORLD_FULL_ENTER_ZOOM (sm -> 4K HD!)
+    // Immediately promote already-loaded visible LOD 2/3 Miniworld tiles (never waste 5 MB upgrading a LOD 2 already covered by 4 LOD 3!)
     if (wantLod2) {
       const targetTier: MiniworldTextureTier = z >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm';
       const visLod2IdSet = new Set(visLod2.map((t) => t.id));
@@ -2427,6 +2469,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             hydrateMiniworldAlbedoForEntry(entry, orient, 'hd');
           }
         } else if (entry.lod === 2 && visLod2IdSet.has(entry.tileId)) {
+          if (isLod2CoveredByLod3(entry.ix, entry.iy)) continue;
           if (targetTier === 'hd' && entry.miniworldTier !== 'hd') {
             hydrateMiniworldAlbedoForEntry(entry, orient, 'hd');
           } else if (entry.miniworldTier === 'none') {
@@ -2441,11 +2484,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       return;
     }
 
-    const visActiveIds = new Set((wantLod2 ? visLod2 : wantLod1 ? visLod1 : visLod0).map((t) => t.id));
+    const visActiveIds = new Set(
+      (wantLod3 && visLod3.length > 0 ? [...visLod3, ...visLod2ToLoad] : wantLod2 ? visLod2 : wantLod1 ? visLod1 : visLod0).map(
+        (t) => t.id,
+      ),
+    );
     let anyVisibleFailed = false;
 
     // LANE 1 — FAST LANE (RAM / IndexedDB / Bunny CDN ~40 ms, Concurrency 20):
-    // Mounts EVERY pre-baked or locally cached tile immediately with ZERO head-of-line blocking from missing tiles!
+    // Mounts EVERY pre-baked or locally cached tile immediately, prefetching 4K Miniworld albedo IN PARALLEL with G-buffers!
     const slowQueue: Array<{ spec: PyramidTileSpec; priority: number; isVisible: boolean }> = [];
     let fastIdx = 0;
     const FAST_CONCURRENCY = 20;
@@ -2458,9 +2505,48 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         const { spec } = item;
         const px0 = getCanvasPxForLod(spec.lod, zoomRef.current);
 
+        // Kick off Miniworld WebP prefetch IN PARALLEL with G-buffers so LOD 3 / LOD 2 mount directly at 4K with zero flash!
+        let miniworldPrefetch: Promise<ImageBitmap | HTMLImageElement | null> | null = null;
+        if ((spec.lod === 3 || spec.lod === 2) && hasMiniworldKey(spec)) {
+          const tileKey = makeMiniworldTileKey(spec.ix, spec.iy, spec.lod);
+          const prefTier: MiniworldTextureTier =
+            spec.lod === 3 || zoomRef.current >= MINIWORLD_FULL_ENTER_ZOOM ? 'hd' : 'sm';
+          const cacheMap = prefTier === 'hd' ? miniworldHdCacheRef.current : miniworldSmCacheRef.current;
+          const cacheKey = `${orient}|${prefTier}|${tileKey}`;
+          if (!cacheMap.has(cacheKey)) {
+            let pending = miniworldInFlightRef.current.get(cacheKey);
+            if (!pending) {
+              const hasSm = Boolean(miniworldSimplifiedManifestRef.current.get(orient)?.has(tileKey));
+              pending = loadMiniworldAlbedoBitmap(
+                tileKey,
+                orient,
+                prefTier,
+                hasSm,
+                streamAbort.signal,
+                miniworldRevisionRef.current,
+              )
+                .then((bmp) => {
+                  if (bmp) cacheMap.set(cacheKey, bmp);
+                  return bmp;
+                })
+                .catch(() => null)
+                .finally(() => {
+                  miniworldInFlightRef.current.delete(cacheKey);
+                });
+              miniworldInFlightRef.current.set(cacheKey, pending);
+            }
+            miniworldPrefetch = pending;
+          }
+        }
+
         const cachedBitmaps = await tryLoadCachedSynthBitmaps(spec, orient, px0, streamAbort.signal);
         if (cachedBitmaps) {
           if (orientationRef.current !== orient) return;
+          // For LOD 3, wait briefly for the parallel 4K Miniworld WebP so it mounts directly in 4K without flashing raw synth!
+          if (spec.lod === 3 && miniworldPrefetch) {
+            await miniworldPrefetch;
+            if (seq !== streamSeqRef.current || orientationRef.current !== orient) return;
+          }
           const off = computeTileUvOffset(spec.centerE, spec.centerN, orient);
           upsertTileEntry({
             spec,

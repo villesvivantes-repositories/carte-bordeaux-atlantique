@@ -784,6 +784,17 @@ export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded>
   return { byOrient: result, simplifiedByOrient: simplifiedResult, revision };
 }
 
+let initialMiniworldManifestPromise: Promise<MiniworldManifestLoaded> | null =
+  typeof window !== 'undefined' ? fetchMiniworldManifest() : null;
+
+/** Returns the eagerly started startup manifest promise (0 ms extra latency on first load). */
+export function getInitialMiniworldManifest(): Promise<MiniworldManifestLoaded> {
+  if (!initialMiniworldManifestPromise) {
+    initialMiniworldManifestPromise = fetchMiniworldManifest();
+  }
+  return initialMiniworldManifestPromise;
+}
+
 /**
  * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap:
  * - tier='sm' (city-wide zoom): prefers lightweight 512px sm/ WebP (~35 KB) when listed in manifest,
