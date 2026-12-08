@@ -108,6 +108,7 @@ interface CliOptions {
   rebuildManifest: boolean;
   composePyramid: boolean;
   composeLod1Only: boolean;
+  photoLidarOnly: boolean;
   rebuildSynth: boolean;
   auditOnly: boolean;
   repairBadScale: boolean;
@@ -165,6 +166,7 @@ Options:
   --bunny-only          Avec --upload : n'écrit pas les gros WebP 4K sur le disque local (idéal CI / sandbox)
   --rebuild-manifest    Reconstruit manifest.json + miniatures 512 px sur Bunny Storage (0 €)
   --compose-pyramid     Reconstruit LOD 2 (512 m) depuis LOD 3 (256 m) puis LOD 1 (2048 m) depuis LOD 2 (0 € IA, 100 % cohérence dézoom!)
+  --photo-lidar-only    Mode 0 € IA pour forêts/vignobles/parcs : Photo BD ORTHO 12,5 cm/px + LiDAR HD 0,5 m + ombres portées 15h30 + harmonisation Master!
   --rebuild-synth       Régénère & uploade les G-buffers 1024 px synth/v2/{spanM} (murs clippés propres, 0 €)
   --audit-only          Audite géométriquement toutes les dalles existantes sur Bunny sans rien régénérer (0 €)
   --repair-bad-scale    Audite les dalles existantes sur Bunny (0 €) et ne régénère que celles qui échouent le contrôle QA
@@ -254,11 +256,13 @@ Options:
       args.has('--repair-bad-scale') ||
       args.has('--rebuild-synth') ||
       args.has('--audit-only') ||
-      args.has('--compose-pyramid'),
+      args.has('--compose-pyramid') ||
+      args.has('--photo-lidar-only'),
     bunnyOnly: args.has('--bunny-only'),
     rebuildManifest: args.has('--rebuild-manifest'),
     composePyramid: args.has('--compose-pyramid') || composeLod1Only,
     composeLod1Only,
+    photoLidarOnly: args.has('--photo-lidar-only'),
     rebuildSynth: args.has('--rebuild-synth'),
     auditOnly: args.has('--audit-only'),
     repairBadScale: args.has('--repair-bad-scale'),
@@ -1835,6 +1839,65 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack, masks?: SharpenMasks | null)
  * `reliefScale = 1.35`, `GLOBAL_MIN_MNT = 0`, 1:1 physical building height above MNT)
  * so every pixel locks 1:1 to uHeightAoMap and uNormalMap in WebGL!
  */
+function computeDsmCastShadowGrid(
+  elevGrid: Float32Array,
+  size: number,
+  cellM: number,
+  dlx: number,
+  dly: number,
+  dlz: number,
+  outerDsm?: DecodedDsmPack | null,
+): Float32Array {
+  const shadow = new Float32Array(size * size);
+  shadow.fill(1.0);
+  const horizLen = Math.hypot(dlx, dlz) || 1;
+  const stepDx = dlx / horizLen;
+  const stepDz = dlz / horizLen;
+  const tanSunElev = Math.max(0.28, dly / horizLen); // ~28-32 deg golden-afternoon raking shadows!
+  const maxSteps = 44;
+  const spanM = cellM * (size - 1);
+  const halfM = spanM * 0.5;
+  const outerSize = outerDsm ? outerDsm.size : 0;
+  const outerSpanM = outerDsm ? outerDsm.spanM : 0;
+
+  for (let z = 0; z < size; z++) {
+    const rowOff = z * size;
+    for (let x = 0; x < size; x++) {
+      const h0 = elevGrid[rowOff + x];
+      let occ = 0;
+      for (let s = 1; s <= maxSteps; s++) {
+        const distCells = s * 1.15;
+        const fx = x + stepDx * distCells;
+        const fz = z + stepDz * distCells;
+        const sx = Math.round(fx);
+        const sz = Math.round(fz);
+        let sampleH: number;
+        if (sx >= 0 && sx < size && sz >= 0 && sz < size) {
+          sampleH = elevGrid[sz * size + sx];
+        } else if (outerDsm && outerSize > 1 && outerSpanM > 0) {
+          const wx = -halfM + (fx / (size - 1)) * spanM;
+          const wz = -halfM + (fz / (size - 1)) * spanM;
+          const ox = Math.round((wx / outerSpanM + 0.5) * (outerSize - 1));
+          const oz = Math.round((wz / outerSpanM + 0.5) * (outerSize - 1));
+          if (ox < 0 || ox >= outerSize || oz < 0 || oz >= outerSize) break;
+          sampleH = Math.max(0, outerDsm.mns[oz * outerSize + ox] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
+        } else {
+          break;
+        }
+        const rayH = h0 + distCells * cellM * tanSunElev;
+        const diff = sampleH - rayH;
+        if (diff > 0.45) {
+          const soft = Math.min(1, (diff - 0.45) / 2.2);
+          if (soft > occ) occ = soft;
+          if (occ >= 0.98) break;
+        }
+      }
+      shadow[rowOff + x] = 1.0 - occ;
+    }
+  }
+  return shadow;
+}
+
 function rasterizeHeightfieldIntoBuffer(params: {
   outRgba: Uint8Array;
   zBuf: Float32Array;
@@ -1847,8 +1910,26 @@ function rasterizeHeightfieldIntoBuffer(params: {
   depthBias: number;
   stepCells: number;
   sharpenMasks?: SharpenMasks | null;
+  /** Optional 3x outer DSM for seamless cast shadows across tile boundaries */
+  outerDsm?: DecodedDsmPack | null;
+  /** High-contrast 15:30 golden-afternoon shadow-raymarched photographic maquette mode (0 EUR nature/forest tiles!) */
+  photoLidarStyle?: boolean;
 }): void {
-  const { outRgba, zBuf, outPx, targetSpanM, dsm, ortho, orientation, neutralLighting, depthBias, stepCells, sharpenMasks } = params;
+  const {
+    outRgba,
+    zBuf,
+    outPx,
+    targetSpanM,
+    dsm,
+    ortho,
+    orientation,
+    neutralLighting,
+    depthBias,
+    stepCells,
+    sharpenMasks,
+    outerDsm = null,
+    photoLidarStyle = false,
+  } = params;
   const isPlan = orientation === 'PLAN';
   const az = ((ORIENT_AZ_DEG[orientation] ?? 45) * Math.PI) / 180;
   const sinA = Math.sin(az);
@@ -1884,16 +1965,19 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const vU = new Float32Array(gridN * gridN);
   const vV = new Float32Array(gridN * gridN);
   const vShade = new Float32Array(gridN * gridN);
+  const vShadow = new Float32Array(gridN * gridN);
 
   // Match the exact golden-afternoon 15:30 WSW sunlight direction of miniworld-style-master.jpg!
   // (Light comes from upper-left/left in SE view -> sunlit west/south facades, crisp shadows to right/bottom-right)
   const lx = -0.72;
-  const ly = 0.64;
+  const ly = photoLidarStyle ? 0.46 : 0.64;
   const lz = 0.28;
   const lLen = Math.hypot(lx, ly, lz);
   const dlx = lx / lLen;
   const dly = ly / lLen;
   const dlz = lz / lLen;
+
+  const castShadowGrid = photoLidarStyle ? computeDsmCastShadowGrid(elevGrid, size, cellM, dlx, dly, dlz, outerDsm) : null;
 
   const elevAt = (gx: number, gz: number): number => {
     const cx = Math.max(0, Math.min(size - 1, gx));
@@ -1932,7 +2016,12 @@ function rasterizeHeightfieldIntoBuffer(params: {
       const nnz = nz / nLen;
 
       const ndl = Math.max(0, nnx * dlx + nny * dly + nnz * dlz);
-      const shade = neutralLighting ? 0.90 + 0.14 * ndl : 0.74 + 0.32 * ndl;
+      const sunVis = castShadowGrid ? castShadowGrid[dsmIdx] : 1.0;
+      const shade = photoLidarStyle
+        ? ndl * sunVis
+        : neutralLighting
+          ? 0.90 + 0.14 * ndl
+          : 0.74 + 0.32 * ndl;
 
       const k = j * gridN + i;
       vSx[k] = sx;
@@ -1942,6 +2031,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
       vWy[k] = y;
       vWz[k] = wz;
       vAboveY[k] = Math.max(0, y - groundY);
+      vShadow[k] = sunVis;
       if (sharpenMasks) {
         vTree[k] = sharpenMasks.treeMask[dsmIdx];
       } else {
@@ -2013,7 +2103,8 @@ function rasterizeHeightfieldIntoBuffer(params: {
     let wallG = 208;
     let wallB = 186;
     if (isWallTri) {
-      const wallNdl = Math.max(0, fnx * dlx + fny * dly + fnz * dlz);
+      const wallSunVis = photoLidarStyle ? (vShadow[i0] + vShadow[i1] + vShadow[i2]) / 3 : 1;
+      const wallNdl = Math.max(0, fnx * dlx + fny * dly + fnz * dlz) * (photoLidarStyle ? 0.25 + 0.75 * wallSunVis : 1);
       if (neutralLighting) {
         const lit = 0.84 + 0.16 * wallNdl;
         wallR = 232 * lit;
@@ -2075,13 +2166,58 @@ function rasterizeHeightfieldIntoBuffer(params: {
           g = Math.min(255, Math.round(wallG * mul));
           b = Math.min(255, Math.round(wallB * mul));
         } else {
-          const uu = Math.max(0, Math.min(ow - 1, Math.round(b0 * u0 + b1 * u1 + b2 * u2)));
-          const vv = Math.max(0, Math.min(oh - 1, Math.round(b0 * vv0 + b1 * vv1 + b2 * vv2)));
-          const oIdx = (vv * ow + uu) * 3;
           const sh = b0 * s0 + b1 * s1 + b2 * s2;
-          r = Math.min(255, Math.round(orthoData[oIdx] * sh));
-          g = Math.min(255, Math.round(orthoData[oIdx + 1] * sh));
-          b = Math.min(255, Math.round(orthoData[oIdx + 2] * sh));
+          if (photoLidarStyle) {
+            // Bilinear 12.5 cm/px BD ORTHO sampling (zero pixel stair-stepping at close zoom!)
+            const fu = Math.max(0, Math.min(ow - 1.001, b0 * u0 + b1 * u1 + b2 * u2));
+            const fv = Math.max(0, Math.min(oh - 1.001, b0 * vv0 + b1 * vv1 + b2 * vv2));
+            const u0i = Math.floor(fu);
+            const v0i = Math.floor(fv);
+            const du = fu - u0i;
+            const dv = fv - v0i;
+            const i00 = (v0i * ow + u0i) * 3;
+            const i10 = i00 + 3;
+            const i01 = i00 + ow * 3;
+            const i11 = i01 + 3;
+            const w00 = (1 - du) * (1 - dv);
+            const w10 = du * (1 - dv);
+            const w01 = (1 - du) * dv;
+            const w11 = du * dv;
+            const rawR = orthoData[i00] * w00 + orthoData[i10] * w10 + orthoData[i01] * w01 + orthoData[i11] * w11;
+            const rawG = orthoData[i00 + 1] * w00 + orthoData[i10 + 1] * w10 + orthoData[i01 + 1] * w01 + orthoData[i11 + 1] * w11;
+            const rawB = orthoData[i00 + 2] * w00 + orthoData[i10 + 2] * w10 + orthoData[i01 + 2] * w01 + orthoData[i11 + 2] * w11;
+
+            // High-contrast golden-afternoon 15:30 photographic maquette grading matching LOD 3 Gemini forests!
+            const luma = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
+            const isVeg = rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 190;
+            // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides drop deep!
+            const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.25)), 0.85);
+            if (isVeg) {
+              // Lift natural ortho foliage brightness/warmth on sunlit crests, plunge into velvety dark forest in shadow!
+              const gainR = 0.26 + 1.28 * lit;
+              const gainG = 0.33 + 1.32 * lit;
+              const gainB = 0.28 + 0.68 * lit;
+              const warmBoost = lit > 0.42 ? (lit - 0.42) * 58 : 0;
+              r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.05)));
+              g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.15)));
+              b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.18)));
+            } else {
+              // Roads, clearings, limestone paths & roofs: warm sunlit cream vs crisp cool-slate cast shadow!
+              const gainR = 0.42 + 0.78 * lit;
+              const gainG = 0.45 + 0.73 * lit;
+              const gainB = 0.52 + 0.60 * lit;
+              r = Math.min(255, Math.max(0, Math.round(rawR * gainR)));
+              g = Math.min(255, Math.max(0, Math.round(rawG * gainG)));
+              b = Math.min(255, Math.max(0, Math.round(rawB * gainB)));
+            }
+          } else {
+            const uu = Math.max(0, Math.min(ow - 1, Math.round(b0 * u0 + b1 * u1 + b2 * u2)));
+            const vv = Math.max(0, Math.min(oh - 1, Math.round(b0 * vv0 + b1 * vv1 + b2 * vv2)));
+            const oIdx = (vv * ow + uu) * 3;
+            r = Math.min(255, Math.round(orthoData[oIdx] * sh));
+            g = Math.min(255, Math.round(orthoData[oIdx + 1] * sh));
+            b = Math.min(255, Math.round(orthoData[oIdx + 2] * sh));
+          }
         }
 
         const outIdx = pIdx * 4;
@@ -2329,6 +2465,7 @@ async function buildExactIsometricOrthoLidarGuide(
   orientation: MapOrientation,
   neutralLighting: boolean,
   useCleanSynth: boolean,
+  photoLidarStyle = false,
 ): Promise<CleanGuideBuildResult> {
   const coreSpanM = spec.spanM;
   const outerSpanM = coreSpanM * 3;
@@ -2364,7 +2501,7 @@ async function buildExactIsometricOrthoLidarGuide(
   innerDsm.centerE = spec.centerE;
   innerDsm.centerN = spec.centerN;
 
-  const outPx = 1536;
+  const outPx = photoLidarStyle ? 2048 : 1536;
   const outRgba = new Uint8Array(outPx * outPx * 4);
   for (let i = 0; i < outPx * outPx; i++) {
     outRgba[i * 4] = 216;
@@ -2386,7 +2523,8 @@ async function buildExactIsometricOrthoLidarGuide(
     orientation,
     neutralLighting,
     depthBias: 0.35,
-    stepCells: 2,
+    stepCells: photoLidarStyle ? 1 : 2,
+    photoLidarStyle,
   });
 
   // Pass 2 (PHOTO-REALISTIC 1:1 CORE): 100% REAL 12.5 cm/px IGN BD ORTHO draped onto BD-TOPO-edge-sharpened 0.5 m LiDAR HD!
@@ -2410,11 +2548,18 @@ async function buildExactIsometricOrthoLidarGuide(
     depthBias: 0,
     stepCells: 1,
     sharpenMasks,
+    outerDsm,
+    photoLidarStyle,
   });
 
-  const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
-    .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
-    .toBuffer();
+  const guideJpeg = photoLidarStyle
+    ? await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
+        .sharpen({ sigma: 0.9, m1: 1.2, m2: 2.2 })
+        .png()
+        .toBuffer()
+    : await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
+        .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
+        .toBuffer();
   const waterRatio = computeWaterRatioFromPolygons(vectors.waterPolygons, coreSpanM);
 
   // For LOD 3 (256 m), also export 1024 px pre-baked WebGL G-buffers (nrm/hao/alb) via synthesizeIgnVectorMultipass
@@ -2992,6 +3137,21 @@ async function main(): Promise<void> {
 
   if (opts.onlyKeys && opts.onlyKeys.size > 0) {
     targetSpecs = targetSpecs.filter((item) => opts.onlyKeys!.has(makeMiniworldTileKey(item.spec.ix, item.spec.iy, opts.lod)));
+    const present = new Set(targetSpecs.map((item) => makeMiniworldTileKey(item.spec.ix, item.spec.iy, opts.lod)));
+    for (const rawKey of opts.onlyKeys) {
+      if (present.has(rawKey)) continue;
+      const m = /^lod([23])_(-?\d+)_(-?\d+)$/.exec(rawKey);
+      if (m && Number(m[1]) === opts.lod) {
+        const ix = Number(m[2]);
+        const iy = Number(m[3]);
+        const spec = makePyramidTile(opts.lod, ix, iy);
+        targetSpecs.push({
+          spec,
+          label: `Hors Bordeaux · ${rawKey} (${spec.centerE}E / ${spec.centerN}N)`,
+        });
+        present.add(rawKey);
+      }
+    }
     selectionSource += ` [filtré --only: ${targetSpecs.length} dalle(s)]`;
   }
 
@@ -3758,21 +3918,25 @@ async function main(): Promise<void> {
   const tileSpanLabel = opts.lod === 3 ? '256 m (LOD 3 ultra-fin · 9 cm/px)' : '512 m (LOD 2 · 18,5 cm/px)';
 
   console.log('===================================================================');
-  console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP)`);
+  if (opts.photoLidarOnly) {
+    console.log(` Photo-LiDAR HD 15h30 (0,00 € IA) — ${opts.orientation}, dalles ${tileSpanLabel}, 2048×2048 WebP`);
+  } else {
+    console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP)`);
+  }
   console.log('===================================================================');
   console.log(` Source périmètre   : ${selectionSource}${opts.shardCount > 1 ? ` · Tranche ${opts.shardIndex}/${opts.shardCount}` : ''}`);
   console.log(` Base géométrique   : ${opts.useCleanSynth ? 'Photo réelle BD ORTHO 12,5 cm/px + LiDAR HD 0,5 m arêtes nettoyées BD TOPO' : 'Photo réelle BD ORTHO + LiDAR MNS brut'}`);
-  console.log(` Style visuel       : ${opts.style === 'ligne-claire' ? 'LIGNE CLAIRE / MINIWORLD (encré ultra-net, aplats lumineux)' : 'Maquette photo 4K'}`);
+  console.log(` Style visuel       : ${opts.photoLidarOnly ? 'Photo-LiDAR HD 15h30 Nature (ombres portées LiDAR 3D, 0 € IA)' : opts.style === 'ligne-claire' ? 'LIGNE CLAIRE / MINIWORLD (encré ultra-net, aplats lumineux)' : 'Maquette photo 4K'}`);
   console.log(` Style Master       : ${styleMasterJpeg ? styleMasterRelPath : 'ABSENT'}`);
-  console.log(` Pipeline QA        : Stage A Math 4-quadrants + ${opts.autoSnap ? 'Stage B Auto-Snap 4K' : 'No Snap'} + ${opts.visionQa ? `Stage C Vision QA (${VISION_QA_MODEL_NAME})` : 'No Vision QA'} + ${opts.allowFallback ? 'Fallback autorisé' : 'Stage D Quarantaine stricte'}`);
-  console.log(` Harmonisation RGB  : ${opts.harmonizeColors && opts.style !== 'ligne-claire' && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
+  console.log(` Pipeline QA        : ${opts.photoLidarOnly ? 'Déterministe 1:1 IGN (0 hallucination, 0 € IA)' : `Stage A Math 4-quadrants + ${opts.autoSnap ? 'Stage B Auto-Snap 4K' : 'No Snap'} + ${opts.visionQa ? `Stage C Vision QA (${VISION_QA_MODEL_NAME})` : 'No Vision QA'} + ${opts.allowFallback ? 'Fallback autorisé' : 'Stage D Quarantaine stricte'}`}`);
+  console.log(` Harmonisation RGB  : ${opts.photoLidarOnly ? 'Étalonnage végétation/pierre 15h30 natif' : opts.harmonizeColors && opts.style !== 'ligne-claire' && masterStats ? 'Activée (calée sur Style Master)' : 'Désactivée'}`);
   console.log(` Stockage durable   : ${bunny && opts.upload ? `Bunny Storage (${bunny.zone}/${bunnyOrientRel})${opts.bunnyOnly ? ' [Bunny uniquement]' : ' [+ local]'}` : 'Local uniquement (ajoutez --upload pour Bunny)'}`);
   console.log(` Dalles dans tranche: ${shardedSpecs.length} (total sélection: ${targetSpecs.length})`);
   console.log(` Déjà sur Bunny     : ${existingOnBunny.size} | Déjà locales: ${existingOnDisk.size}${opts.force ? ' (--force actif)' : ' (ignorées = 0 €)'}`);
   console.log(` À générer ce run   : ${todo.length} (plafond --max-tiles=${opts.maxTiles})`);
   console.log(` Mode éclairage     : ${opts.neutralLighting ? 'Option B (albédo neutre)' : 'Option A (lumière dorée 15h30 maquette)'}`);
-  console.log(` Panoramax façades  : ${opts.usePanoramax ? 'Activé' : 'Désactivé'}`);
-  console.log(` Coût estimé (API)  : ~${estStdEur} € (~$${estStdUsd} Standard) | ~${estBatchEur} € en Batch (-50%)`);
+  console.log(` Panoramax façades  : ${opts.photoLidarOnly ? 'Désactivé (0 €)' : opts.usePanoramax ? 'Activé' : 'Désactivé'}`);
+  console.log(` Coût estimé (API)  : ${opts.photoLidarOnly ? '0,00 € (Photo-LiDAR 100 % IGN)' : `~${estStdEur} € (~$${estStdUsd} Standard) | ~${estBatchEur} € en Batch (-50%)`}`);
   console.log(` Durée estimée      : ~${estMins} min (concurrence ${opts.concurrency})`);
 
   if (opts.dryRun) {
@@ -3796,17 +3960,19 @@ async function main(): Promise<void> {
   }
 
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
+  if (!apiKey && !opts.photoLidarOnly) {
     throw new Error('GEMINI_API_KEY manquante dans .env ou les variables d’environnement.');
   }
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  const ai = opts.photoLidarOnly
+    ? null
+    : new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
 
   const orientSmDir = path.join(orientDir, 'sm');
   if (!opts.bunnyOnly) {
@@ -3894,6 +4060,66 @@ async function main(): Promise<void> {
       const t0 = Date.now();
 
       try {
+        if (opts.photoLidarOnly) {
+          console.log(
+            `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Photo-LiDAR HD 15h30 (0 € IA · ${spec.spanM} m · 2048px)…`,
+          );
+          const { guideJpeg, synthPasses1024 } = await buildExactIsometricOrthoLidarGuide(
+            spec,
+            opts.orientation,
+            false,
+            opts.useCleanSynth,
+            true,
+          );
+          const webpBuf = await sharp(guideJpeg).webp({ quality: 90, effort: 5 }).toBuffer();
+          const [smWebpBuf, mdWebpBuf] = await Promise.all([
+            makeDerivedTierWebp(webpBuf, 512, 84),
+            makeDerivedTierWebp(webpBuf, 1024, 85),
+          ]);
+          const lgWebpBuf = webpBuf;
+
+          if (bunny && opts.upload) {
+            const uploads: Array<Promise<void>> = [
+              uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
+              uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
+              uploadToBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`, mdWebpBuf, 'image/webp'),
+              uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key}.webp`, lgWebpBuf, 'image/webp'),
+            ];
+            if (synthPasses1024) {
+              const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
+              uploads.push(
+                uploadToBunny(bunny, rel.albedo, synthPasses1024.albedoWebp, 'image/webp'),
+                uploadToBunny(bunny, rel.normal, synthPasses1024.normalWebp, 'image/webp'),
+                uploadToBunny(bunny, rel.heightAo, synthPasses1024.heightAoPng, 'image/png'),
+              );
+            }
+            await Promise.all(uploads);
+          }
+
+          if (!opts.bunnyOnly) {
+            await Promise.all([
+              fs.mkdir(path.join(orientDir, 'md'), { recursive: true }),
+              fs.mkdir(path.join(orientDir, 'lg'), { recursive: true }),
+            ]);
+            await Promise.all([
+              fs.writeFile(path.join(orientDir, `${key}.webp`), webpBuf),
+              fs.writeFile(path.join(orientSmDir, `${key}.webp`), smWebpBuf),
+              fs.writeFile(path.join(orientDir, 'md', `${key}.webp`), mdWebpBuf),
+              fs.writeFile(path.join(orientDir, 'lg', `${key}.webp`), lgWebpBuf),
+            ]);
+          }
+
+          await registerTileInManifest(key);
+          completed++;
+          const sec = ((Date.now() - t0) / 1000).toFixed(1);
+          const kb = Math.round(webpBuf.byteLength / 1024);
+          const smKb = Math.round(smWebpBuf.byteLength / 1024);
+          console.log(
+            `[W${workerId}] PHOTO-LIDAR 0 € ${key} (${kb} Ko 2K + ${smKb} Ko 512px${bunny && opts.upload ? ' -> Bunny' : ''}, ${sec} s) — ${completed}/${todo.length}`,
+          );
+          continue;
+        }
+
         console.log(
           `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Guide ${opts.useCleanSynth ? 'architectural nettoyé BD TOPO + LiDAR' : 'MNS brut'} 1536px (${spec.spanM} m)…`,
         );
@@ -3928,7 +4154,7 @@ async function main(): Promise<void> {
           `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${neighborCount} voisin(s) 1:1 + ${effectivePanoramax.length} Panoramax${waterRatio >= 0.2 ? ` · FLUVIAL ${Math.round(waterRatio * 100)}% eau` : ''})…`,
         );
         const { webpBuf, qaEntry } = await generateMiniworldTile({
-          ai,
+          ai: ai!,
           style: opts.style,
           styleMasterJpeg,
           masterStats,
@@ -4037,8 +4263,8 @@ async function main(): Promise<void> {
   const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
   console.log('===================================================================');
   console.log(
-    ` Terminé en ${totalSec} s : ${completed} dalle(s) QA PASS, ${quarantined} en QUARANTAINE, ${failed} erreur(s), coût estimé ~${(
-      completed * price.stdEur
+    ` Terminé en ${totalSec} s : ${completed} dalle(s) ${opts.photoLidarOnly ? 'Photo-LiDAR 0 €' : 'QA PASS'}, ${quarantined} en QUARANTAINE, ${failed} erreur(s), coût estimé ~${(
+      opts.photoLidarOnly ? 0 : completed * price.stdEur
     ).toFixed(2)} €`,
   );
   console.log(` Rapport QA         : ${qaReportPath}`);

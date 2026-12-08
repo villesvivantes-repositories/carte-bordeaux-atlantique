@@ -11,6 +11,7 @@ on:
         options:
           - reconstruire-manifeste
           - reconstruire-pyramide-zooms
+          - photo-lidar-nature
           - auditer-dalles-lod2
           - restaurer-7-dalles-photo
           - verifier-et-reparer-lod3
@@ -362,9 +363,44 @@ jobs:
           --upload
           --bunny-only
 
+  photo-lidar-nature:
+    if: ${{ inputs.mode == 'photo-lidar-nature' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Générer les dalles Nature Photo-LiDAR HD 15h30 (0,00 € IA -> Bunny Storage)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          ONLY_KEYS: ${{ inputs.only_keys }}
+        run: |
+          if [ -z "$ONLY_KEYS" ]; then
+            echo "only_keys requis pour photo-lidar-nature (ex: lod3_268_158,lod3_268_159)"
+            exit 1
+          fi
+          TARGET_LOD="--lod=2"
+          if [[ "$ONLY_KEYS" == lod3_* ]]; then
+            TARGET_LOD="--lod=3"
+          fi
+          npm run bake:miniworld:bordeaux -- \
+            $TARGET_LOD \
+            --orientation=${{ inputs.orientation }} \
+            --only="$ONLY_KEYS" \
+            --photo-lidar-only \
+            --force \
+            --concurrency=3 \
+            --upload \
+            --bunny-only
+
   rebuild-manifest:
     if: ${{ always() && !cancelled() && inputs.mode != 'auditer-dalles-lod2' }}
-    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale, compose-pyramid]
+    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale, compose-pyramid, photo-lidar-nature]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
