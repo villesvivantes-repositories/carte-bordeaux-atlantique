@@ -114,8 +114,8 @@ const LOD2_ENTER_ZOOM = 0.22;
 const LOD2_EXIT_ZOOM = 0.18;
 const LOD2_FULL_SYNTH_ZOOM = 0.44;
 const MINIWORLD_FULL_ENTER_ZOOM = 0.50;
-const LOD3_ENTER_ZOOM = 0.46;
-const LOD3_EXIT_ZOOM = 0.38;
+const LOD3_ENTER_ZOOM = 0.80;
+const LOD3_EXIT_ZOOM = 0.68;
 const FREE3D_MIN_ZOOM = 0.34;
 const CLOSEUP_HD_ZOOM = 0.90;
 
@@ -2611,14 +2611,14 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
     const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3 & 4. Homogeneous LOD 2 (512 m) production grid by default — experimental partial LOD 3 patch opt-in via ?lod3=1
-    // (prevents mixed-style LOD 3 tiles from slicing across monuments like Basilique Saint-Michel & Porte de Bourgogne!)
+    // 3 & 4. Production LOD 3 (256 m · 9 cm/px) enabled by default at close-up zoom (z >= 0.80),
+    // with automatic seamless LOD 2 (512 m) fallback on any tile outside the LOD 3 coverage (opt-out via ?lod3=0)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
     const availMiniworld = miniworldManifestRef.current.get(orient);
     const hasMiniworldKey = (t: PyramidTileSpec) =>
       Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, t.lod === 3 ? 3 : 2)));
     const enableLod3Overlay =
-      typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lod3') === '1';
+      typeof window === 'undefined' || new URLSearchParams(window.location.search).get('lod3') !== '0';
     const wantLod3 = enableLod3Overlay && z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
     const isLod2CoveredByLod3 = (ix2: number, iy2: number): boolean => {
       if (!wantLod3 || !availMiniworld) return false;
