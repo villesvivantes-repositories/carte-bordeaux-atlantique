@@ -1946,12 +1946,59 @@ async function harmonizeTileToMaster(
 
 interface CleanGuideBuildResult {
   guideJpeg: Buffer;
+  /** Exact fraction [0..1] of the tile core covered by IGN hydro water polygons */
+  waterRatio: number;
   /** Optional pre-baked 1024 px G-buffer passes (ready to upload to Bunny synth/v2/{spanM} at 0 €!) */
   synthPasses1024?: {
     albedoWebp: Buffer;
     normalWebp: Buffer;
     heightAoPng: Buffer;
   };
+}
+
+function computeWaterRatioFromPolygons(
+  waterPolygons: VectorLayerPackClient['waterPolygons'],
+  spanM: number,
+): number {
+  if (!waterPolygons || waterPolygons.length === 0) return 0;
+  const sz = 128;
+  const halfM = spanM * 0.5;
+  const scale = sz / spanM;
+  const canvas = createCanvas(sz, sz);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, sz, sz);
+  ctx.fillStyle = '#ffffff';
+  for (const poly of waterPolygons) {
+    if (!poly.ring || poly.ring.length < 3) continue;
+    ctx.beginPath();
+    for (let i = 0; i < poly.ring.length; i++) {
+      const sx = (poly.ring[i][0] + halfM) * scale;
+      const sy = (poly.ring[i][1] + halfM) * scale;
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.closePath();
+    if (poly.holes) {
+      for (const hole of poly.holes) {
+        if (!hole || hole.length < 3) continue;
+        for (let i = 0; i < hole.length; i++) {
+          const sx = (hole[i][0] + halfM) * scale;
+          const sy = (hole[i][1] + halfM) * scale;
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.closePath();
+      }
+    }
+    ctx.fill('evenodd');
+  }
+  const data = ctx.getImageData(0, 0, sz, sz).data;
+  let waterPx = 0;
+  for (let i = 0; i < sz * sz; i++) {
+    if (data[i * 4] > 127) waterPx++;
+  }
+  return waterPx / (sz * sz);
 }
 
 /**
@@ -2053,6 +2100,7 @@ async function buildExactIsometricOrthoLidarGuide(
   const guideJpeg = await sharp(outRgba, { raw: { width: outPx, height: outPx, channels: 4 } })
     .jpeg({ quality: 93, chromaSubsampling: '4:4:4' })
     .toBuffer();
+  const waterRatio = computeWaterRatioFromPolygons(vectors.waterPolygons, coreSpanM);
 
   // For LOD 3 (256 m), also export 1024 px pre-baked WebGL G-buffers (nrm/hao/alb) via synthesizeIgnVectorMultipass
   // so WebGL loads the tile in ~50 ms directly from Bunny CDN with pixel-exact shadows & diamond clipping!
@@ -2100,7 +2148,7 @@ async function buildExactIsometricOrthoLidarGuide(
     synthPasses1024 = { albedoWebp, normalWebp, heightAoPng };
   }
 
-  return { guideJpeg, synthPasses1024 };
+  return { guideJpeg, waterRatio, synthPasses1024 };
 }
 
 async function fetchPanoramaxRefs(
@@ -2161,6 +2209,8 @@ async function generateMiniworldTile(params: {
   /** Optional guide with already-validated neighbor tiles composited outside the central diamond for 1:1 scale & seam anchoring */
   promptGuideJpeg?: Buffer;
   neighborCount?: number;
+  /** Fraction [0..1] of the tile covered by river/water polygons (enables strict open-river anti-hallucination lock) */
+  waterRatio?: number;
   panoramaxRefs: Array<{ data: string; mimeType: string }>;
   spec: PyramidTileSpec;
   orientation: MapOrientation;
@@ -2202,6 +2252,7 @@ async function generateMiniworldTile(params: {
   const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
   const inputGuideForModel = params.promptGuideJpeg ?? guideJpeg;
   const neighborCount = params.neighborCount ?? 0;
+  const waterRatio = params.waterRatio ?? 0;
   parts.push({
     inlineData: {
       data: inputGuideForModel.toString('base64'),
@@ -2283,7 +2334,12 @@ async function generateMiniworldTile(params: {
         '5. ZERO INFRASTRUCTURE HALLUCINATION & STRICT BUILDING GRANULARITY LOCK: NEVER invent highway tunnels, sunken road underpasses, dark road pits, extra traffic lanes, new bridges, or fake piers in the Garonne river! NEVER merge 3-4 small Bordeaux townhouses into 1 giant oversized building — every single house width, roof division, and window scale MUST match IMAGE #1 pixel-for-pixel!',
         ...(neighborCount > 0
           ? [
-              `6. NEIGHBOR-LOCKED SEAM & SCALE ANCHORING (${neighborCount} real adjacent Bordeaux tile(s) embedded outside the central diamond of IMAGE #1): The outer corners of IMAGE #1 show the EXACT already-published neighbor tiles at 1:1 scale. Match their EXACT building/window scale, roof color, street width, tram tracks, and sunlight seamlessly across all 4 diamond edges so tile boundaries are 100% invisible!`,
+              `6. NEIGHBOR-LOCKED SEAM, SCALE & FULL INTERIOR STYLIZATION (${neighborCount} real adjacent Bordeaux tile(s) embedded outside the central diamond of IMAGE #1): The outer corners of IMAGE #1 show the EXACT already-published neighbor tiles at 1:1 scale. Match their EXACT building/window scale, roof color, street width, tram tracks, and warm golden-afternoon sunlight seamlessly across all 4 diamond edges so tile boundaries are 100% invisible! CRITICAL: You MUST fully restore and transform 100% of the dry land, buildings, roads, quays, and foliage INSIDE the central diamond into this exact same luminous warm golden-afternoon maquette style — NEVER leave raw grey/muted LiDAR patches, muddy orthophoto smears, or a visible seam line along the diamond boundary!`,
+            ]
+          : []),
+        ...(waterRatio >= 0.2
+          ? [
+              `7. STRICT OPEN-RIVER & WATERFRONT ANTI-HALLUCINATION LOCK (${Math.round(waterRatio * 100)}% of this tile is real open Garonne river water): Keep EVERY SINGLE pixel of open river water visible in IMAGE #1 as 100% PURE, FLAT, CONTINUOUS, EMPTY silty-amber/olive-ochre Garonne river water with subtle gentle ripples matching the adjacent river tiles seamlessly across the diamond edges. ABSOLUTELY FORBIDDEN on water: ZERO invented buildings, ZERO invented urban plazas, ZERO invented islands or sandbars, ZERO fake piers/docks, ZERO invented bridges, and ZERO hallucinated boats/barges! Meanwhile, fully stylize EVERY piece of real dry land, quay wall, promenade, road, tree, and building on the riverbanks into razor-sharp warm golden-afternoon 15:30 Bordeaux maquette style with ZERO raw grey LiDAR texture left behind!`,
             ]
           : []),
         lightingLine,
@@ -3159,7 +3215,9 @@ async function main(): Promise<void> {
           buildExactIsometricOrthoLidarGuide(spec, opts.orientation, opts.neutralLighting, opts.useCleanSynth),
           opts.usePanoramax ? fetchPanoramaxRefs(spec.centerE, spec.centerN) : Promise.resolve([]),
         ]);
-        const { guideJpeg, synthPasses1024 } = guideResult;
+        const { guideJpeg, waterRatio, synthPasses1024 } = guideResult;
+        // On river-dominated tiles (>= 35% water), drop street-level Panoramax building photos so they don't bias Gemini into inventing urban plazas in the river!
+        const effectivePanoramax = waterRatio >= 0.35 ? [] : panoramaxRefs;
         const { stitchedGuideJpeg, neighborCount } = await compositeNeighborsAroundGuide({
           guideJpeg,
           spec,
@@ -3177,7 +3235,7 @@ async function main(): Promise<void> {
         }
 
         console.log(
-          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${neighborCount} voisin(s) 1:1 + ${panoramaxRefs.length} Panoramax)…`,
+          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${neighborCount} voisin(s) 1:1 + ${effectivePanoramax.length} Panoramax${waterRatio >= 0.2 ? ` · FLUVIAL ${Math.round(waterRatio * 100)}% eau` : ''})…`,
         );
         const { webpBuf, qaEntry } = await generateMiniworldTile({
           ai,
@@ -3187,7 +3245,8 @@ async function main(): Promise<void> {
           guideJpeg,
           promptGuideJpeg: stitchedGuideJpeg,
           neighborCount,
-          panoramaxRefs,
+          waterRatio,
+          panoramaxRefs: effectivePanoramax,
           spec,
           orientation: opts.orientation,
           res: opts.res,
