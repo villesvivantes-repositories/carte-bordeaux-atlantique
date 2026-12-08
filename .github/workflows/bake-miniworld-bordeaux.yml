@@ -175,14 +175,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Générer les dalles 4K (tranche ${{ matrix.shard }}/4 -> Bunny Storage)
+      - name: Générer les dalles 4K (tranche ${{ matrix.shard }}/6 -> Bunny Storage)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
@@ -197,12 +197,19 @@ jobs:
           --style=${{ inputs.style }}
           --res=4K
           --orientation=${{ inputs.orientation }}
-          --shard=${{ matrix.shard }}/4
+          --shard=${{ matrix.shard }}/6
           --concurrency=2
           --upload
           --bunny-only
           $SCOPE_FLAG
           $FORCE_FLAG
+      - name: Publier le rapport QA JSON de la tranche en artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-bake-${{ inputs.mode }}-${{ inputs.orientation }}-shard-${{ matrix.shard }}
+          path: miniworld-work/qa-report-*.json
+          if-no-files-found: warn
 
   extend-lod3-and-repair:
     if: ${{ inputs.mode == 'etendre-12-dalles-lod3-et-reparer' }}
@@ -297,8 +304,12 @@ jobs:
           ONLY_KEYS: ${{ inputs.only_keys }}
         run: |
           if [ -n "$ONLY_KEYS" ]; then
+            TARGET_LOD="--lod=2"
+            if [[ "$ONLY_KEYS" == lod3_* ]]; then
+              TARGET_LOD="--lod=3"
+            fi
             npm run bake:miniworld:bordeaux -- \
-              --lod=2 \
+              $TARGET_LOD \
               --style=${{ inputs.style }} \
               --res=4K \
               --orientation=${{ inputs.orientation }} \

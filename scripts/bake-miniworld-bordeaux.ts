@@ -3472,8 +3472,17 @@ async function main(): Promise<void> {
   let failed = 0;
   let manifestLock: Promise<void> = Promise.resolve();
   const startedAt = Date.now();
+  const freshPilotLod3Set = new Set(PILOT_LOD3_TILE_COORDS.map((p) => makeMiniworldTileKey(p.ix, p.iy, 3)));
   const excludedNeighborKeys = new Set<string>(
-    badScaleKeys ? Array.from(badScaleKeys) : opts.force && opts.onlyKeys ? Array.from(opts.onlyKeys) : [],
+    badScaleKeys
+      ? Array.from(badScaleKeys)
+      : opts.force
+        ? opts.onlyKeys
+          ? Array.from(opts.onlyKeys)
+          : targetSpecs
+              .map(({ spec }) => makeMiniworldTileKey(spec.ix, spec.iy, opts.lod))
+              .filter((k) => !(opts.lod === 3 && freshPilotLod3Set.has(k)))
+        : [],
   );
 
   const registerTileInManifest = async (key: string): Promise<void> => {
@@ -3522,17 +3531,21 @@ async function main(): Promise<void> {
         const { guideJpeg, waterRatio, synthPasses1024 } = guideResult;
         // On river-dominated tiles (>= 35% water), drop street-level Panoramax building photos so they don't bias Gemini into inventing urban plazas in the river!
         const effectivePanoramax = waterRatio >= 0.35 ? [] : panoramaxRefs;
-        const { stitchedGuideJpeg, neighborCount } = await compositeNeighborsAroundGuide({
-          guideJpeg,
-          spec,
-          lod: opts.lod,
-          orientation: opts.orientation,
-          bunny,
-          bunnyOrientRel,
-          orientDir,
-          validNeighborKeys: orientSet,
-          excludedKeys: excludedNeighborKeys.size > 0 ? excludedNeighborKeys : null,
-        });
+        // On open-water tiles (>= 70% Garonne), skip outer neighbor compositing so adjacent river water edges don't induce 4-quadrant water seams in Gemini!
+        const { stitchedGuideJpeg, neighborCount } =
+          waterRatio >= 0.7
+            ? { stitchedGuideJpeg: guideJpeg, neighborCount: 0 }
+            : await compositeNeighborsAroundGuide({
+                guideJpeg,
+                spec,
+                lod: opts.lod,
+                orientation: opts.orientation,
+                bunny,
+                bunnyOrientRel,
+                orientDir,
+                validNeighborKeys: orientSet,
+                excludedKeys: excludedNeighborKeys.size > 0 ? excludedNeighborKeys : null,
+              });
 
         if (opts.saveGuides) {
           await fs.writeFile(path.join(guideDir, `${key}_guide.jpg`), stitchedGuideJpeg);
