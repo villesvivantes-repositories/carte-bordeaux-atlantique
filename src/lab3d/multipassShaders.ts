@@ -627,7 +627,9 @@ export function createMultipassPainterlyMaterial(
           vec3 mwHao = vec3(0.0, 1.0, 0.0);
           if (uHasGbuffer > 0.5) {
             mwHao = texture2D(uHeightAoMap, mapUv).rgb;
-            if (mwHao.g <= (uTransparentBg > 0.5 ? 0.66 : 0.14)) {
+            // Threshold 0.32 (< 0.50 bilinear midpoint!) seals the 1px transparent crack between adjacent diamonds
+            // with a clean ~0.4-texel opaque overlap (Miniworld albedo is full-bleed with zero dark border).
+            if (mwHao.g <= (uTransparentBg > 0.5 ? 0.32 : 0.14)) {
               if (uTransparentBg > 0.5) discard;
               gl_FragColor = vec4(paperBg, 1.0);
               return;
@@ -636,9 +638,9 @@ export function createMultipassPainterlyMaterial(
           } else if (uTransparentBg > 0.5) {
             vec2 d = abs(mapUv - 0.5);
             if (uIsPlan > 0.5) {
-              if (d.x > 0.4708 || d.y > 0.4708) discard;
+              if (d.x > 0.4718 || d.y > 0.4718) discard;
             } else {
-              float rx = 0.4775;
+              float rx = 0.4785;
               float ry = rx * 0.57735027;
               if (d.x / rx + d.y / ry > 1.0) discard;
             }
@@ -660,28 +662,61 @@ export function createMultipassPainterlyMaterial(
           // Eliminates 100% of tile squares, 1px diagonal hairlines, hallucinated AI piers in river, and cut AI water shadows
           // by using the exact IGN BD TOPO water mask (mwHao.b) + real 8-step LiDAR cast shadows (mwHao.r) from bridges & quays!
           if (uHasGbuffer > 0.5 && mwHeight <= 0.16) {
-            // Un-blend bilinear 1px diamond border fade (where g in [0.66..0.96] mixes water b=12 with outside b=0) -> 0 hairlines!
-            float bUnblended = mwHao.g < 0.96 ? (mwHao.b / max(0.66, mwHao.g)) : mwHao.b;
+            // Un-blend bilinear diamond border fade (where g in [0.32..0.96] mixes water b=12 with outside b=0) -> 0 hairlines!
+            float bUnblended = mwHao.g < 0.96 ? (mwHao.b / max(0.32, mwHao.g)) : mwHao.b;
             float bByte = bUnblended * 255.0;
+            bool nearDiamondEdge = false;
+
+            // Recover the 1.8 m terrainMaskPadM outer diamond ribbon + Canvas2D AA edge (where b ramps 12->0 through
+            // [6.5..11.1] or b/g rounds to [16..28], which otherwise falls through to raw mwAlb and draws a 1px X-line!).
+            if (bByte <= 28.0 && mwHeight <= 0.12) {
+              vec2 eOff = uTexelSize * 7.5;
+              vec2 d0 = uIsPlan > 0.5 ? vec2( 1.0,  0.0) : vec2( 0.5,  0.866);
+              vec2 d1 = uIsPlan > 0.5 ? vec2(-1.0,  0.0) : vec2(-0.5,  0.866);
+              vec2 d2 = uIsPlan > 0.5 ? vec2( 0.0,  1.0) : vec2( 0.5, -0.866);
+              vec2 d3 = uIsPlan > 0.5 ? vec2( 0.0, -1.0) : vec2(-0.5, -0.866);
+              vec2 outVec = vec2(0.0);
+              if (texture2D(uHeightAoMap, clamp(mapUv + d0 * eOff, vec2(0.001), vec2(0.999))).g <= 0.32) outVec += d0;
+              if (texture2D(uHeightAoMap, clamp(mapUv + d1 * eOff, vec2(0.001), vec2(0.999))).g <= 0.32) outVec += d1;
+              if (texture2D(uHeightAoMap, clamp(mapUv + d2 * eOff, vec2(0.001), vec2(0.999))).g <= 0.32) outVec += d2;
+              if (texture2D(uHeightAoMap, clamp(mapUv + d3 * eOff, vec2(0.001), vec2(0.999))).g <= 0.32) outVec += d3;
+              float outLen = length(outVec);
+              if (outLen > 0.1) {
+                nearDiamondEdge = true;
+                if (bByte < 11.2 || bByte > 15.8) {
+                  vec2 inDir = -(outVec / outLen);
+                  vec3 inH = texture2D(uHeightAoMap, clamp(mapUv + inDir * (uTexelSize * 10.0), vec2(0.001), vec2(0.999))).rgb;
+                  float inB = (inH.g > 0.50 ? (inH.g < 0.96 ? inH.b / inH.g : inH.b) : 0.0) * 255.0;
+                  if (inH.r <= 0.12 && inB >= 11.2 && inB <= 15.8) {
+                    bByte = inB;
+                    bUnblended = inB / 255.0;
+                  }
+                }
+              }
+            }
+
             if (bByte >= 6.5 && bByte <= 15.8) {
               // 4-neighbor guard against 1-texel Canvas2D AA fringes next to quay walls (128) or trees (255).
-              // Neighbors outside the tile diamond (g <= 0.66) are treated as valid water so 0 diagonal 1px hairlines appear!
+              // Un-blend every in-diamond neighbor and treat outside-diamond neighbors (g <= 0.32) as valid water -> 0 seam lines!
               vec2 hOff = uTexelSize * 1.15;
               vec3 nR = texture2D(uHeightAoMap, clamp(mapUv + vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
               vec3 nL = texture2D(uHeightAoMap, clamp(mapUv - vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
               vec3 nU = texture2D(uHeightAoMap, clamp(mapUv + vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
               vec3 nD = texture2D(uHeightAoMap, clamp(mapUv - vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
-              float bR = nR.g > 0.66 ? nR.b : mwHao.b;
-              float bL = nL.g > 0.66 ? nL.b : mwHao.b;
-              float bU = nU.g > 0.66 ? nU.b : mwHao.b;
-              float bD = nD.g > 0.66 ? nD.b : mwHao.b;
+              float bR = nR.g > 0.32 ? (nR.g < 0.96 ? nR.b / max(0.32, nR.g) : nR.b) : bUnblended;
+              float bL = nL.g > 0.32 ? (nL.g < 0.96 ? nL.b / max(0.32, nL.g) : nL.b) : bUnblended;
+              float bU = nU.g > 0.32 ? (nU.g < 0.96 ? nU.b / max(0.32, nU.g) : nU.b) : bUnblended;
+              float bD = nD.g > 0.32 ? (nD.g < 0.96 ? nD.b / max(0.32, nD.g) : nD.b) : bUnblended;
               float maxNb = max(max(bR, bL), max(bU, bD));
               if (maxNb <= 0.46) {
-                float wHits =
-                  step(6.5, bR * 255.0) * step(bR * 255.0, 15.8) +
-                  step(6.5, bL * 255.0) * step(bL * 255.0, 15.8) +
-                  step(6.5, bU * 255.0) * step(bU * 255.0, 15.8) +
-                  step(6.5, bD * 255.0) * step(bD * 255.0, 15.8);
+                float wHits = nearDiamondEdge
+                  ? 4.0
+                  : (
+                    step(6.5, bR * 255.0) * step(bR * 255.0, 15.8) +
+                    step(6.5, bL * 255.0) * step(bL * 255.0, 15.8) +
+                    step(6.5, bU * 255.0) * step(bU * 255.0, 15.8) +
+                    step(6.5, bD * 255.0) * step(bD * 255.0, 15.8)
+                  );
                 if (wHits >= 2.0) {
                   float riverFlow = noise2(mosaicUv * 18.0 + vec2(1.7, -2.3)) * 0.65 +
                                     noise2(mosaicUv * 42.0 + vec2(-3.1, 2.6)) * 0.35;
@@ -776,7 +811,8 @@ export function createMultipassPainterlyMaterial(
         vec3 N = decodeNormal(sampleUv);
 
         // Detect transparent/empty background pixels outside tile diamond (exact AO=0 mask on IGN synth)
-        float emptyAoThresh = uTransparentBg > 0.5 ? 0.66 : 0.14;
+        // Threshold 0.42 (< 0.50 bilinear midpoint) seals 1px diagonal cracks while albedo/normal extend +4.5 m past clip!
+        float emptyAoThresh = uTransparentBg > 0.5 ? 0.42 : 0.14;
         float isEmptyBg = (uPackVersion < 0.5)
           ? step(rawAo, emptyAoThresh)
           : step(length(albSrgb), 0.024) * step(heightVal, 0.005);

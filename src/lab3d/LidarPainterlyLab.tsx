@@ -766,6 +766,14 @@ function isPowerOfTwoDim(v: number): boolean {
   return v > 0 && (v & (v - 1)) === 0;
 }
 
+function isUsableBitmap(bmp: unknown): boolean {
+  if (!bmp) return false;
+  if (typeof ImageBitmap !== 'undefined' && bmp instanceof ImageBitmap) {
+    return bmp.width > 0 && bmp.height > 0;
+  }
+  return true;
+}
+
 function makePassTexture(
   source: MultipassBitmapSource,
   allowMipmaps = false,
@@ -1446,9 +1454,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const caps = rendererRef.current?.capabilities;
       const isWebGL2 = caps?.isWebGL2 ?? true;
       const maxAniso = Math.min(8, caps?.getMaxAnisotropy?.() ?? 4);
-      const hasDirectMiniworld = Boolean(item.miniworldBitmap && item.miniworldTier);
+      const hasDirectMiniworld = Boolean(
+        item.miniworldBitmap && isUsableBitmap(item.miniworldBitmap) && item.miniworldTier,
+      );
       const hasFullGbuffer = item.bitmaps !== null;
-      const hasHaoMask = hasFullGbuffer || Boolean(item.heightAoBitmap);
+      const usableHaoBitmap = isUsableBitmap(item.heightAoBitmap) ? item.heightAoBitmap : null;
+      const hasHaoMask = hasFullGbuffer || Boolean(usableHaoBitmap);
       const albSource = hasDirectMiniworld
         ? item.miniworldBitmap!
         : item.bitmaps?.albedo ?? getDummyAlbedoPlaceholder();
@@ -1458,7 +1469,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const tNrm = hasFullGbuffer
         ? makePassTexture(item.bitmaps!.normal, false, 1, isWebGL2)
         : getSharedDummyNormalTexture();
-      const haoSource = hasFullGbuffer ? item.bitmaps!.heightAo : item.heightAoBitmap;
+      const haoSource = hasFullGbuffer ? item.bitmaps!.heightAo : usableHaoBitmap;
       const tHao = haoSource
         ? makePassTexture(haoSource, false, 1, isWebGL2)
         : getSharedDummyHaoTexture();
@@ -1493,7 +1504,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       mesh.frustumCulled = false;
       const ownedTextures: THREE.Texture[] = hasFullGbuffer
         ? [tAlb, tNrm, tHao]
-        : item.heightAoBitmap
+        : usableHaoBitmap
           ? [tAlb, tHao]
           : [tAlb];
       return {
@@ -1615,9 +1626,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       ): Promise<ImageBitmap | HTMLImageElement | null> => {
         const cMap = miniworldTierCachesRef.current[tier];
         const cKey = `${orient}|${tier}|${tileKey}`;
-        const maxEntries = tier === 'hd' ? 8 : tier === 'lg' ? 20 : tier === 'md' ? 56 : 180;
+        const maxEntries = tier === 'hd' ? 16 : tier === 'lg' ? 48 : tier === 'md' ? 72 : 180;
         const existing = cMap.get(cKey);
-        if (existing) return Promise.resolve(existing);
+        if (existing) {
+          if (isUsableBitmap(existing)) return Promise.resolve(existing);
+          cMap.delete(cKey);
+        }
         let pending = miniworldInFlightRef.current.get(cKey);
         if (!pending) {
           const tierAvail = getMiniworldTierAvail(orient, tileKey);
@@ -1627,13 +1641,27 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           const needsThrottle = tier !== 'sm';
           pending = (needsThrottle ? runWithHdThrottle(exec, signal) : exec())
             .then((bmp) => {
-              if (bmp) {
+              if (bmp && isUsableBitmap(bmp)) {
                 if (cMap.size >= maxEntries) {
+                  // Protect ALL bitmaps referenced by mounted tiles OR still queued for GPU mount/swap!
+                  // Closing a queued ImageBitmap before WebGL upload turns that tile solid pitch-black (#000)!
                   const activeImgs = new Set<unknown>();
                   for (const te of tileEntriesRef.current) {
                     for (const tex of te.textures) {
                       if (tex.image) activeImgs.add(tex.image);
                     }
+                  }
+                  for (const pm of pendingMountsRef.current.values()) {
+                    if (pm.miniworldBitmap) activeImgs.add(pm.miniworldBitmap);
+                    if (pm.heightAoBitmap) activeImgs.add(pm.heightAoBitmap);
+                    if (pm.bitmaps) {
+                      activeImgs.add(pm.bitmaps.albedo);
+                      activeImgs.add(pm.bitmaps.normal);
+                      activeImgs.add(pm.bitmaps.heightAo);
+                    }
+                  }
+                  for (const ps of pendingSwapsRef.current) {
+                    activeImgs.add(ps.bmp);
                   }
                   for (const [k, oldBmp] of cMap) {
                     if (cMap.size < maxEntries) break;
@@ -1724,6 +1752,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       const { entry, bmp, tier, orient } = swap;
       if (orientationRef.current !== orient) continue;
       if (!tileEntriesRef.current.includes(entry)) continue;
+      if (!isUsableBitmap(bmp)) continue;
       if (MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[tier]) continue;
 
       const needMips = tier === 'lg' || tier === 'hd';
@@ -2793,17 +2822,20 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             let directTier: MiniworldTextureTier | undefined;
             for (const t of ['hd', 'lg', 'md', 'sm'] as const) {
               const hit = miniworldTierCachesRef.current[t].get(`${orient}|${t}|${tileKey}`);
-              if (hit) {
+              if (hit && isUsableBitmap(hit)) {
                 directBmp = hit;
                 directTier = t;
                 break;
+              } else if (hit) {
+                miniworldTierCachesRef.current[t].delete(`${orient}|${t}|${tileKey}`);
               }
             }
 
             const haoCacheKey = `${spec.id}|${orient}|${px0}`;
             const loadHaoOnly = async (): Promise<ImageBitmap | null> => {
               const ramHao = miniworldHaoCacheRef.current.get(haoCacheKey);
-              if (ramHao) return ramHao;
+              if (ramHao && isUsableBitmap(ramHao)) return ramHao;
+              if (ramHao) miniworldHaoCacheRef.current.delete(haoCacheKey);
               let inflight = miniworldHaoInFlightRef.current.get(haoCacheKey);
               if (!inflight) {
                 inflight = fetchPrebakedHeightAoBlob(spec, orient, px0, streamAbort.signal)
@@ -2819,6 +2851,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                         for (const tex of te.textures) {
                           if (tex.image) activeImgs.add(tex.image);
                         }
+                      }
+                      for (const pm of pendingMountsRef.current.values()) {
+                        if (pm.heightAoBitmap) activeImgs.add(pm.heightAoBitmap);
+                        if (pm.bitmaps) activeImgs.add(pm.bitmaps.heightAo);
                       }
                       for (const [k, oldBmp] of miniworldHaoCacheRef.current) {
                         if (miniworldHaoCacheRef.current.size < 140) break;
