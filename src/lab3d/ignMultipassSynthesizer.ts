@@ -4407,7 +4407,7 @@ export function synthesizeIgnVectorMultipass(params: {
 
       if (it.h < 7.8) {
         // STAGE 1 — JEUNE PIN MARITIME (port conique / pyramidal élancé!)
-        const youngPalette = { hi: '#649252', mid: '#477442', shade: '#2c5233', deep: '#1b3724' };
+        const youngPalette = { hi: '#82b046', mid: '#598834', shade: '#355c26', deep: '#1e3a1c' };
         if (!isPlan && hPx > 4) {
           const trunkW = Math.max(0.95, Math.min(2.2, scale * 0.20));
           const [sx, sy] = proj(it.x, it.y + it.h * 0.32, it.z);
@@ -4476,7 +4476,7 @@ export function synthesizeIgnVectorMultipass(params: {
         paintDioramaCanopy(pineTufts, ccx, ccy, coneR, 'rgba(146, 186, 110, 0.42)', 'rgba(182, 214, 134, 0.36)');
       } else if (it.h < 13.5) {
         // STAGE 2 — PIN MARITIME MOYEN / PERCHIS (port ovoïde / ogival irrégulier, fût dégagé sur 48%)
-        const midPalette = { hi: '#568150', mid: '#3b6440', shade: '#274931', deep: '#193223' };
+        const midPalette = { hi: '#739f42', mid: '#4d7832', shade: '#2f5326', deep: '#1b361c' };
         const bendX = (it.seed - 0.5) * 0.42;
         const bendZ = (hash(it.seed, 9.1) - 0.5) * 0.28;
         const splitY = it.y + it.h * 0.48;
@@ -4560,7 +4560,7 @@ export function synthesizeIgnVectorMultipass(params: {
       } else {
         // STAGE 3 — PIN MARITIME ADULTE / VIEUX PIN (>= 13.5 m) :
         // Haut fût nu élancé et légèrement sinueux + charpentières fourchues + parasol tabulaire en plateaux d'aiguilles !
-        const adultPalette = { hi: '#5a8352', mid: '#3f6743', shade: '#2a4d34', deep: '#183123' };
+        const adultPalette = { hi: '#76a244', mid: '#507b34', shade: '#315628', deep: '#1b351d' };
         const leanAng = it.seed * Math.PI * 2;
         const leanDist = 0.55 + hash(it.seed, 4.2) * 0.85;
         const bendX = Math.cos(leanAng) * leanDist;
@@ -4660,9 +4660,9 @@ export function synthesizeIgnVectorMultipass(params: {
       // 3) Vieux chêne remarquable (>= 14.5 m) : tronc noueux + grand dôme tourmenté multi-étages
       // =========================================================================
       const oakPalettes = [
-        { hi: '#82ae45', mid: '#5f8e34', shade: '#3c6728', deep: '#22421d' },
-        { hi: '#76a446', mid: '#528235', shade: '#345e28', deep: '#1e3c1d' },
-        { hi: '#8bb24a', mid: '#689336', shade: '#456d2a', deep: '#28471f' },
+        { hi: '#7da040', mid: '#577a2e', shade: '#335222', deep: '#1b3218' },
+        { hi: '#73983f', mid: '#4f732e', shade: '#2f4d22', deep: '#182f18' },
+        { hi: '#85a644', mid: '#5f8130', shade: '#3a5923', deep: '#1f371a' },
       ];
       const pal = oakPalettes[Math.floor(it.seed * oakPalettes.length) % oakPalettes.length];
       const oakTufts: CanopyTuft[] = [];

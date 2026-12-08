@@ -563,19 +563,20 @@ export function createMultipassPainterlyMaterial(
 
         vec3 outCol = albSrgb;
 
-        vec3 sageMeadow = mix(vec3(0.60, 0.68, 0.45), vec3(0.68, 0.73, 0.51), clamp(0.5 + macroWash * 1.1, 0.0, 1.0));
-        outCol = mix(outCol, mix(outCol, sageMeadow, 0.52), isMeadow);
+        vec3 sageMeadow = mix(vec3(0.48, 0.56, 0.31), vec3(0.56, 0.63, 0.37), clamp(0.5 + macroWash * 1.1, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, sageMeadow, 0.48), isMeadow);
 
-        vec3 deepPine = vec3(0.20, 0.36, 0.26);
-        vec3 warmSage = vec3(0.38, 0.52, 0.30);
-        vec3 forestPigment = mix(deepPine, warmSage, clamp(smoothstep(0.28, 0.54, luma) + macroWash * 0.45 + medBrush * 0.25, 0.0, 1.0));
-        outCol = mix(outCol, mix(outCol, forestPigment, 0.45), isForest);
+        // Authentic Bordeaux sunlit olive-emerald & deep pine forest matching Miniworld 4K maquette trees (zero neon lime!)
+        vec3 deepPine = vec3(0.12, 0.21, 0.13);
+        vec3 warmSage = vec3(0.35, 0.45, 0.20);
+        vec3 forestPigment = mix(deepPine, warmSage, clamp(smoothstep(0.24, 0.58, luma) + macroWash * 0.42 + medBrush * 0.26, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, forestPigment, 0.56), isForest);
 
-        vec3 warmTerra = mix(vec3(0.75, 0.36, 0.22), vec3(0.83, 0.44, 0.27), clamp(0.5 + medBrush * 1.3, 0.0, 1.0));
+        vec3 warmTerra = mix(vec3(0.78, 0.46, 0.28), vec3(0.86, 0.54, 0.34), clamp(0.5 + medBrush * 1.3, 0.0, 1.0));
         outCol = mix(outCol, mix(outCol, warmTerra, 0.42), isRoofRed);
 
-        vec3 warmLimestone = mix(vec3(0.90, 0.84, 0.72), vec3(0.94, 0.88, 0.77), clamp(0.5 + macroWash * 0.8, 0.0, 1.0));
-        outCol = mix(outCol, mix(outCol, warmLimestone, 0.40), isSandRoad);
+        vec3 warmLimestone = mix(vec3(0.91, 0.85, 0.73), vec3(0.95, 0.89, 0.78), clamp(0.5 + macroWash * 0.8, 0.0, 1.0));
+        outCol = mix(outCol, mix(outCol, warmLimestone, 0.42), isSandRoad);
 
         return clamp(outCol, 0.0, 1.0);
       }
@@ -842,7 +843,7 @@ export function createMultipassPainterlyMaterial(
             rawAo = max(rawAo, 0.95);
           }
         }
-        float aoFloor = uPackVersion >= 1.5 ? 0.52 : 0.68;
+        float aoFloor = uPackVersion >= 1.5 ? 0.54 : 0.74;
         float aoVal   = mix(aoFloor, 1.0, clamp(rawAo, 0.0, 1.0));
 
         // All-Zoom Crisp Edge-Aware Sharpening (subtle optical micro-clarity on 4K Miniworld; stronger detail recovery on IGN synth)
@@ -1100,8 +1101,8 @@ export function createMultipassPainterlyMaterial(
           float riverSwell = fbm(mosaicUv * 44.0 + vec2(-3.1, 2.6));
           float siltFine = noise2(mosaicUv * 95.0);
           if (isSiltyEstuary > 0.5) {
-            vec3 garonneBase = mix(vec3(0.55, 0.44, 0.31), vec3(0.66, 0.54, 0.39), riverFlow * 0.65 + riverSwell * 0.35);
-            garonneBase += vec3(0.025, 0.020, 0.012) * (siltFine - 0.5);
+            vec3 garonneBase = mix(vec3(0.58, 0.47, 0.33), vec3(0.65, 0.54, 0.38), riverFlow * 0.65 + riverSwell * 0.35);
+            garonneBase += vec3(0.018, 0.014, 0.009) * (siltFine - 0.5);
             // Preserve crisp bright boats, piers & wakes painted above the water on Miniworld tiles
             float albMaxC = max(albSrgb.r, max(albSrgb.g, albSrgb.b));
             float albMinC = min(albSrgb.r, min(albSrgb.g, albSrgb.b));
@@ -1253,15 +1254,21 @@ export function createMultipassPainterlyMaterial(
         }
 
         // 3. Physical Linear-Space Lighting (Exact 44.8 deg N Solar Astronomy + Crisp Cast Shadows)
+        // Harmonized to Miniworld 4K 15:30 golden-afternoon exposure so synth forests/suburbs blend seamlessly with LOD 2/3!
         vec3 albLin = srgbToLinear(baseSrgb);
         vec3 sunDirN = normalize(uSunDir);
+        float dayElev = smoothstep(-0.04, 0.32, sunDirN.y);
+        float goldenT = smoothstep(0.02, 0.18, sunDirN.y) * (1.0 - smoothstep(0.20, 0.48, sunDirN.y));
+        // Keep true physical low-angle sun for long cast shadows, but lift daytime winter sun elevation floor
+        // for diffuse N.L so flat terrain, vineyards & hills stay radiant like Miniworld 15:30 instead of crushing dark!
+        vec3 litSunDirN = normalize(vec3(sunDirN.x, mix(sunDirN.y, max(sunDirN.y, 0.56), dayElev), sunDirN.z));
         // Sculpt micro-normal relief on exposed sand ripples & foreshore bars so raking sun catches every sand wave!
         vec3 Nlit = isUncoveredWet > 0.04
           ? normalize(N + vec3(foreshoreSlopePerturb.x, 0.0, foreshoreSlopePerturb.y) * isUncoveredWet)
           : N;
-        float ndlRaw = dot(Nlit, sunDirN);
+        float ndlRaw = dot(Nlit, litSunDirN);
         float ndlCrisp = clamp(ndlRaw, 0.0, 1.0);
-        float ndlWrap  = clamp((ndlRaw + 0.24) / 1.24, 0.0, 1.0);
+        float ndlWrap  = clamp((ndlRaw + 0.34) / 1.34, 0.0, 1.0);
 
         float effMiniLand = uIsMiniworld * (1.0 - isWater);
         float castShadow = 1.0;
@@ -1284,34 +1291,53 @@ export function createMultipassPainterlyMaterial(
         }
 
         float grazingSun = smoothstep(0.55, 0.10, sunDirN.y);
-        float directLit = mix(ndlWrap, ndlCrisp, isLigneClaire ? 0.74 : 0.60) * castShadow;
+        float isTreeCanopy = (uPackVersion < 0.5) ? step(0.70, haoRaw.b) : 0.0;
+        float isFoliage = clamp(max(isTreeCanopy, isGreen * (1.0 - isWater)), 0.0, 1.0);
+        // Softer wrap on 3D tree crowns so sunlit upper-left canopy glows warm emerald while underside keeps lush depth
+        float directLit = mix(ndlWrap, ndlCrisp, isTreeCanopy > 0.5 ? 0.36 : (isLigneClaire ? 0.68 : 0.50)) * castShadow;
 
         vec3 sunLin    = srgbToLinear(uSunColor);
         vec3 skyLin    = srgbToLinear(uSkyColor);
         vec3 shadowLin = srgbToLinear(uShadowTint);
 
         float hemiUp = clamp(Nlit.y * 0.5 + 0.5, 0.0, 1.0);
-        vec3 hemiAmb = mix(shadowLin * 0.92, skyLin * 0.94, hemiUp) * (uAmbientPower * 0.76 * aoVal);
-        vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.46 : 1.52));
+        vec3 warmAmbBounce = mix(shadowLin * 0.96, vec3(0.46, 0.44, 0.38), 0.24 * dayElev);
+        vec3 hemiAmb = mix(warmAmbBounce, skyLin * 1.04, hemiUp) * (uAmbientPower * 0.92 * aoVal);
+        vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.56 : 1.66));
 
         vec3 stdLitLin = albLin * (hemiAmb + sunContrib);
 
-        // Matt DesLauriers Atmospheric Grazing-Sun Shadow Chromatics (standard multipass tiles & water)
-        float shadowFactor = 1.0 - smoothstep(isLigneClaire ? 0.14 : 0.12, isLigneClaire ? 0.56 : 0.68, directLit);
-        vec3 nearShadowHue = isLigneClaire ? vec3(0.26, 0.31, 0.42) : vec3(0.20, 0.30, 0.44);
-        vec3 farSkyBounce  = mix(vec3(0.32, 0.42, 0.54), shadowLin * 1.15, 0.55);
+        // Miniworld-matched golden-afternoon foliage sculpture on 3D tree crowns & forests (0 EUR!)
+        // Matches the exact rich olive-emerald sunlit tops & deep dark forest shadow pockets of LOD 3 Bordeaux trees!
+        if (isFoliage > 0.05 && uIsMiniworld < 0.5 && burnMaskFinal < 0.15) {
+          float crownSun = smoothstep(0.24, 0.86, directLit) * dayElev;
+          float crownTuft = noise2(mosaicUv * 420.0) * 0.55 + noise2(mosaicUv * 1050.0) * 0.45;
+          // Deepen underside/mid-crown into velvety dark Bordeaux foliage while keeping warm sunlit olive crests
+          float crownDepth = mix(0.56, 0.90, crownSun) * (0.90 + 0.20 * crownTuft);
+          vec3 shapedTree = stdLitLin * vec3(0.96, 0.88, 0.82) * crownDepth;
+          // Subtle warm 15:30 sunlit olive-gold catchlight on top-left tips (never fluorescent yellow-green!)
+          shapedTree += albLin * vec3(0.10, 0.11, 0.03) * pow(crownSun, 1.45) * (0.75 + 0.45 * crownTuft);
+          // Calm over-saturated green peaks toward natural photographic olive-emerald
+          float tLuma = dot(shapedTree, vec3(0.299, 0.587, 0.114));
+          shapedTree = mix(vec3(tLuma), shapedTree, 0.82);
+          float treeWeight = mix(0.42, 0.92, isTreeCanopy) * isFoliage;
+          stdLitLin = mix(stdLitLin, shapedTree, treeWeight);
+        }
+
+        // Balanced Atmospheric Shadow Chromatics (prevents dark charcoal blotches on Floirac/Cenon hills!)
+        float shadowFactor = 1.0 - smoothstep(isLigneClaire ? 0.14 : 0.10, isLigneClaire ? 0.54 : 0.62, directLit);
+        vec3 nearShadowHue = isLigneClaire ? vec3(0.28, 0.33, 0.43) : vec3(0.24, 0.33, 0.44);
+        vec3 farSkyBounce  = mix(vec3(0.36, 0.44, 0.54), shadowLin * 1.15, 0.50);
         vec3 shadowHue = mix(nearShadowHue, farSkyBounce, smoothstep(0.05, 0.75, shadowDistNorm));
-        vec3 coolBounce = albLin * shadowHue * (mix(0.30, 0.46, shadowDistNorm) * aoVal);
-        vec3 nearMult = isLigneClaire ? vec3(0.68, 0.73, 0.84) : vec3(0.76, 0.84, 0.98);
-        vec3 farMult  = isLigneClaire ? vec3(0.78, 0.84, 0.95) : vec3(0.86, 0.93, 1.08);
+        vec3 coolBounce = albLin * shadowHue * (mix(0.34, 0.50, shadowDistNorm) * aoVal);
+        vec3 nearMult = isLigneClaire ? vec3(0.74, 0.79, 0.88) : vec3(0.82, 0.88, 0.98);
+        vec3 farMult  = isLigneClaire ? vec3(0.82, 0.88, 0.96) : vec3(0.89, 0.94, 1.04);
         vec3 shadowMult = mix(nearMult, farMult, smoothstep(0.08, 0.80, shadowDistNorm));
-        stdLitLin = mix(stdLitLin, stdLitLin * shadowMult + coolBounce * 0.26, shadowFactor * mix(0.68, 0.52, grazingSun * shadowDistNorm));
+        stdLitLin = mix(stdLitLin, stdLitLin * shadowMult + coolBounce * 0.28, shadowFactor * mix(0.56, 0.42, grazingSun * shadowDistNorm));
 
         // Option A Miniworld 4K Maquette Lighting:
         // Preserves 100% of Gemini's jewel-like sculpted architectural shadows & golden craft with ZERO misaligned ray-marched shadows,
         // while responding smoothly to real-time solar hour (bright afternoon daylight -> golden sunset -> cool twilight/night)!
-        float dayElev = smoothstep(-0.04, 0.32, sunDirN.y);
-        float goldenT = smoothstep(0.02, 0.18, sunDirN.y) * (1.0 - smoothstep(0.20, 0.48, sunDirN.y));
         vec3 miniNoonGrade   = vec3(1.00, 1.00, 1.00);
         vec3 miniGoldenGrade = vec3(1.12, 0.92, 0.76);
         vec3 miniNightGrade  = vec3(0.18, 0.24, 0.38);
