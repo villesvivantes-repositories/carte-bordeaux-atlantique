@@ -6,11 +6,11 @@ on:
       mode:
         description: 'Mode de génération'
         required: true
-        default: 'verifier-et-reparer-lod3'
+        default: 'restaurer-7-dalles-photo'
         type: choice
         options:
+          - restaurer-7-dalles-photo
           - verifier-et-reparer-lod3
-          - style-ligne-claire-pilote-lod3
           - etendre-12-dalles-lod3-et-reparer
           - pilote-4-dalles-lod3-256m
           - hypercentre-lod3-256m
@@ -18,15 +18,16 @@ on:
           - bordeaux-complet-4k
           - reparer-echelle-dalles
           - pilote-4-dalles
+          - style-ligne-claire-pilote-lod3
           - reconstruire-manifeste
       style:
-        description: 'Style visuel (ligne-claire = Miniworld/Villes Vivantes ultra-net encré ; photo = maquette photo 4K)'
+        description: 'Style visuel (photo = maquette photo 4K recommandée ; ligne-claire = BD encrée)'
         required: true
-        default: 'ligne-claire'
+        default: 'photo'
         type: choice
         options:
-          - ligne-claire
           - photo
+          - ligne-claire
       orientation:
         description: 'Orientation isométrique'
         required: true
@@ -45,6 +46,51 @@ on:
         type: boolean
 
 jobs:
+  restore-7-photo-tiles:
+    if: ${{ inputs.mode == 'restaurer-7-dalles-photo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Étape 1 — Restaurer lod3_257_158 en style photo corrigé (QA 4 étapes + auto-snap)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=3
+          --extend-pilot
+          --only=lod3_257_158
+          --style=photo
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --force
+          --upload
+          --bunny-only
+      - name: Étape 2 — Restaurer les 6 dalles LOD 2 passées en ligne-claire vers style photo corrigé (QA 4 étapes + auto-snap)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --lod=2
+          --only=lod2_128_80,lod2_129_78,lod2_131_76,lod2_132_75,lod2_132_76,lod2_132_84
+          --style=photo
+          --res=4K
+          --orientation=${{ inputs.orientation }}
+          --concurrency=2
+          --force
+          --upload
+          --bunny-only
+
   verify-and-repair-lod3:
     if: ${{ inputs.mode == 'verifier-et-reparer-lod3' }}
     runs-on: ubuntu-latest
@@ -256,7 +302,7 @@ jobs:
 
   rebuild-manifest:
     if: ${{ always() && !cancelled() }}
-    needs: [verify-and-repair-lod3, ligne-claire-pilot-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
+    needs: [restore-7-photo-tiles, verify-and-repair-lod3, ligne-claire-pilot-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
