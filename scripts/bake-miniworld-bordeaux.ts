@@ -427,6 +427,12 @@ interface GeometricAuditResult {
   quadHps: number[];
   texturedQuads: number;
   evalSize: number;
+  /** 512px fine architectural correlation (~3m wavelength: catches 2-3x oversized buildings even when 160px macro streets align!) */
+  fineCorr512: number;
+  /** Ratio of candidate fine/coarse edge energy vs 1:1 IGN guide (< 0.66 flags giant oversized buildings/roofs) */
+  scaleRatio512: number;
+  /** Largest contiguous pitch-black blob on bright IGN surface at 512px (>= 110 px flags hallucinated highway tunnels/voids!) */
+  maxDarkBlobPx: number;
 }
 
 interface VisionQaResult {
@@ -434,6 +440,8 @@ interface VisionQaResult {
   scaleAndFramingExact: boolean;
   streetsAndRiverAligned: boolean;
   noInventedStructures: boolean;
+  noOversizedBuildings: boolean;
+  noInventedTunnels: boolean;
   coherentStyleAndSharpness: boolean;
   defectSummary: string;
   skipped?: boolean;
@@ -450,6 +458,9 @@ interface TileQaReportEntry {
   bestScale: number;
   bestDxPx160: number;
   bestDyPx160: number;
+  fineCorr512?: number;
+  scaleRatio512?: number;
+  maxDarkBlobPx?: number;
   snapped: boolean;
   visionPass: boolean | null;
   reasons: string[];
@@ -622,9 +633,135 @@ async function extractFeatureChannels(
 }
 
 /**
- * STAGE A (0 €, ~90 ms): Automated multi-scale, translation-lock & 4-quadrant structural audit
- * against the exact 1:1 IGN LiDAR + BD ORTHO guide.
- * Catches zoomed-out tiles, shifted riverbanks, rotated frames, AND single-quadrant hallucinations!
+ * 512 px Fine Architectural Granularity & Anti-Tunnel Detector (0 €, ~35 ms):
+ * 1. Computes fine (~3 m) vs coarse (~18 m) edge energy ratio and fine NCC against the 1:1 IGN guide:
+ *    catches 2-3x giant oversized buildings/windows inside city blocks (e.g. lod2_127_77) that pass blurry 160 px checks!
+ * 2. Flood-fills contiguous pitch-black anomalies (candLuma < 28 on bright guide surface refLuma > 68):
+ *    catches hallucinated highway tunnels / black pits on flat roads (e.g. Pont de Pierre underpass in lod2_129_78)!
+ */
+async function auditFineScaleAndDarkVoids512(
+  candidateBuf: Buffer,
+  refBuf: Buffer,
+  orientation: MapOrientation,
+  maskRefAlpha: boolean,
+): Promise<{ fineCorr512: number; scaleRatio512: number; maxDarkBlobPx: number; refFineStd: number }> {
+  const M = 512;
+  const [candRgb, refRgba] = await Promise.all([
+    sharp(candidateBuf).resize(M, M, { fit: 'fill' }).removeAlpha().raw().toBuffer(),
+    sharp(refBuf).resize(M, M, { fit: 'fill' }).ensureAlpha().raw().toBuffer(),
+  ]);
+  const total = M * M;
+  const mask = buildDiamondInteriorMask(
+    M,
+    orientation,
+    new Uint8Array(refRgba.buffer, refRgba.byteOffset, refRgba.byteLength),
+    maskRefAlpha,
+  );
+  const cL = new Float32Array(total);
+  const rL = new Float32Array(total);
+  for (let p = 0; p < total; p++) {
+    cL[p] = 0.299 * candRgb[p * 3] + 0.587 * candRgb[p * 3 + 1] + 0.114 * candRgb[p * 3 + 2];
+    rL[p] = 0.299 * refRgba[p * 4] + 0.587 * refRgba[p * 4 + 1] + 0.114 * refRgba[p * 4 + 2];
+  }
+
+  const cBlurFine = boxBlur2D(cL, M, 3);
+  const rBlurFine = boxBlur2D(rL, M, 3);
+  const cBlurCoarse = boxBlur2D(cL, M, 18);
+  const rBlurCoarse = boxBlur2D(rL, M, 18);
+
+  let count = 0;
+  let sCf = 0,
+    sRf = 0,
+    cf2 = 0,
+    rf2 = 0,
+    cfRf = 0;
+  let sCc = 0,
+    sRc = 0,
+    cc2 = 0,
+    rc2 = 0;
+  const darkFlags = new Uint8Array(total);
+
+  for (let p = 0; p < total; p++) {
+    if (!mask[p]) continue;
+    count++;
+    const cf = cL[p] - cBlurFine[p];
+    const rf = rL[p] - rBlurFine[p];
+    const cc = cL[p] - cBlurCoarse[p];
+    const rc = rL[p] - rBlurCoarse[p];
+    sCf += cf;
+    sRf += rf;
+    cf2 += cf * cf;
+    rf2 += rf * rf;
+    cfRf += cf * rf;
+    sCc += cc;
+    sRc += rc;
+    cc2 += cc * cc;
+    rc2 += rc * rc;
+
+    // Flag pitch-black hallucinated voids/tunnels painted over bright/medium flat IGN guide surfaces
+    if (cL[p] < 28 && rL[p] > 68) {
+      darkFlags[p] = 1;
+    }
+  }
+
+  if (count < 256) {
+    return { fineCorr512: 1.0, scaleRatio512: 1.0, maxDarkBlobPx: 0, refFineStd: 0 };
+  }
+
+  const numF = cfRf - (sCf * sRf) / count;
+  const varCf = Math.max(1e-6, cf2 / count - (sCf / count) ** 2);
+  const varRf = Math.max(1e-6, rf2 / count - (sRf / count) ** 2);
+  const fineCorr512 = numF / Math.sqrt(Math.max(1e-9, (cf2 - (sCf * sCf) / count) * (rf2 - (sRf * sRf) / count)));
+
+  const stdCf = Math.sqrt(varCf);
+  const stdRf = Math.sqrt(varRf);
+  const stdCc = Math.sqrt(Math.max(1e-6, cc2 / count - (sCc / count) ** 2));
+  const stdRc = Math.sqrt(Math.max(1e-6, rc2 / count - (sRc / count) ** 2));
+  const candRatio = stdCf / Math.max(1e-4, stdCc);
+  const refRatio = stdRf / Math.max(1e-4, stdRc);
+  const scaleRatio512 = candRatio / Math.max(1e-4, refRatio);
+
+  // Fast 4-connected BFS to measure largest contiguous pitch-black anomaly blob (catches fake highway tunnels!)
+  const visited = new Uint8Array(total);
+  const stack = new Int32Array(total);
+  let maxDarkBlobPx = 0;
+  for (let p = 0; p < total; p++) {
+    if (!darkFlags[p] || visited[p]) continue;
+    let sp = 0;
+    stack[sp++] = p;
+    visited[p] = 1;
+    let blobSize = 0;
+    while (sp > 0) {
+      const cur = stack[--sp];
+      blobSize++;
+      const x = cur % M;
+      const y = (cur - x) / M;
+      if (x > 0 && darkFlags[cur - 1] && !visited[cur - 1]) {
+        visited[cur - 1] = 1;
+        stack[sp++] = cur - 1;
+      }
+      if (x + 1 < M && darkFlags[cur + 1] && !visited[cur + 1]) {
+        visited[cur + 1] = 1;
+        stack[sp++] = cur + 1;
+      }
+      if (y > 0 && darkFlags[cur - M] && !visited[cur - M]) {
+        visited[cur - M] = 1;
+        stack[sp++] = cur - M;
+      }
+      if (y + 1 < M && darkFlags[cur + M] && !visited[cur + M]) {
+        visited[cur + M] = 1;
+        stack[sp++] = cur + M;
+      }
+    }
+    if (blobSize > maxDarkBlobPx) maxDarkBlobPx = blobSize;
+  }
+
+  return { fineCorr512, scaleRatio512, maxDarkBlobPx, refFineStd: stdRf };
+}
+
+/**
+ * STAGE A (0 €, ~120 ms): Automated multi-scale, translation-lock, 4-quadrant, 512px architectural granularity
+ * & anti-tunnel dark-void audit against the exact 1:1 IGN LiDAR + BD ORTHO guide.
  */
 async function verifyTileGeometry(
   candidateBuf: Buffer,
@@ -633,13 +770,10 @@ async function verifyTileGeometry(
   maskRefAlpha = false,
 ): Promise<GeometricAuditResult> {
   const N = 160;
-  const { mask, cHp, rHp, cV, rV, cR, rR } = await extractFeatureChannels(
-    candidateBuf,
-    refBuf,
-    N,
-    orientation,
-    maskRefAlpha,
-  );
+  const [{ mask, cHp, rHp, cV, rV, cR, rR }, fineAudit] = await Promise.all([
+    extractFeatureChannels(candidateBuf, refBuf, N, orientation, maskRefAlpha),
+    auditFineScaleAndDarkVoids512(candidateBuf, refBuf, orientation, maskRefAlpha),
+  ]);
 
   const atZero = evalStructuralTransform(cHp, rHp, cV, rV, cR, rR, mask, N, 1.0, 0, 0);
   let best = { ...atZero, scale: 1.0, dx: 0, dy: 0 };
@@ -709,6 +843,17 @@ async function verifyTileGeometry(
   if (texturedQuads > 0 && minQuadHp < minLocalQuadHp) {
     failReasons.push(`défaut localisé dans un quadrant (minQ=${minQuadHp.toFixed(3)} < ${minLocalQuadHp})`);
   }
+  if (fineAudit.refFineStd >= 11.0 && fineAudit.fineCorr512 < 0.14) {
+    failReasons.push(`échelle architecturale 512px non verrouillée (fineCorr=${fineAudit.fineCorr512.toFixed(3)} < 0.14)`);
+  }
+  if (fineAudit.refFineStd >= 13.0 && fineAudit.scaleRatio512 < 0.66) {
+    failReasons.push(
+      `immeubles surdimensionnés / granularité trop grossière (scaleRatio=${fineAudit.scaleRatio512.toFixed(2)} < 0.66)`,
+    );
+  }
+  if (fineAudit.maxDarkBlobPx >= 110) {
+    failReasons.push(`tunnel/fosse noire halluciné sur voirie claire (${fineAudit.maxDarkBlobPx} px >= 110)`);
+  }
 
   return {
     pass: failReasons.length === 0,
@@ -724,6 +869,9 @@ async function verifyTileGeometry(
     quadHps,
     texturedQuads,
     evalSize: N,
+    fineCorr512: fineAudit.fineCorr512,
+    scaleRatio512: fineAudit.scaleRatio512,
+    maxDarkBlobPx: fineAudit.maxDarkBlobPx,
   };
 }
 
@@ -866,10 +1014,12 @@ async function verifyTileWithVisionQA(params: {
                 'LEFT half = exact 1:1 ground-truth 3D IGN aerial+LiDAR reference. RIGHT half = AI-restored miniature candidate. The cyan diamond marks the EXACT tile boundary that must stitch seamlessly to neighboring tiles.',
                 'Inspect CAREFULLY inside and right along the cyan diamond:',
                 '1. scaleAndFramingExact: Are buildings, streets, courtyards, plazas, and rivers at the EXACT same 1:1 scale and pixel position as LEFT (no zoom-in, no zoom-out, no shift, no rotation)?',
-                '2. streetsAndRiverAligned: Do major streets, riverbanks, quays, bridges, and green spaces cross the cyan diamond edges at the EXACT same points as LEFT (no bent riverbank, no shifted quay)?',
-                '3. noInventedStructures: Are there ZERO hallucinated monuments, fake churches/towers/spires, missing major landmarks, or giant out-of-scale blocks compared to LEFT?',
-                '4. coherentStyleAndSharpness: Is RIGHT sharp, clean warm golden-afternoon Bordeaux architectural maquette style with zero text/borders/glitches?',
-                'Set pass=true ONLY if ALL 4 criteria are true. Minor cleanups of LiDAR wall smears into crisp windows/facades are EXPECTED and GOOD. Reject real geometric/scale/riverbank/hallucination errors.',
+                '2. streetsAndRiverAligned: Do major streets, riverbanks, quays, bridges, and green spaces cross the cyan diamond edges at the EXACT same points as LEFT (no bent riverbank, no shifted quay, no extra traffic lanes)?',
+                '3. noInventedStructures: Are there ZERO hallucinated monuments, fake churches/towers/spires, piers in the river, or missing major landmarks compared to LEFT?',
+                '4. noOversizedBuildings: Do individual houses, roofs, and windows match the EXACT miniature architectural granularity of LEFT (REJECT if Gemini merged 3-4 small houses into 1 giant oversized building or drew 2x-3x too large windows/floors)?',
+                '5. noInventedTunnels: Are there ZERO invented highway tunnels, sunken underpasses, black road pits, or altered bridges that do NOT exist in LEFT?',
+                '6. coherentStyleAndSharpness: Is RIGHT sharp, clean warm golden-afternoon Bordeaux architectural maquette style with zero text/borders/glitches?',
+                'Set pass=true ONLY if ALL 6 criteria are true. Minor cleanups of LiDAR wall smears into crisp windows/facades are EXPECTED and GOOD. Reject ANY oversized buildings, invented tunnels, or geometric/riverbank errors.',
               ].join('\n'),
             },
           ],
@@ -884,6 +1034,8 @@ async function verifyTileWithVisionQA(params: {
               scaleAndFramingExact: { type: Type.BOOLEAN },
               streetsAndRiverAligned: { type: Type.BOOLEAN },
               noInventedStructures: { type: Type.BOOLEAN },
+              noOversizedBuildings: { type: Type.BOOLEAN },
+              noInventedTunnels: { type: Type.BOOLEAN },
               coherentStyleAndSharpness: { type: Type.BOOLEAN },
               defectSummary: { type: Type.STRING },
             },
@@ -892,6 +1044,8 @@ async function verifyTileWithVisionQA(params: {
               'scaleAndFramingExact',
               'streetsAndRiverAligned',
               'noInventedStructures',
+              'noOversizedBuildings',
+              'noInventedTunnels',
               'coherentStyleAndSharpness',
               'defectSummary',
             ],
@@ -907,12 +1061,16 @@ async function verifyTileWithVisionQA(params: {
       Boolean(parsed.scaleAndFramingExact) &&
       Boolean(parsed.streetsAndRiverAligned) &&
       Boolean(parsed.noInventedStructures) &&
+      Boolean(parsed.noOversizedBuildings) &&
+      Boolean(parsed.noInventedTunnels) &&
       Boolean(parsed.coherentStyleAndSharpness);
     return {
       pass: allOk,
       scaleAndFramingExact: Boolean(parsed.scaleAndFramingExact),
       streetsAndRiverAligned: Boolean(parsed.streetsAndRiverAligned),
       noInventedStructures: Boolean(parsed.noInventedStructures),
+      noOversizedBuildings: Boolean(parsed.noOversizedBuildings),
+      noInventedTunnels: Boolean(parsed.noInventedTunnels),
       coherentStyleAndSharpness: Boolean(parsed.coherentStyleAndSharpness),
       defectSummary: typeof parsed.defectSummary === 'string' ? parsed.defectSummary.trim() : '',
     };
@@ -925,11 +1083,136 @@ async function verifyTileWithVisionQA(params: {
       scaleAndFramingExact: true,
       streetsAndRiverAligned: true,
       noInventedStructures: true,
+      noOversizedBuildings: true,
+      noInventedTunnels: true,
       coherentStyleAndSharpness: true,
       defectSummary: '',
       skipped: true,
     };
   }
+}
+
+/**
+ * 0 € Neighbor-Conditioned Stitching Helper:
+ * Composites up to 4 already-validated edge-adjacent Bordeaux tiles strictly OUTSIDE the target tile's
+ * canonical isometric diamond onto the 1536 px guide image sent to Gemini.
+ * Seeing real 1:1 neighboring houses, windows, streets, and sunlight on all 4 edges locks architectural scale
+ * and prevents 2-3x oversized buildings, shifted roads, or color drift!
+ */
+async function compositeNeighborsAroundGuide(params: {
+  guideJpeg: Buffer;
+  spec: PyramidTileSpec;
+  lod: BakeLod;
+  orientation: MapOrientation;
+  bunny: BunnyConfig | null;
+  bunnyOrientRel: string;
+  orientDir: string;
+  validNeighborKeys: Set<string>;
+  excludedKeys: Set<string> | null;
+}): Promise<{ stitchedGuideJpeg: Buffer; neighborCount: number }> {
+  const { guideJpeg, spec, lod, orientation, bunny, bunnyOrientRel, orientDir, validNeighborKeys, excludedKeys } = params;
+  const offsets: Array<[number, number]> = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1],
+  ];
+  const neighborJobs = offsets
+    .map(([dix, diy]) => {
+      const nix = spec.ix + dix;
+      const niy = spec.iy + diy;
+      const nKey = makeMiniworldTileKey(nix, niy, lod);
+      if (!validNeighborKeys.has(nKey) || excludedKeys?.has(nKey)) return null;
+      return { dix, diy, nKey };
+    })
+    .filter((v): v is { dix: number; diy: number; nKey: string } => v !== null);
+
+  if (neighborJobs.length === 0) {
+    return { stitchedGuideJpeg: guideJpeg, neighborCount: 0 };
+  }
+
+  const loadedNeighbors = await Promise.all(
+    neighborJobs.map(async (nj) => {
+      let buf: Buffer | null = null;
+      const localMd = path.join(orientDir, 'md', `${nj.nKey}.webp`);
+      const localFull = path.join(orientDir, `${nj.nKey}.webp`);
+      if (fsSync.existsSync(localMd)) {
+        buf = await fs.readFile(localMd).catch(() => null);
+      } else if (fsSync.existsSync(localFull)) {
+        buf = await fs.readFile(localFull).catch(() => null);
+      }
+      if (!buf && bunny) {
+        buf =
+          (await downloadFromBunny(bunny, `${bunnyOrientRel}/md/${nj.nKey}.webp`)) ??
+          (await downloadFromBunny(bunny, `${bunnyOrientRel}/sm/${nj.nKey}.webp`)) ??
+          (await downloadFromBunny(bunny, `${bunnyOrientRel}/${nj.nKey}.webp`));
+      }
+      if (!buf || buf.byteLength < 1024) return null;
+      const pngBuf = await sharp(buf).resize(1536, 1536, { fit: 'fill' }).png().toBuffer();
+      const bmp = await loadImage(pngBuf);
+      return { ...nj, bmp };
+    }),
+  );
+
+  const valid = loadedNeighbors.filter((n): n is { dix: number; diy: number; nKey: string; bmp: Awaited<ReturnType<typeof loadImage>> } => n !== null);
+  if (valid.length === 0) {
+    return { stitchedGuideJpeg: guideJpeg, neighborCount: 0 };
+  }
+
+  const px = 1536;
+  const canvas = createCanvas(px, px);
+  const ctx = canvas.getContext('2d');
+  const guidePng = await sharp(guideJpeg).resize(px, px, { fit: 'fill' }).png().toBuffer();
+  const guideBmp = await loadImage(guidePng);
+  ctx.drawImage(guideBmp, 0, 0, px, px);
+
+  // Compute exact 1:1 isometric pixel displacement for each neighbor
+  const isPlan = orientation === 'PLAN';
+  const az = ((ORIENT_AZ_DEG[orientation] ?? 45) * Math.PI) / 180;
+  const rx = isPlan ? 1 : Math.cos(az);
+  const rz = isPlan ? 0 : -Math.sin(az);
+  const fx = isPlan ? 0 : -Math.sin(az);
+  const fz = isPlan ? -1 : -Math.cos(az);
+  const sinIso = isPlan ? 1.0 : Math.sin(ISO_ELEV_RAD);
+  const scale = isPlan ? (px * 0.94) / spec.spanM : (px * 0.95) / (spec.spanM * 1.4142);
+
+  // Clip strictly OUTSIDE the target tile's canonical diamond (even-odd) so interior IGN guide stays 100% untouched!
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, px, px);
+  const cx = px * 0.5;
+  const cy = px * 0.5;
+  if (isPlan) {
+    const h = px * 0.47;
+    ctx.rect(cx - h, cy - h, h * 2, h * 2);
+  } else {
+    const drx = px * 0.475;
+    const dry = drx * Math.sin(ISO_ELEV_RAD);
+    ctx.moveTo(cx, cy - dry);
+    ctx.lineTo(cx + drx, cy);
+    ctx.lineTo(cx, cy + dry);
+    ctx.lineTo(cx - drx, cy);
+    ctx.closePath();
+  }
+  ctx.clip('evenodd');
+
+  // Paint neighbors back-to-front in exact world registration
+  const sortedValid = [...valid].sort((a, b) => {
+    const da = a.dix * spec.spanM * fx + -a.diy * spec.spanM * fz;
+    const db = b.dix * spec.spanM * fx + -b.diy * spec.spanM * fz;
+    return db - da;
+  });
+  for (const n of sortedValid) {
+    const wx = n.dix * spec.spanM;
+    const wz = -n.diy * spec.spanM;
+    const shiftX = (wx * rx + wz * rz) * scale;
+    const shiftY = -(wx * fx + wz * fz) * sinIso * scale;
+    ctx.drawImage(n.bmp, shiftX, shiftY, px, px);
+  }
+  ctx.restore();
+
+  const stitchedGuideJpeg = await sharp(canvas.toBuffer('image/png')).jpeg({ quality: 92 }).toBuffer();
+  return { stitchedGuideJpeg, neighborCount: valid.length };
 }
 
 /** Fast 0 € 1:1 IGN LiDAR + BD ORTHO reference rasterizer used by --audit-only & --repair-bad-scale */
@@ -942,7 +1225,7 @@ async function buildFastAuditReference(spec: PyramidTileSpec, orientation: MapOr
   new Uint8Array(ab).set(dsmBuf);
   const dsm = decodeIgnDsmPack(ab);
   const ortho = await decodeToRgb(orthoBuf);
-  const outPx = 320;
+  const outPx = 512;
   const outRgba = new Uint8Array(outPx * outPx * 4);
   const zBuf = new Float32Array(outPx * outPx);
   zBuf.fill(Number.POSITIVE_INFINITY);
@@ -1856,6 +2139,9 @@ async function generateMiniworldTile(params: {
   styleMasterJpeg: Buffer | null;
   masterStats: ColorStats | null;
   guideJpeg: Buffer;
+  /** Optional guide with already-validated neighbor tiles composited outside the central diamond for 1:1 scale & seam anchoring */
+  promptGuideJpeg?: Buffer;
+  neighborCount?: number;
   panoramaxRefs: Array<{ data: string; mimeType: string }>;
   spec: PyramidTileSpec;
   orientation: MapOrientation;
@@ -1895,9 +2181,11 @@ async function generateMiniworldTile(params: {
   // Put the exact 1:1 3D IGN LiDAR + BD ORTHO guide FIRST (IMAGE #1) so Gemini locks 100% onto its
   // exact camera altitude, scale, street widths, and real building heights/story counts!
   const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
+  const inputGuideForModel = params.promptGuideJpeg ?? guideJpeg;
+  const neighborCount = params.neighborCount ?? 0;
   parts.push({
     inlineData: {
-      data: guideJpeg.toString('base64'),
+      data: inputGuideForModel.toString('base64'),
       mimeType: 'image/jpeg',
     },
   });
@@ -1973,6 +2261,12 @@ async function generateMiniworldTile(params: {
           ? '3. ULTRA-FINE 256 m ARCHITECTURAL MICRO-DETAIL ON DENSE & NARROW STREETS: Because this is a close-range 256 m tile (9 cm/px), clean up ONLY the stretched vertical LiDAR wall surfaces into RAZOR-SHARP, authentic Bordeaux blonde-limestone facades with crisp recessed multi-pane French windows, delicate shutters, wrought-iron balconies, fine horizontal stone cornices, crisp roof eaves, and clean cobblestone/sidewalk edges even inside narrow shaded streets — while keeping the real photographic roofs above them 100% faithful to IMAGE #1!'
           : '3. SCULPT CLEAN ARCHITECTURAL FACADES IN-PLACE: Clean up ONLY the slightly stretched vertical LiDAR wall surfaces visible in IMAGE #1 into sharp, geographically proportional miniature facades (blonde Bordeaux limestone with crisp to-scale recessed windows & shutters on historic buildings; crisp concrete/glass/cladding facades on modern/industrial buildings).',
         '4. PRESERVE REAL PHOTOGRAPHED ROOFS & VEGETATION: Keep the EXACT real roof patina, color variations, ridges, valleys, dormers, Velux skylights, chimneys, slate mansards, weathered ochre/terracotta clay tiles, and flat gravel/zinc/terrace roofs directly observed in IMAGE #1 (NEVER repaint weathered varied real roofs into uniform bright orange triangles!). Refine tree canopies in-place into crisp sculpted miniature foliage at their exact pixel positions.',
+        '5. ZERO INFRASTRUCTURE HALLUCINATION & STRICT BUILDING GRANULARITY LOCK: NEVER invent highway tunnels, sunken road underpasses, dark road pits, extra traffic lanes, new bridges, or fake piers in the Garonne river! NEVER merge 3-4 small Bordeaux townhouses into 1 giant oversized building — every single house width, roof division, and window scale MUST match IMAGE #1 pixel-for-pixel!',
+        ...(neighborCount > 0
+          ? [
+              `6. NEIGHBOR-LOCKED SEAM & SCALE ANCHORING (${neighborCount} real adjacent Bordeaux tile(s) embedded outside the central diamond of IMAGE #1): The outer corners of IMAGE #1 show the EXACT already-published neighbor tiles at 1:1 scale. Match their EXACT building/window scale, roof color, street width, tram tracks, and sunlight seamlessly across all 4 diamond edges so tile boundaries are 100% invisible!`,
+            ]
+          : []),
         lightingLine,
       ];
 
@@ -2101,6 +2395,9 @@ async function generateMiniworldTile(params: {
           bestScale: Number(audit.bestScale.toFixed(4)),
           bestDxPx160: audit.bestDx,
           bestDyPx160: audit.bestDy,
+          fineCorr512: Number(audit.fineCorr512.toFixed(4)),
+          scaleRatio512: Number(audit.scaleRatio512.toFixed(4)),
+          maxDarkBlobPx: audit.maxDarkBlobPx,
           snapped,
           visionPass: vision ? (vision.skipped ? null : vision.pass) : null,
           reasons: [],
@@ -2639,9 +2936,9 @@ async function main(): Promise<void> {
         const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
         try {
           const [miniBuf, refBuf] = await Promise.all([
-            downloadFromBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`).then(
-              (b) => b ?? downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`),
-            ),
+            downloadFromBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`)
+              .then((b) => b ?? downloadFromBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`))
+              .then((b) => b ?? downloadFromBunny(bunny, `${bunnyOrientRel}/${key}.webp`)),
             buildFastAuditReference(spec, opts.orientation),
           ]);
           if (!miniBuf || !refBuf) continue;
@@ -2657,6 +2954,9 @@ async function main(): Promise<void> {
             bestScale: Number(qc.bestScale.toFixed(4)),
             bestDxPx160: qc.bestDx,
             bestDyPx160: qc.bestDy,
+            fineCorr512: Number(qc.fineCorr512.toFixed(4)),
+            scaleRatio512: Number(qc.scaleRatio512.toFixed(4)),
+            maxDarkBlobPx: qc.maxDarkBlobPx,
             snapped: false,
             visionPass: null,
             reasons: qc.failReasons,
@@ -2665,11 +2965,11 @@ async function main(): Promise<void> {
           if (!qc.pass) {
             badScaleKeys!.add(key);
             console.log(
-              `  [AUDIT KO] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, sc=${qc.bestScale.toFixed(2)}, dx=${qc.bestDx}, dy=${qc.bestDy}) -> ${qc.failReasons.join(' ; ')}`,
+              `  [AUDIT KO] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, fine512=${qc.fineCorr512.toFixed(3)}, scR=${qc.scaleRatio512.toFixed(2)}, dark=${qc.maxDarkBlobPx}px) -> ${qc.failReasons.join(' ; ')}`,
             );
           } else {
             console.log(
-              `  [AUDIT OK] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, sc=${qc.bestScale.toFixed(2)}, dx=${qc.bestDx}, dy=${qc.bestDy})`,
+              `  [AUDIT OK] ${key} (hp=${qc.bestHp.toFixed(3)}, minQ=${qc.minQuadHp.toFixed(3)}, fine512=${qc.fineCorr512.toFixed(3)}, scR=${qc.scaleRatio512.toFixed(2)}, dark=${qc.maxDarkBlobPx}px)`,
             );
           }
         } catch (err) {
@@ -2838,13 +3138,24 @@ async function main(): Promise<void> {
           opts.usePanoramax ? fetchPanoramaxRefs(spec.centerE, spec.centerN) : Promise.resolve([]),
         ]);
         const { guideJpeg, synthPasses1024 } = guideResult;
+        const { stitchedGuideJpeg, neighborCount } = await compositeNeighborsAroundGuide({
+          guideJpeg,
+          spec,
+          lod: opts.lod,
+          orientation: opts.orientation,
+          bunny,
+          bunnyOrientRel,
+          orientDir,
+          validNeighborKeys: orientSet,
+          excludedKeys: badScaleKeys,
+        });
 
         if (opts.saveGuides) {
-          await fs.writeFile(path.join(guideDir, `${key}_guide.jpg`), guideJpeg);
+          await fs.writeFile(path.join(guideDir, `${key}_guide.jpg`), stitchedGuideJpeg);
         }
 
         console.log(
-          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${panoramaxRefs.length} Panoramax)…`,
+          `[W${workerId}] (${idx + 1}/${todo.length}) ${key} — Gemini ${opts.res} [${opts.style}] (Style Master ${spec.spanM} m + ${neighborCount} voisin(s) 1:1 + ${panoramaxRefs.length} Panoramax)…`,
         );
         const { webpBuf, qaEntry } = await generateMiniworldTile({
           ai,
@@ -2852,6 +3163,8 @@ async function main(): Promise<void> {
           styleMasterJpeg,
           masterStats,
           guideJpeg,
+          promptGuideJpeg: stitchedGuideJpeg,
+          neighborCount,
           panoramaxRefs,
           spec,
           orientation: opts.orientation,
