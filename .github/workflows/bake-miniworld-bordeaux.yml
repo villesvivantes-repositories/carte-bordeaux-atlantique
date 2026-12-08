@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - reconstruire-manifeste
+          - reconstruire-pyramide-zooms
           - auditer-dalles-lod2
           - restaurer-7-dalles-photo
           - verifier-et-reparer-lod3
@@ -337,9 +338,31 @@ jobs:
           path: miniworld-work/qa-report-*.json
           if-no-files-found: warn
 
+  compose-pyramid:
+    if: ${{ inputs.mode == 'reconstruire-pyramide-zooms' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Reconstruire LOD 2 (512 m) depuis LOD 3 (256 m) et LOD 1 (2048 m) depuis LOD 2 (0 € IA)
+        env:
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+        run: >
+          npm run bake:miniworld:bordeaux --
+          --orientation=${{ inputs.orientation }}
+          --compose-pyramid
+          --upload
+          --bunny-only
+
   rebuild-manifest:
     if: ${{ always() && !cancelled() && inputs.mode != 'auditer-dalles-lod2' }}
-    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale]
+    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale, compose-pyramid]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

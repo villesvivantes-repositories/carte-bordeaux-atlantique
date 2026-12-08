@@ -782,8 +782,8 @@ export interface MiniworldManifest {
   styles?: Partial<Record<string, Record<string, string>>>;
 }
 
-export function makeMiniworldTileKey(ix: number, iy: number, lod: 2 | 3 = 2): string {
-  return lod === 3 ? `lod3_${ix}_${iy}` : `lod2_${ix}_${iy}`;
+export function makeMiniworldTileKey(ix: number, iy: number, lod: 1 | 2 | 3 = 2): string {
+  return lod === 3 ? `lod3_${ix}_${iy}` : lod === 1 ? `lod1_${ix}_${iy}` : `lod2_${ix}_${iy}`;
 }
 
 export type MiniworldTextureTier = 'sm' | 'md' | 'lg' | 'hd';

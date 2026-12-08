@@ -114,8 +114,8 @@ const LOD2_ENTER_ZOOM = 0.22;
 const LOD2_EXIT_ZOOM = 0.18;
 const LOD2_FULL_SYNTH_ZOOM = 0.44;
 const MINIWORLD_FULL_ENTER_ZOOM = 0.50;
-const LOD3_ENTER_ZOOM = 0.80;
-const LOD3_EXIT_ZOOM = 0.68;
+const LOD3_ENTER_ZOOM = 0.56;
+const LOD3_EXIT_ZOOM = 0.46;
 const FREE3D_MIN_ZOOM = 0.34;
 const CLOSEUP_HD_ZOOM = 0.90;
 
@@ -1553,7 +1553,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       forcedTier?: MiniworldTextureTier,
       signal?: AbortSignal,
     ) => {
-      if (entry.lod !== 2 && entry.lod !== 3) return;
+      if (entry.lod !== 1 && entry.lod !== 2 && entry.lod !== 3) return;
       const avail = miniworldManifestRef.current.get(orient);
       const tileKey = makeMiniworldTileKey(entry.ix, entry.iy, entry.lod);
       if (!avail || !avail.has(tileKey)) return;
@@ -2611,12 +2611,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const ringLod1 = allCandLod1.filter((t) => screenMetrics(t).inPrefetchRing).slice(0, 6);
     const desiredLod1 = [...visLod1, ...ringLod1];
 
-    // 3 & 4. Production LOD 3 (256 m · 9 cm/px) enabled by default at close-up zoom (z >= 0.80),
-    // with automatic seamless LOD 2 (512 m) fallback on any tile outside the LOD 3 coverage (opt-out via ?lod3=0)
+    // 3 & 4. Production LOD 3 (256 m · 9 cm/px) enabled by default down to wide neighborhood zoom (z >= 0.56),
+    // with seamless mipmap-composed LOD 2 (512 m) & LOD 1 (2048 m) Miniworld pyramid below (opt-out LOD 3 via ?lod3=0)
     const wantLod2 = z >= LOD2_ENTER_ZOOM;
     const availMiniworld = miniworldManifestRef.current.get(orient);
     const hasMiniworldKey = (t: PyramidTileSpec) =>
-      Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, t.lod === 3 ? 3 : 2)));
+      (t.lod === 1 || t.lod === 2 || t.lod === 3) &&
+      Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, t.lod)));
     const enableLod3Overlay =
       typeof window === 'undefined' || new URLSearchParams(window.location.search).get('lod3') !== '0';
     const wantLod3 = enableLod3Overlay && z >= LOD3_ENTER_ZOOM && Boolean(availMiniworld && availMiniworld.size > 0);
@@ -2809,10 +2810,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           const { spec } = item;
           const px0 = getCanvasPxForLod(spec.lod, zoomRef.current);
 
-          const isMiniworldTile = (spec.lod === 3 || spec.lod === 2) && hasMiniworldKey(spec);
+          const isMiniworldTile = (spec.lod === 3 || spec.lod === 2 || spec.lod === 1) && hasMiniworldKey(spec);
 
           if (isMiniworldTile) {
-            const tileKey = makeMiniworldTileKey(spec.ix, spec.iy, spec.lod === 3 ? 3 : 2);
+            const tileKey = makeMiniworldTileKey(spec.ix, spec.iy, spec.lod as 1 | 2 | 3);
             const targetTier = getOptimalTierForTile(spec.tileScale, orient, tileKey);
             const tierAvail = getMiniworldTierAvail(orient, tileKey);
             const tileRev = getMiniworldTileRevision(orient, tileKey);
