@@ -132,23 +132,21 @@ export function createCloudCompositeMaterial(): {
         -0.60, -0.48,  0.64
       );
 
-      // Smooth 3-octave 3D fBm for organic domain warp & macro cloud envelopes
+      // Fast 2-octave 3D fBm for organic domain warp & macro cloud envelopes
       float fbm3Low(vec3 p) {
         float v = 0.0;
-        float a = 0.54;
-        v += a * noise3(p); p = OCT_ROT * p * 2.02 + vec3(11.3, 7.1, 5.7); a *= 0.50;
-        v += a * noise3(p); p = OCT_ROT * p * 2.04 + vec3(3.9, 13.7, 9.2); a *= 0.50;
+        float a = 0.62;
+        v += a * noise3(p); p = OCT_ROT * p * 2.02 + vec3(11.3, 7.1, 5.7); a *= 0.48;
         v += a * noise3(p);
         return v;
       }
 
-      // Billowy 4-octave cauliflower / cotton-wool puff turbulence (rounded convex cumulus lobes!)
+      // Fast 2-octave billowy cumulus puff turbulence (rounded convex cumulus lobes!)
       float billowCumulus3(vec3 p) {
         float v = 0.0;
-        float a = 0.50;
-        for (int i = 0; i < 4; i++) {
+        float a = 0.64;
+        for (int i = 0; i < 2; i++) {
           float n = noise3(p);
-          // Convex rounded puff profile (bright rounded domes with tucked valleys)
           float puff = 1.0 - abs(n * 2.0 - 1.0);
           puff = puff * puff * (3.0 - 2.0 * puff);
           v += a * puff;
@@ -318,7 +316,7 @@ export function createCloudCompositeMaterial(): {
           // Interleaved gradient noise jitter -> silky smooth vapor with zero slice banding
           float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
 
-          const int STEPS = 28;
+          const int STEPS = 12;
           float dt = 1.0 / float(STEPS);
 
           for (int i = 0; i < STEPS; i++) {
@@ -327,16 +325,16 @@ export function createCloudCompositeMaterial(): {
             vec2 sampleRel = cloudBaseRel - vec2(0.0, shearRelY * h);
             float dens = sampleCloudDensity(sampleRel, h);
 
-            if (dens > 0.006) {
-              // 4-step exponential light march toward live sun (captures crisp cumulus turret self-shadowing!)
+            if (dens > 0.008) {
+              // 2-step exponential light march toward live sun (fast GPU cumulus self-shadowing)
               float optDepth = 0.0;
-              float stepMul = 0.62;
-              for (int j = 1; j <= 4; j++) {
+              float stepMul = 0.72;
+              for (int j = 1; j <= 2; j++) {
                 float fj = float(j);
                 float lh = h + sunStepH * fj * stepMul;
                 if (lh >= 1.0) break;
-                optDepth += sampleCloudDensity(sampleRel + sunStepRel * fj * stepMul, lh) * (0.42 + fj * 0.16);
-                stepMul *= 1.24;
+                optDepth += sampleCloudDensity(sampleRel + sunStepRel * fj * stepMul, lh) * (0.65 + fj * 0.25);
+                stepMul *= 1.35;
               }
 
               // Multi-octave multiple scattering (bright airy water-droplet scatter, never muddy grey)

@@ -274,10 +274,15 @@ function readBunnyConfig(required: boolean): BunnyConfig | null {
   return { host, zone, accessKey };
 }
 
-async function listBunnyTileKeys(bunny: BunnyConfig, dirRel: string): Promise<Set<string>> {
+interface BunnyTileMeta {
+  key: string;
+  revision: string;
+}
+
+async function listBunnyTileEntries(bunny: BunnyConfig, dirRel: string): Promise<Map<string, BunnyTileMeta>> {
   const cleanDir = dirRel.replace(/^\/+|\/+$/g, '');
   const url = `https://${bunny.host}/${bunny.zone}/${cleanDir}/`;
-  const found = new Set<string>();
+  const found = new Map<string, BunnyTileMeta>();
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(url, {
@@ -290,11 +295,23 @@ async function listBunnyTileKeys(bunny: BunnyConfig, dirRel: string): Promise<Se
       });
       if (res.status === 404) return found;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const entries = (await res.json()) as Array<{ ObjectName?: string; IsDirectory?: boolean; Length?: number }>;
+      const entries = (await res.json()) as Array<{
+        ObjectName?: string;
+        IsDirectory?: boolean;
+        Length?: number;
+        LastChanged?: string;
+        Checksum?: string | null;
+      }>;
       if (Array.isArray(entries)) {
         for (const e of entries) {
           if (!e.IsDirectory && e.ObjectName && e.ObjectName.endsWith('.webp') && (e.Length ?? 0) > 2048) {
-            found.add(e.ObjectName.replace(/\.webp$/, ''));
+            const key = e.ObjectName.replace(/\.webp$/, '');
+            const rawRev =
+              (typeof e.Checksum === 'string' && e.Checksum.length >= 8 ? e.Checksum.slice(0, 10) : null) ??
+              (typeof e.LastChanged === 'string' && e.LastChanged.length > 0
+                ? String(Math.floor(Date.parse(e.LastChanged) / 1000) || e.Length || 1)
+                : String(e.Length ?? 1));
+            found.set(key, { key, revision: rawRev });
           }
         }
       }
@@ -308,6 +325,11 @@ async function listBunnyTileKeys(bunny: BunnyConfig, dirRel: string): Promise<Se
     }
   }
   return found;
+}
+
+async function listBunnyTileKeys(bunny: BunnyConfig, dirRel: string): Promise<Set<string>> {
+  const entries = await listBunnyTileEntries(bunny, dirRel);
+  return new Set(entries.keys());
 }
 
 async function uploadToBunny(
@@ -361,13 +383,17 @@ async function downloadFromBunny(bunny: BunnyConfig, relPath: string): Promise<B
   return null;
 }
 
-/** Zero-cost 512x512 simplified WebP (~35 KB) for instant city-wide Bordeaux zoom (0.22..0.50). */
-async function makeSimplifiedThumbnail(fullWebpBuf: Buffer): Promise<Buffer> {
+/** Zero-cost derived WebP pyramid generator via sharp: sm (512px ~100KB), md (1024px ~220KB), lg (2048px ~750KB). */
+async function makeDerivedTierWebp(fullWebpBuf: Buffer, px: number, quality = 84): Promise<Buffer> {
   return await sharp(fullWebpBuf)
-    .resize(512, 512, { fit: 'fill', kernel: 'lanczos3' })
-    .sharpen({ sigma: 0.55 })
-    .webp({ quality: 84, effort: 5 })
+    .resize(px, px, { fit: 'fill', kernel: 'lanczos3' })
+    .sharpen({ sigma: px <= 512 ? 0.55 : 0.45 })
+    .webp({ quality, effort: 5 })
     .toBuffer();
+}
+
+async function makeSimplifiedThumbnail(fullWebpBuf: Buffer): Promise<Buffer> {
+  return await makeDerivedTierWebp(fullWebpBuf, 512, 84);
 }
 
 // =============================================================================
@@ -2286,7 +2312,7 @@ async function main(): Promise<void> {
   const bunnyOrientRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${opts.orientation}`;
   const bunnyManifestRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json`;
 
-  // Rebuild manifest + generate any missing 0 € 512px simplified thumbnails (sm/) from existing 4K tiles!
+  // Rebuild manifest + generate any missing 0 € pyramid tiers (sm 512px, md 1024px, lg 2048px) + per-tile revisions!
   if (opts.rebuildManifest) {
     const validOrients: MapOrientation[] = ['SE', 'NE', 'SO', 'NO', 'PLAN'];
     const rebuilt: MiniworldManifest = {
@@ -2294,46 +2320,95 @@ async function main(): Promise<void> {
       updatedAt: new Date().toISOString(),
       orientations: {},
       simplified: {},
+      medium: {},
+      large: {},
+      revisions: {},
     };
     let totalFound = 0;
     let totalBuiltSm = 0;
+    let totalBuiltMd = 0;
+    let totalBuiltLg = 0;
 
     if (bunny) {
       for (const o of validOrients) {
         const dirRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${o}`;
         const smDirRel = `${dirRel}/sm`;
-        const keys = await listBunnyTileKeys(bunny, dirRel);
+        const mdDirRel = `${dirRel}/md`;
+        const lgDirRel = `${dirRel}/lg`;
+        const entriesMap = await listBunnyTileEntries(bunny, dirRel);
+        const keys = new Set(entriesMap.keys());
         if (keys.size === 0 && o !== opts.orientation) continue;
-        const smKeys = await listBunnyTileKeys(bunny, smDirRel);
-        const missingSm = Array.from(keys).filter((k) => !smKeys.has(k));
 
-        if (missingSm.length > 0) {
-          console.log(`[Simplified 0 € · ${o}] Génération de ${missingSm.length} miniature(s) 512 px sur Bunny…`);
-          let smIdx = 0;
-          const smWorker = async () => {
+        const [smKeys, mdKeys, lgKeys] = await Promise.all([
+          listBunnyTileKeys(bunny, smDirRel),
+          listBunnyTileKeys(bunny, mdDirRel),
+          listBunnyTileKeys(bunny, lgDirRel),
+        ]);
+
+        const needDerivatives = Array.from(keys).filter(
+          (k) => !smKeys.has(k) || !mdKeys.has(k) || !lgKeys.has(k),
+        );
+
+        if (needDerivatives.length > 0) {
+          console.log(
+            `[Pyramide 0 € · ${o}] Génération des paliers manquants (512 / 1024 / 2048 px) pour ${needDerivatives.length} dalle(s)…`,
+          );
+          let dIdx = 0;
+          const pyramidWorker = async () => {
             while (true) {
-              const i = smIdx++;
-              if (i >= missingSm.length) break;
-              const k = missingSm[i];
+              const i = dIdx++;
+              if (i >= needDerivatives.length) break;
+              const k = needDerivatives[i];
               try {
                 const fullBuf = await downloadFromBunny(bunny, `${dirRel}/${k}.webp`);
                 if (!fullBuf || fullBuf.byteLength < 2048) continue;
-                const smBuf = await makeSimplifiedThumbnail(fullBuf);
-                await uploadToBunny(bunny, `${smDirRel}/${k}.webp`, smBuf, 'image/webp');
-                smKeys.add(k);
-                totalBuiltSm++;
+                const jobs: Array<Promise<void>> = [];
+                if (!smKeys.has(k)) {
+                  jobs.push(
+                    makeDerivedTierWebp(fullBuf, 512, 84).then(async (buf) => {
+                      await uploadToBunny(bunny, `${smDirRel}/${k}.webp`, buf, 'image/webp');
+                      smKeys.add(k);
+                      totalBuiltSm++;
+                    }),
+                  );
+                }
+                if (!mdKeys.has(k)) {
+                  jobs.push(
+                    makeDerivedTierWebp(fullBuf, 1024, 84).then(async (buf) => {
+                      await uploadToBunny(bunny, `${mdDirRel}/${k}.webp`, buf, 'image/webp');
+                      mdKeys.add(k);
+                      totalBuiltMd++;
+                    }),
+                  );
+                }
+                if (!lgKeys.has(k)) {
+                  jobs.push(
+                    makeDerivedTierWebp(fullBuf, 2048, 85).then(async (buf) => {
+                      await uploadToBunny(bunny, `${lgDirRel}/${k}.webp`, buf, 'image/webp');
+                      lgKeys.add(k);
+                      totalBuiltLg++;
+                    }),
+                  );
+                }
+                await Promise.all(jobs);
               } catch (err) {
-                console.warn(`[Simplified ${o}/${k}] Ignoré:`, err instanceof Error ? err.message : String(err));
+                console.warn(`[Pyramide ${o}/${k}] Ignoré:`, err instanceof Error ? err.message : String(err));
               }
             }
           };
-          await Promise.all(Array.from({ length: Math.min(8, missingSm.length) }, () => smWorker()));
+          await Promise.all(Array.from({ length: Math.min(6, needDerivatives.length) }, () => pyramidWorker()));
         }
 
         rebuilt.orientations[o] = Array.from(keys).sort();
-        if (smKeys.size > 0) {
-          rebuilt.simplified![o] = Array.from(smKeys).sort();
+        if (smKeys.size > 0) rebuilt.simplified![o] = Array.from(smKeys).sort();
+        if (mdKeys.size > 0) rebuilt.medium![o] = Array.from(mdKeys).sort();
+        if (lgKeys.size > 0) rebuilt.large![o] = Array.from(lgKeys).sort();
+        const revObj: Record<string, string> = {};
+        for (const k of rebuilt.orientations[o]!) {
+          const meta = entriesMap.get(k);
+          if (meta) revObj[k] = meta.revision;
         }
+        rebuilt.revisions![o] = revObj;
         totalFound += keys.size;
       }
       const buf = Buffer.from(JSON.stringify(rebuilt, null, 2) + '\n', 'utf-8');
@@ -2341,44 +2416,68 @@ async function main(): Promise<void> {
       await fs.mkdir(outBase, { recursive: true });
       await writeManifestAtomic(manifestPath, rebuilt);
       console.log(
-        `[Bunny Manifest] Reconstruit et publié : ${totalFound} dalle(s) 4K, ${totalBuiltSm} miniature(s) 512 px créées (0 €).`,
+        `[Bunny Manifest] Reconstruit et publié : ${totalFound} dalle(s) 4K | créées (0 €) : ${totalBuiltSm} sm (512px), ${totalBuiltMd} md (1024px), ${totalBuiltLg} lg (2048px).`,
       );
       return;
     }
 
-    // Local-only rebuild (dev sandbox without Bunny keys): build sm/ 512px WebPs for local pilot tiles (0 €)
+    // Local-only rebuild (dev sandbox without Bunny keys): build sm/md/lg WebPs for local pilot tiles (0 €)
     for (const o of validOrients) {
       const oDir = path.join(outBase, o);
       if (!fsSync.existsSync(oDir)) continue;
       const files = (await fs.readdir(oDir)).filter((f) => f.endsWith('.webp')).sort();
       if (files.length === 0) continue;
       const smDir = path.join(oDir, 'sm');
-      await fs.mkdir(smDir, { recursive: true });
+      const mdDir = path.join(oDir, 'md');
+      const lgDir = path.join(oDir, 'lg');
+      await Promise.all([
+        fs.mkdir(smDir, { recursive: true }),
+        fs.mkdir(mdDir, { recursive: true }),
+        fs.mkdir(lgDir, { recursive: true }),
+      ]);
       const keys: string[] = [];
       const smKeys: string[] = [];
+      const mdKeys: string[] = [];
+      const lgKeys: string[] = [];
+      const revObj: Record<string, string> = {};
       for (const f of files) {
         const k = f.replace(/\.webp$/, '');
         const fullPath = path.join(oDir, f);
-        if (fsSync.statSync(fullPath).size <= 2048) continue;
+        const st = fsSync.statSync(fullPath);
+        if (st.size <= 2048) continue;
         keys.push(k);
-        const smPath = path.join(smDir, f);
-        if (!fsSync.existsSync(smPath) || fsSync.statSync(smPath).size <= 512) {
-          const fullBuf = await fs.readFile(fullPath);
-          const smBuf = await makeSimplifiedThumbnail(fullBuf);
-          await fs.writeFile(smPath, smBuf);
-          totalBuiltSm++;
-        }
+        revObj[k] = String(Math.floor(st.mtimeMs / 1000));
+        let fullBuf: Buffer | null = null;
+        const readFull = async () => (fullBuf ??= await fs.readFile(fullPath));
+        const ensureLocalTier = async (dir: string, px: number, q: number, counter: () => void) => {
+          const p = path.join(dir, f);
+          if (!fsSync.existsSync(p) || fsSync.statSync(p).size <= 512) {
+            const buf = await makeDerivedTierWebp(await readFull(), px, q);
+            await fs.writeFile(p, buf);
+            counter();
+          }
+        };
+        await ensureLocalTier(smDir, 512, 84, () => totalBuiltSm++);
+        await ensureLocalTier(mdDir, 1024, 84, () => totalBuiltMd++);
+        await ensureLocalTier(lgDir, 2048, 85, () => totalBuiltLg++);
         smKeys.push(k);
+        mdKeys.push(k);
+        lgKeys.push(k);
       }
       if (keys.length > 0) {
         rebuilt.orientations[o] = keys;
         rebuilt.simplified![o] = smKeys;
+        rebuilt.medium![o] = mdKeys;
+        rebuilt.large![o] = lgKeys;
+        rebuilt.revisions![o] = revObj;
         totalFound += keys.length;
       }
     }
     await fs.mkdir(outBase, { recursive: true });
     await writeManifestAtomic(manifestPath, rebuilt);
-    console.log(`[Local Manifest] Reconstruit : ${totalFound} dalle(s) 4K, ${totalBuiltSm} miniature(s) 512 px créées (0 €).`);
+    console.log(
+      `[Local Manifest] Reconstruit : ${totalFound} dalle(s) 4K | créées (0 €) : ${totalBuiltSm} sm, ${totalBuiltMd} md, ${totalBuiltLg} lg.`,
+    );
     return;
   }
 
@@ -2766,13 +2865,19 @@ async function main(): Promise<void> {
           label,
         });
         qaReport.push(qaEntry);
-        const smWebpBuf = await makeSimplifiedThumbnail(webpBuf);
+        const [smWebpBuf, mdWebpBuf, lgWebpBuf] = await Promise.all([
+          makeDerivedTierWebp(webpBuf, 512, 84),
+          makeDerivedTierWebp(webpBuf, 1024, 84),
+          makeDerivedTierWebp(webpBuf, 2048, 85),
+        ]);
 
         // Upload IMMEDIATELY to Bunny Storage ONLY AFTER ALL QA GATES PASSED!
         if (bunny && opts.upload) {
           const uploads: Array<Promise<void>> = [
             uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
             uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
+            uploadToBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`, mdWebpBuf, 'image/webp'),
+            uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key}.webp`, lgWebpBuf, 'image/webp'),
           ];
           if (synthPasses1024) {
             const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
@@ -2787,8 +2892,14 @@ async function main(): Promise<void> {
 
         if (!opts.bunnyOnly) {
           await Promise.all([
+            fs.mkdir(path.join(orientDir, 'md'), { recursive: true }),
+            fs.mkdir(path.join(orientDir, 'lg'), { recursive: true }),
+          ]);
+          await Promise.all([
             fs.writeFile(path.join(orientDir, `${key}.webp`), webpBuf),
             fs.writeFile(path.join(orientSmDir, `${key}.webp`), smWebpBuf),
+            fs.writeFile(path.join(orientDir, 'md', `${key}.webp`), mdWebpBuf),
+            fs.writeFile(path.join(orientDir, 'lg', `${key}.webp`), lgWebpBuf),
           ]);
         }
 

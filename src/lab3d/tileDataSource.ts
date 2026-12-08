@@ -716,33 +716,193 @@ export interface MiniworldManifest {
   version: string;
   updatedAt: string | null;
   orientations: Partial<Record<string, string[]>>;
-  /** Optional list of keys that also have lightweight 512x512 WebP thumbnails under {orient}/sm/{key}.webp */
+  /** Optional list of keys with lightweight 512x512 WebP thumbnails under {orient}/sm/{key}.webp */
   simplified?: Partial<Record<string, string[]>>;
+  /** Optional list of keys with 1024x1024 WebP mid-tier tiles under {orient}/md/{key}.webp */
+  medium?: Partial<Record<string, string[]>>;
+  /** Optional list of keys with 2048x2048 WebP high-tier tiles under {orient}/lg/{key}.webp */
+  large?: Partial<Record<string, string[]>>;
+  /** Optional per-tile revision map (orient -> tileKey -> etag/mtime) so updating 1 tile never busts other tiles! */
+  revisions?: Partial<Record<string, Record<string, string>>>;
 }
 
 export function makeMiniworldTileKey(ix: number, iy: number, lod: 2 | 3 = 2): string {
   return lod === 3 ? `lod3_${ix}_${iy}` : `lod2_${ix}_${iy}`;
 }
 
-export type MiniworldTextureTier = 'sm' | 'hd';
+export type MiniworldTextureTier = 'sm' | 'md' | 'lg' | 'hd';
+
+export const MINIWORLD_TIER_RANK: Record<'none' | MiniworldTextureTier, number> = {
+  none: 0,
+  sm: 1,
+  md: 2,
+  lg: 3,
+  hd: 4,
+};
+
+export const MINIWORLD_TIER_PX: Record<MiniworldTextureTier, number> = {
+  sm: 512,
+  md: 1024,
+  lg: 2048,
+  hd: 4096,
+};
 
 export interface MiniworldManifestLoaded {
   byOrient: Map<string, Set<string>>;
   simplifiedByOrient: Map<string, Set<string>>;
+  mediumByOrient: Map<string, Set<string>>;
+  largeByOrient: Map<string, Set<string>>;
+  revisionsByOrient: Map<string, Map<string, string>>;
   revision: string;
 }
 
+const MANIFEST_LS_KEY = 'mw_manifest_swr_v2';
+
+function parseManifestJsonInto(
+  json: Partial<MiniworldManifest>,
+  target: MiniworldManifestLoaded,
+): void {
+  const mergeKeyMap = (src: Partial<Record<string, string[]>> | undefined, dest: Map<string, Set<string>>) => {
+    if (!src || typeof src !== 'object') return;
+    for (const [orient, list] of Object.entries(src)) {
+      if (!Array.isArray(list)) continue;
+      let set = dest.get(orient);
+      if (!set) {
+        set = new Set<string>();
+        dest.set(orient, set);
+      }
+      for (const key of list) {
+        if (typeof key === 'string' && key.length > 0) set.add(key);
+      }
+    }
+  };
+  if (typeof json.updatedAt === 'string' && json.updatedAt.length > 0 && json.updatedAt > target.revision) {
+    target.revision = json.updatedAt;
+  }
+  mergeKeyMap(json.orientations, target.byOrient);
+  mergeKeyMap(json.simplified, target.simplifiedByOrient);
+  mergeKeyMap(json.medium, target.mediumByOrient);
+  mergeKeyMap(json.large, target.largeByOrient);
+
+  if (json.revisions && typeof json.revisions === 'object') {
+    for (const [orient, revObj] of Object.entries(json.revisions)) {
+      if (!revObj || typeof revObj !== 'object') continue;
+      let rMap = target.revisionsByOrient.get(orient);
+      if (!rMap) {
+        rMap = new Map<string, string>();
+        target.revisionsByOrient.set(orient, rMap);
+      }
+      for (const [k, v] of Object.entries(revObj)) {
+        if (typeof k === 'string' && typeof v === 'string' && v.length > 0) {
+          rMap.set(k, v);
+        }
+      }
+    }
+  }
+}
+
+function createEmptyManifestLoaded(): MiniworldManifestLoaded {
+  return {
+    byOrient: new Map(),
+    simplifiedByOrient: new Map(),
+    mediumByOrient: new Map(),
+    largeByOrient: new Map(),
+    revisionsByOrient: new Map(),
+    revision: '0',
+  };
+}
+
+function persistManifestToLocalStorage(loaded: MiniworldManifestLoaded): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (loaded.byOrient.size === 0) return;
+  try {
+    const toRec = (m: Map<string, Set<string>>): Record<string, string[]> => {
+      const out: Record<string, string[]> = {};
+      for (const [o, s] of m) out[o] = Array.from(s);
+      return out;
+    };
+    const revRec: Record<string, Record<string, string>> = {};
+    for (const [o, rMap] of loaded.revisionsByOrient) {
+      revRec[o] = Object.fromEntries(rMap);
+    }
+    const payload: MiniworldManifest = {
+      version: MINIWORLD_CDN_VERSION,
+      updatedAt: loaded.revision,
+      orientations: toRec(loaded.byOrient),
+      simplified: toRec(loaded.simplifiedByOrient),
+      medium: toRec(loaded.mediumByOrient),
+      large: toRec(loaded.largeByOrient),
+      revisions: revRec,
+    };
+    window.localStorage.setItem(MANIFEST_LS_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/** Synchronous 0 ms stale-while-revalidate startup manifest from localStorage. */
+export function getCachedMiniworldManifestSync(): MiniworldManifestLoaded | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(MANIFEST_LS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<MiniworldManifest>;
+    if (!parsed || !parsed.orientations) return null;
+    const loaded = createEmptyManifestLoaded();
+    parseManifestJsonInto(parsed, loaded);
+    return loaded.byOrient.size > 0 ? loaded : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Loads the Miniworld 4K tile availability manifest from Bunny CDN (primary durable storage)
+ * Computes the optimal Miniworld texture tier strictly from displayed physical screen pixels
+ * (tileCssPx = tileScale * zoom * viewportHeight; physicalPx = tileCssPx * min(dpr, 2)).
+ * Prevents downloading 4K (4.5 MB / 64 MB VRAM) tiles when the tile only occupies 300-600 px on screen!
+ */
+export function chooseOptimalMiniworldTier(params: {
+  tileScale: number;
+  zoom: number;
+  viewportHeight: number;
+  dpr: number;
+  hasSmFile: boolean;
+  hasMdFile: boolean;
+  hasLgFile: boolean;
+  isCompactMobile: boolean;
+}): MiniworldTextureTier {
+  const { tileScale, zoom, viewportHeight, dpr, hasSmFile, hasMdFile, hasLgFile, isCompactMobile } = params;
+  const physicalPx = tileScale * zoom * Math.max(320, viewportHeight) * Math.min(2, Math.max(1, dpr));
+
+  // <= 660 physical px: 512px sm/ tile (~100 KB) is already near 1:1 native sharpness!
+  if (physicalPx <= 660 && hasSmFile) return 'sm';
+
+  // 660..1380 physical px: ideal tier is 1024px md/ (~220 KB when pre-baked on CDN).
+  // Before md/ is published on CDN, keep lightweight sm/ up to 1350 physical px to avoid downloading 4 MB 4K tiles during casual zoom!
+  if (physicalPx <= 1380) {
+    if (hasMdFile) return 'md';
+    if (physicalPx <= 1350 && hasSmFile) return 'sm';
+    return 'md';
+  }
+
+  // 1380..2350 physical px: 2048px lg/ (~750 KB when pre-baked on CDN, or 4K decoded to 2048px).
+  if (physicalPx <= 2350 || isCompactMobile) {
+    return hasLgFile ? 'lg' : 'lg';
+  }
+
+  // > 2350 physical px (deep close-up zoom, 1-4 tiles on screen): full 4K!
+  return 'hd';
+}
+
+/**
+ * Loads the Miniworld tile availability manifest from Bunny CDN (primary durable storage)
  * and merges any local dev tiles in /miniworld-tiles so both sources work seamlessly together.
  */
 export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded> {
-  const result = new Map<string, Set<string>>();
-  const simplifiedResult = new Map<string, Set<string>>();
-  let revision = '0';
+  const loaded = createEmptyManifestLoaded();
   const { cdn, hasApiFallback } = getFastCdnBase();
-  // Always use a lightweight cache-buster (live ms in dev, 60s bucket in prod) so newly baked tiles appear promptly!
-  const bust = hasApiFallback ? `?t=${Date.now()}` : `?t=${Math.floor(Date.now() / 60_000)}`;
+  // 60s bucket in both dev & prod keeps CDN edge cache warm while surfacing newly baked tiles within 1 min
+  const bust = `?t=${Math.floor(Date.now() / 60_000)}`;
   const urls: string[] = [];
   if (cdn) {
     urls.push(`${cdn}/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
@@ -751,45 +911,23 @@ export async function fetchMiniworldManifest(): Promise<MiniworldManifestLoaded>
     urls.push(`/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json${bust}`);
   }
 
-  for (const url of urls) {
-    try {
-      const r = await fetch(url, { cache: 'no-cache' });
-      if (!r.ok) continue;
-      const json = (await r.json()) as Partial<MiniworldManifest>;
-      if (json && json.orientations && typeof json.orientations === 'object') {
-        if (typeof json.updatedAt === 'string' && json.updatedAt.length > 0 && json.updatedAt > revision) {
-          revision = json.updatedAt;
+  await Promise.all(
+    urls.map(async (url) => {
+      try {
+        const r = await fetch(url, { cache: 'no-cache' });
+        if (!r.ok) return;
+        const json = (await r.json()) as Partial<MiniworldManifest>;
+        if (json && typeof json === 'object') {
+          parseManifestJsonInto(json, loaded);
         }
-        for (const [orient, list] of Object.entries(json.orientations)) {
-          if (!Array.isArray(list)) continue;
-          let set = result.get(orient);
-          if (!set) {
-            set = new Set<string>();
-            result.set(orient, set);
-          }
-          for (const key of list) {
-            if (typeof key === 'string' && key.length > 0) set.add(key);
-          }
-        }
+      } catch {
+        // Try next source
       }
-      if (json && json.simplified && typeof json.simplified === 'object') {
-        for (const [orient, list] of Object.entries(json.simplified)) {
-          if (!Array.isArray(list)) continue;
-          let set = simplifiedResult.get(orient);
-          if (!set) {
-            set = new Set<string>();
-            simplifiedResult.set(orient, set);
-          }
-          for (const key of list) {
-            if (typeof key === 'string' && key.length > 0) set.add(key);
-          }
-        }
-      }
-    } catch {
-      // Try next source
-    }
-  }
-  return { byOrient: result, simplifiedByOrient: simplifiedResult, revision };
+    }),
+  );
+
+  persistManifestToLocalStorage(loaded);
+  return loaded;
 }
 
 let initialMiniworldManifestPromise: Promise<MiniworldManifestLoaded> | null =
@@ -805,88 +943,125 @@ export function getInitialMiniworldManifest(): Promise<MiniworldManifestLoaded> 
 
 interface CachedMiniworldBlobRecord {
   rev: string;
-  isSmFile: boolean;
+  sourceTier: MiniworldTextureTier;
   blob: Blob;
 }
 
+export interface MiniworldTierAvailability {
+  hasSm: boolean;
+  hasMd: boolean;
+  hasLg: boolean;
+}
+
 /**
- * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap, backed by local SSD IndexedDB cache:
- * - tier='sm' (instant preview / city-wide zoom): lightweight 512px sm/ WebP (~90-130 KB, mounts in ~40-120 ms!)
- * - tier='hd' (neighborhood/close-up zoom): full 4K (4096px) on desktop and 2048px on mobile.
+ * Fetches a Miniworld WebP tile ready to drop directly into WebGL uAlbedoMap, backed by local SSD IndexedDB
+ * with Stale-While-Revalidate and per-tile revisions (updating 1 tile never invalidates the other 160 tiles!):
+ * - 'sm' (512 px, ~100 KB): instant display & city/mid zoom
+ * - 'md' (1024 px, ~220 KB on CDN, or 4K decoded to 1024 px): Retina neighborhood zoom
+ * - 'lg' (2048 px, ~750 KB on CDN, or 4K decoded to 2048 px): close-up zoom
+ * - 'hd' (4096 px, ~4 MB): deep close-up zoom (1-4 tiles visible)
  */
 export async function loadMiniworldAlbedoBitmap(
   tileKey: string,
   orient: string,
-  tier: MiniworldTextureTier = 'hd',
-  hasSimplifiedFile = false,
+  tier: MiniworldTextureTier = 'sm',
+  avail: MiniworldTierAvailability | boolean = false,
   signal?: AbortSignal,
-  revision?: string,
+  tileRevision?: string,
 ): Promise<ImageBitmap | HTMLImageElement | null> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  const rev = revision && revision !== '0' ? revision : '0';
-  const idbKey = `mw_${MINIWORLD_CDN_VERSION}_${orient}_${tier}_${tileKey}`;
-  const isCompactMobile = typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) < 768;
+  const tierAvail: MiniworldTierAvailability =
+    typeof avail === 'boolean' ? { hasSm: avail, hasMd: false, hasLg: false } : avail;
 
-  const decodeMiniworldBlob = async (blob: Blob, isSmFile: boolean): Promise<ImageBitmap | HTMLImageElement | null> => {
+  // Per-tile revision (or stable 'v1' when manifest has no per-tile revision -> zero mass invalidation!)
+  const rev = tileRevision && tileRevision !== '0' ? tileRevision : 'v1';
+  const idbKey = `mw2_${MINIWORLD_CDN_VERSION}_${orient}_${tier}_${tileKey}`;
+  const targetPx = MINIWORLD_TIER_PX[tier];
+
+  const decodeMiniworldBlob = async (
+    blob: Blob,
+    sourceTier: MiniworldTextureTier,
+  ): Promise<ImageBitmap | HTMLImageElement | null> => {
     if (typeof createImageBitmap === 'function') {
-      let opts: ImageBitmapOptions;
-      if (tier === 'sm') {
-        opts = isSmFile
+      const sourcePx = MINIWORLD_TIER_PX[sourceTier];
+      const opts: ImageBitmapOptions =
+        sourcePx === targetPx
           ? { imageOrientation: 'flipY', premultiplyAlpha: 'none' }
-          : { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 512, resizeHeight: 512, resizeQuality: 'high' };
-      } else if (isCompactMobile) {
-        opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: 2048, resizeHeight: 2048, resizeQuality: 'high' };
-      } else {
-        opts = { imageOrientation: 'flipY', premultiplyAlpha: 'none' };
-      }
+          : {
+              imageOrientation: 'flipY',
+              premultiplyAlpha: 'none',
+              resizeWidth: targetPx,
+              resizeHeight: targetPx,
+              resizeQuality: 'medium',
+            };
       return await createImageBitmap(blob, opts);
     }
     return await decodeBlobToImage(blob);
   };
 
-  // Fast-path 1: local SSD IndexedDB cache (0 network bytes, ~15 ms decode!)
+  const { cdn, hasApiFallback } = getFastCdnBase();
+  const q = tileRevision && tileRevision !== '0' ? `?v=${encodeURIComponent(tileRevision)}` : '';
+
+  const buildCandidateUrls = (): Array<{ url: string; sourceTier: MiniworldTextureTier }> => {
+    const out: Array<{ url: string; sourceTier: MiniworldTextureTier }> = [];
+    const pushTier = (subDir: string | null, sTier: MiniworldTextureTier) => {
+      const rel = subDir
+        ? `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${subDir}/${tileKey}.webp`
+        : `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
+      if (cdn) out.push({ url: `${cdn}/${rel}${q}`, sourceTier: sTier });
+      if (hasApiFallback || !cdn) out.push({ url: `/${rel}${q}`, sourceTier: sTier });
+    };
+
+    if (tier === 'sm' && tierAvail.hasSm) pushTier('sm', 'sm');
+    if (tier === 'md') {
+      if (tierAvail.hasMd) pushTier('md', 'md');
+      else if (tierAvail.hasLg) pushTier('lg', 'lg');
+    }
+    if (tier === 'lg' && tierAvail.hasLg) pushTier('lg', 'lg');
+    // Fallback to canonical 4K source if requested intermediate tier isn't published yet
+    pushTier(null, 'hd');
+    return out;
+  };
+
+  const fetchFromNetwork = async (sig?: AbortSignal): Promise<{ blob: Blob; sourceTier: MiniworldTextureTier } | null> => {
+    const urls = buildCandidateUrls();
+    for (const { url, sourceTier } of urls) {
+      if (cdn && url.startsWith(cdn) && isCdnUrlKnownMissing(url)) continue;
+      try {
+        const r = await fetchWithRetry(url, sig, hasApiFallback ? 0 : 1);
+        if (!r.ok) {
+          if (r.status === 404 && cdn && url.startsWith(cdn)) markCdnUrlMissing(url);
+          continue;
+        }
+        const blob = await r.blob();
+        if (blob.size <= 512) continue;
+        void idbPutTile(idbKey, { rev, sourceTier, blob } satisfies CachedMiniworldBlobRecord);
+        return { blob, sourceTier };
+      } catch (e) {
+        if (sig?.aborted) throw e;
+      }
+    }
+    return null;
+  };
+
+  // Fast-path 1: local SSD IndexedDB cache (0 network bytes, Stale-While-Revalidate!)
   try {
     const cached = await idbGetTile<CachedMiniworldBlobRecord>(idbKey);
-    if (cached && cached.rev === rev && cached.blob instanceof Blob && cached.blob.size > 512) {
+    if (cached && cached.blob instanceof Blob && cached.blob.size > 512) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      return await decodeMiniworldBlob(cached.blob, Boolean(cached.isSmFile));
+      // If a newer per-tile revision exists in manifest, refresh silently in background without blocking display!
+      if (tileRevision && cached.rev !== rev) {
+        void fetchFromNetwork().catch(() => {});
+      }
+      return await decodeMiniworldBlob(cached.blob, cached.sourceTier ?? tier);
     }
   } catch (e) {
     if (signal?.aborted) throw e;
   }
 
-  const { cdn, hasApiFallback } = getFastCdnBase();
-  const q = rev !== '0' ? `?v=${encodeURIComponent(rev)}` : '';
-
-  const relSm = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/sm/${tileKey}.webp`;
-  const relFull = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${orient}/${tileKey}.webp`;
-  const urls: Array<{ url: string; isSmFile: boolean }> = [];
-
-  if (tier === 'sm' && hasSimplifiedFile) {
-    if (cdn) urls.push({ url: `${cdn}/${relSm}${q}`, isSmFile: true });
-    if (hasApiFallback || !cdn) urls.push({ url: `/${relSm}${q}`, isSmFile: true });
-  }
-  if (cdn) urls.push({ url: `${cdn}/${relFull}${q}`, isSmFile: false });
-  if (hasApiFallback || !cdn) urls.push({ url: `/${relFull}${q}`, isSmFile: false });
-
-  for (const { url, isSmFile } of urls) {
-    if (cdn && url.startsWith(cdn) && isCdnUrlKnownMissing(url)) continue;
-    try {
-      const r = await fetchWithRetry(url, signal, hasApiFallback ? 0 : 1);
-      if (!r.ok) {
-        if (r.status === 404 && cdn && url.startsWith(cdn)) markCdnUrlMissing(url);
-        continue;
-      }
-      const blob = await r.blob();
-      if (blob.size <= 512) continue;
-      // Persist to local SSD IndexedDB asynchronously so page reloads & revisits are instant!
-      void idbPutTile(idbKey, { rev, isSmFile, blob } satisfies CachedMiniworldBlobRecord);
-      return await decodeMiniworldBlob(blob, isSmFile);
-    } catch (e) {
-      if (signal?.aborted) throw e;
-    }
-  }
-  return null;
+  const fetched = await fetchFromNetwork(signal);
+  if (!fetched) return null;
+  return await decodeMiniworldBlob(fetched.blob, fetched.sourceTier);
 }
 
 /** Exact WGS84 -> EPSG:2154 Lambert-93 conversion for direct client-side address search on GitHub Pages! */

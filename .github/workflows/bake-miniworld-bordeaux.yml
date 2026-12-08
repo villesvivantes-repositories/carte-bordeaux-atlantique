@@ -311,7 +311,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Générer les miniatures 512 px (0 €) et publier manifest.json sur Bunny Storage
+      - name: Générer pyramide 512 / 1024 / 2048 px (0 €) et publier manifest.json avec révisions par dalle sur Bunny Storage
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}

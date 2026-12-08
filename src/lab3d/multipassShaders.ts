@@ -61,6 +61,8 @@ export interface MultipassShaderUniforms {
   uOrientAz: { value: number };
   /** 1.0 when uAlbedoMap is a pre-baked Miniworld 2K photographic maquette albedo (preserves pure colors + dynamic LiDAR shadows, disables cartoon ink/noise) */
   uIsMiniworld: { value: number };
+  /** 1.0 when real uHeightAoMap/uNormalMap G-buffers are bound; 0.0 for zero-G-buffer fast Miniworld mode (analytical diamond clip) */
+  uHasGbuffer: { value: number };
 }
 
 let dummyBlackTex: THREE.DataTexture | null = null;
@@ -126,6 +128,7 @@ export function createMultipassPainterlyMaterial(
     uHasBurnMask: { value: 0.0 },
     uOrientAz: { value: (45 * Math.PI) / 180 },
     uIsMiniworld: { value: 0.0 },
+    uHasGbuffer: { value: 1.0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -198,6 +201,7 @@ export function createMultipassPainterlyMaterial(
       uniform float uHasBurnMask;
       uniform float uOrientAz;
       uniform float uIsMiniworld;
+      uniform float uHasGbuffer;
 
       varying vec2 vScreenUv;
 
@@ -611,6 +615,69 @@ export function createMultipassPainterlyMaterial(
 
         // World-continuous mosaic UV in canonical 512 m units (100% identical across 4096 m regional & 512 m HD layers!)
         vec2 mosaicUv = (mapUv - 0.5) * tScale + uTileOffset + 0.5;
+
+        // =========================================================================
+        // FAST PATH: Dedicated Miniworld Maquette Fragment Branch (~1-5 tex taps)
+        // Bypasses 100% of unused IGN normal/edge detection, bathymetry, painterly
+        // fBm harmonization, and 62-tap shadow raymarching for locked 60 FPS!
+        // =========================================================================
+        if (uIsMiniworld > 0.5 && uDaMode < 2.5) {
+          float mwHeight = 0.0;
+          if (uHasGbuffer > 0.5) {
+            vec3 mwHao = texture2D(uHeightAoMap, mapUv).rgb;
+            if (mwHao.g <= (uTransparentBg > 0.5 ? 0.66 : 0.14)) {
+              if (uTransparentBg > 0.5) discard;
+              gl_FragColor = vec4(paperBg, 1.0);
+              return;
+            }
+            mwHeight = mwHao.r;
+          } else if (uTransparentBg > 0.5) {
+            vec2 d = abs(mapUv - 0.5);
+            if (uIsPlan > 0.5) {
+              if (d.x > 0.4708 || d.y > 0.4708) discard;
+            } else {
+              // Exact 1:1 canonical opaque isometric diamond (rx = 0.475 + 0.0025 seamless overlap, ry = rx * sin(35.264°))
+              float rx = 0.4775;
+              float ry = rx * 0.57735027;
+              if (d.x / rx + d.y / ry > 1.0) discard;
+            }
+          }
+
+          vec3 mwAlb = texture2D(uAlbedoMap, mapUv).rgb;
+          float mwZoomT = smoothstep(1.25, 4.5, uZoom);
+          if (mwZoomT > 0.02) {
+            vec2 sOff = uAlbedoTexelSize * mix(0.80, 0.60, mwZoomT);
+            vec3 a1 = texture2D(uAlbedoMap, clamp(mapUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 a2 = texture2D(uAlbedoMap, clamp(mapUv - vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+            vec3 a3 = texture2D(uAlbedoMap, clamp(mapUv + vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 a4 = texture2D(uAlbedoMap, clamp(mapUv - vec2(0.0, sOff.y), vec2(0.001), vec2(0.999))).rgb;
+            vec3 detail = clamp(mwAlb - (a1 + a2 + a3 + a4) * 0.25, vec3(-0.08), vec3(0.08));
+            mwAlb = clamp(mwAlb + detail * (0.28 * mwZoomT), 0.0, 1.0);
+          }
+
+          vec3 sunDirN = normalize(uSunDir);
+          float dayElev = smoothstep(-0.04, 0.32, sunDirN.y);
+          float goldenT = smoothstep(0.02, 0.18, sunDirN.y) * (1.0 - smoothstep(0.20, 0.48, sunDirN.y));
+          vec3 miniGrade = mix(
+            vec3(0.18, 0.24, 0.38),
+            mix(vec3(1.00, 1.00, 1.00), vec3(1.12, 0.92, 0.76), goldenT * 0.65),
+            dayElev
+          );
+          float miniExposure = mix(0.36, 1.04, dayElev);
+          vec3 mwLin = srgbToLinear(mwAlb) * miniGrade * miniExposure;
+          vec3 mwCol = linearToSrgb(toneMapEditorial(mwLin * 1.10));
+
+          if (uMistDensity > 0.005) {
+            float mistY = uTransparentBg > 0.5 ? vScreenUv.y : mapUv.y;
+            float horizonT = smoothstep(0.60, 1.0, mistY);
+            float valleyMist = (1.0 - smoothstep(0.02, 0.20, mwHeight)) * smoothstep(0.36, 0.88, mistY);
+            float mistAmt = clamp((horizonT * 0.48 + valleyMist * 0.30) * uMistDensity * mix(1.0, 0.25, mwZoomT), 0.0, 0.36);
+            mwCol = mix(mwCol, uMistColor, mistAmt);
+          }
+
+          gl_FragColor = vec4(clamp(mwCol, 0.0, 1.0), 1.0);
+          return;
+        }
 
         // Pixel Art Iso UV quantization
         vec2 sampleUv = mapUv;
