@@ -394,7 +394,7 @@ jobs:
             --only="$ONLY_KEYS" \
             --photo-lidar-only \
             --force \
-            --concurrency=3 \
+            --concurrency=2 \
             --upload \
             --bunny-only
 

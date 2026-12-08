@@ -360,7 +360,7 @@ async function uploadToBunny(
     try {
       const res = await fetch(url, {
         method: 'PUT',
-        signal: AbortSignal.timeout(35_000),
+        signal: AbortSignal.timeout(90_000),
         headers: {
           AccessKey: bunny.accessKey,
           'Content-Type': contentType,
@@ -1962,6 +1962,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const vWz = new Float32Array(gridN * gridN);
   const vAboveY = new Float32Array(gridN * gridN);
   const vTree = new Uint8Array(gridN * gridN);
+  const vBldg = new Uint8Array(gridN * gridN);
   const vU = new Float32Array(gridN * gridN);
   const vV = new Float32Array(gridN * gridN);
   const vShade = new Float32Array(gridN * gridN);
@@ -2034,6 +2035,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
       vShadow[k] = sunVis;
       if (sharpenMasks) {
         vTree[k] = sharpenMasks.treeMask[dsmIdx];
+        vBldg[k] = sharpenMasks.bldgIdGrid[dsmIdx] > 0 ? 1 : 0;
       } else {
         const ou = Math.min(ortho.width - 1, Math.round(uNorm * (ortho.width - 1)));
         const ov = Math.min(ortho.height - 1, Math.round(vNorm * (ortho.height - 1)));
@@ -2043,6 +2045,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
         const ob = ortho.data[oi + 2];
         const ol = 0.299 * or + 0.587 * og + 0.114 * ob;
         vTree[k] = og - Math.max(or * 0.92, ob) > 5 && og > 34 && ol < 185 ? 1 : 0;
+        vBldg[k] = 0;
       }
       vU[k] = uNorm * (ortho.width - 1);
       vV[k] = vNorm * (ortho.height - 1);
@@ -2096,7 +2099,13 @@ function rasterizeHeightfieldIntoBuffer(params: {
     const maxWy = Math.max(vWy[i0], vWy[i1], vWy[i2]);
     const triHeightSpan = maxWy - minWy;
     const isTreeTri = vTree[i0] + vTree[i1] + vTree[i2] >= 2;
-    const isWallTri = fny < 0.62 && triHeightSpan > 1.4 && !isTreeTri;
+    // STRICT BD TOPO building check in photoLidarStyle: NEVER paint white limestone walls on shaded tree flanks or wooded slopes!
+    const isBldgTri = sharpenMasks ? vBldg[i0] + vBldg[i1] + vBldg[i2] >= 1 : !photoLidarStyle;
+    const isWallTri = fny < 0.62 && triHeightSpan > 1.4 && isBldgTri && !isTreeTri;
+    const triMaxAbove = Math.max(vAboveY[i0], vAboveY[i1], vAboveY[i2]);
+    const isSteepCanopy = photoLidarStyle && !isWallTri && !isBldgTri && fny < 0.70 && (triHeightSpan > 1.1 || triMaxAbove > 1.8);
+    const faceSunVis = photoLidarStyle ? (vShadow[i0] + vShadow[i1] + vShadow[i2]) / 3 : 1;
+    const faceNdl = Math.max(0, fnx * dlx + fny * dly + fnz * dlz) * faceSunVis;
 
     // Precompute crisp planar Bordeaux blonde-limestone facade color for vertical walls (ZERO stretched aerial photo!)
     let wallR = 220;
@@ -2134,6 +2143,9 @@ function rasterizeHeightfieldIntoBuffer(params: {
     const a0 = vAboveY[i0];
     const a1 = vAboveY[i1];
     const a2 = vAboveY[i2];
+    const wx0 = vWx[i0], wx1 = vWx[i1], wx2 = vWx[i2];
+    const wy0 = vWy[i0], wy1 = vWy[i1], wy2 = vWy[i2];
+    const wz0 = vWz[i0], wz1 = vWz[i1], wz2 = vWz[i2];
 
     for (let py = minY; py <= maxY; py++) {
       const cy = py + 0.5;
@@ -2189,26 +2201,48 @@ function rasterizeHeightfieldIntoBuffer(params: {
 
             // High-contrast golden-afternoon 15:30 photographic maquette grading matching LOD 3 Gemini forests!
             const luma = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
-            const isVeg = rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 190;
-            // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides drop deep!
-            const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.25)), 0.85);
-            if (isVeg) {
-              // Lift natural ortho foliage brightness/warmth on sunlit crests, plunge into velvety dark forest in shadow!
-              const gainR = 0.26 + 1.28 * lit;
-              const gainG = 0.33 + 1.32 * lit;
-              const gainB = 0.28 + 0.68 * lit;
-              const warmBoost = lit > 0.42 ? (lit - 0.42) * 58 : 0;
-              r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.05)));
-              g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.15)));
-              b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.18)));
+            const isVeg = isSteepCanopy || (rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 190);
+            if (isSteepCanopy) {
+              // Organic 3D micro-leaf cluster shading on vertical tree flanks (zero vertically stretched ortho!)
+              const pwx = b0 * wx0 + b1 * wx1 + b2 * wx2;
+              const pwy = b0 * wy0 + b1 * wy1 + b2 * wy2;
+              const pwz = b0 * wz0 + b1 * wz1 + b2 * wz2;
+              const hAbove = b0 * a0 + b1 * a1 + b2 * a2;
+              const c1 = Math.sin(pwx * 2.1 + pwz * 1.7 + pwy * 2.4) * Math.cos(pwz * 2.3 - pwx * 1.5 + pwy * 1.9);
+              const c2 = Math.sin(pwx * 5.3 - pwy * 4.7 + pwz * 4.1);
+              const tuft = 0.5 + 0.34 * c1 + 0.16 * c2; // [0..1] 3D leaf-tuft relief
+              const groundAo = 0.34 + 0.66 * Math.min(1, hAbove / 5.5);
+              const litSide = Math.pow(Math.max(0, Math.min(1, (faceNdl * 0.72 + sh * 0.28) * 1.28)), 0.85);
+              const lit = Math.max(0, Math.min(1, litSide * (0.62 + 0.62 * tuft) * groundAo));
+              // Blend local ortho canopy warmth with rich Bordeaux olive-emerald foliage palette
+              const baseR = rawR * 0.32 + 78 * 0.68;
+              const baseG = rawG * 0.32 + 104 * 0.68;
+              const baseB = rawB * 0.32 + 34 * 0.68;
+              const warmBoost = lit > 0.40 ? (lit - 0.40) * 76 : 0;
+              r = Math.min(255, Math.max(0, Math.round(baseR * (0.24 + 1.48 * lit) + warmBoost * 1.10)));
+              g = Math.min(255, Math.max(0, Math.round(baseG * (0.30 + 1.44 * lit) + warmBoost * 1.18)));
+              b = Math.min(255, Math.max(0, Math.round(baseB * (0.28 + 0.65 * lit) + warmBoost * 0.16)));
             } else {
-              // Roads, clearings, limestone paths & roofs: warm sunlit cream vs crisp cool-slate cast shadow!
-              const gainR = 0.42 + 0.78 * lit;
-              const gainG = 0.45 + 0.73 * lit;
-              const gainB = 0.52 + 0.60 * lit;
-              r = Math.min(255, Math.max(0, Math.round(rawR * gainR)));
-              g = Math.min(255, Math.max(0, Math.round(rawG * gainG)));
-              b = Math.min(255, Math.max(0, Math.round(rawB * gainB)));
+              // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides drop deep!
+              const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.28)), 0.84);
+              if (isVeg) {
+                // Lift natural ortho foliage brightness/warmth on sunlit crests, plunge into velvety dark forest in shadow!
+                const gainR = 0.25 + 1.32 * lit;
+                const gainG = 0.32 + 1.34 * lit;
+                const gainB = 0.26 + 0.64 * lit;
+                const warmBoost = lit > 0.38 ? (lit - 0.38) * 68 : 0;
+                r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.08)));
+                g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.16)));
+                b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.16)));
+              } else {
+                // Roads, clearings, limestone paths & roofs: warm sunlit cream vs crisp cool-slate cast shadow!
+                const gainR = 0.42 + 0.78 * lit;
+                const gainG = 0.45 + 0.73 * lit;
+                const gainB = 0.52 + 0.60 * lit;
+                r = Math.min(255, Math.max(0, Math.round(rawR * gainR)));
+                g = Math.min(255, Math.max(0, Math.round(rawG * gainG)));
+                b = Math.min(255, Math.max(0, Math.round(rawB * gainB)));
+              }
             }
           } else {
             const uu = Math.max(0, Math.min(ow - 1, Math.round(b0 * u0 + b1 * u1 + b2 * u2)));
@@ -2523,7 +2557,7 @@ async function buildExactIsometricOrthoLidarGuide(
     orientation,
     neutralLighting,
     depthBias: 0.35,
-    stepCells: photoLidarStyle ? 1 : 2,
+    stepCells: 2,
     photoLidarStyle,
   });
 
@@ -4071,29 +4105,31 @@ async function main(): Promise<void> {
             opts.useCleanSynth,
             true,
           );
-          const webpBuf = await sharp(guideJpeg).webp({ quality: 90, effort: 5 }).toBuffer();
+          const webpBuf = await sharp(guideJpeg).webp({ quality: 85, effort: 5 }).toBuffer();
           const [smWebpBuf, mdWebpBuf] = await Promise.all([
-            makeDerivedTierWebp(webpBuf, 512, 84),
-            makeDerivedTierWebp(webpBuf, 1024, 85),
+            makeDerivedTierWebp(webpBuf, 512, 83),
+            makeDerivedTierWebp(webpBuf, 1024, 84),
           ]);
           const lgWebpBuf = webpBuf;
 
           if (bunny && opts.upload) {
-            const uploads: Array<Promise<void>> = [
+            // Upload gently (2 concurrent PUTs max per worker) so Bunny Storage Europe never saturates from US CI runners
+            await Promise.all([
               uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
-              uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
-              uploadToBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`, mdWebpBuf, 'image/webp'),
               uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key}.webp`, lgWebpBuf, 'image/webp'),
-            ];
+            ]);
+            await Promise.all([
+              uploadToBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`, mdWebpBuf, 'image/webp'),
+              uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
+            ]);
             if (synthPasses1024) {
               const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
-              uploads.push(
+              await Promise.all([
                 uploadToBunny(bunny, rel.albedo, synthPasses1024.albedoWebp, 'image/webp'),
                 uploadToBunny(bunny, rel.normal, synthPasses1024.normalWebp, 'image/webp'),
                 uploadToBunny(bunny, rel.heightAo, synthPasses1024.heightAoPng, 'image/png'),
-              );
+              ]);
             }
-            await Promise.all(uploads);
           }
 
           if (!opts.bunnyOnly) {
