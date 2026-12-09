@@ -439,7 +439,19 @@ async function downloadFromBunny(bunny: BunnyConfig, relPath: string): Promise<B
 }
 
 /** Zero-cost derived WebP pyramid generator via sharp: sm (512px ~100KB), md (1024px ~220KB), lg (2048px ~750KB). */
-async function makeDerivedTierWebp(fullWebpBuf: Buffer, px: number, quality = 84): Promise<Buffer> {
+async function makeDerivedTierWebp(
+  fullWebpBuf: Buffer,
+  px: number,
+  quality = 84,
+  preserveAlpha = false,
+): Promise<Buffer> {
+  if (preserveAlpha) {
+    return await sharp(fullWebpBuf)
+      .ensureAlpha()
+      .resize(px, px, { fit: 'fill', kernel: 'lanczos3' })
+      .webp({ quality, alphaQuality: 100, effort: 5 })
+      .toBuffer();
+  }
   return await sharp(fullWebpBuf)
     .resize(px, px, { fit: 'fill', kernel: 'lanczos3' })
     .sharpen({ sigma: px <= 512 ? 0.55 : 0.45 })
@@ -3463,6 +3475,62 @@ async function main(): Promise<void> {
       }
     };
 
+    const compositeChildOntoParentRgba = (
+      parentRgba: Uint8Array,
+      parentW: number,
+      parentSpec: PyramidTileSpec,
+      childSpec: PyramidTileSpec,
+      child: DecodedChild & { alpha?: Uint8Array | null },
+    ) => {
+      const scaleP = isPlan
+        ? (parentW * 0.94) / parentSpec.spanM
+        : (parentW * 0.95) / (parentSpec.spanM * 1.4142);
+      const dE = childSpec.centerE - parentSpec.centerE;
+      const dN = childSpec.centerN - parentSpec.centerN;
+      const dz = -dN;
+      const depthFwd = dE * fx + dz * fz;
+      const dxPx = (dE * rx + dz * rz) * scaleP;
+      const dyPx = -depthFwd * sinIso * scaleP;
+      const cw = child.w;
+      const ox = Math.round(parentW * 0.5 + dxPx - cw * 0.5);
+      const oy = Math.round(parentW * 0.5 + dyPx - cw * 0.5);
+
+      const x0 = Math.max(0, -ox);
+      const x1 = Math.min(cw, parentW - ox);
+      const y0 = Math.max(0, -oy);
+      const y1 = Math.min(cw, parentW - oy);
+      if (x0 >= x1 || y0 >= y1) return;
+
+      const cRgb = child.rgb;
+      const cAlpha = child.alpha ?? null;
+      const haoG = child.haoG;
+      const haoW = child.haoW;
+      const haoScale = haoG ? haoW / cw : 0;
+
+      for (let cy = y0; cy < y1; cy++) {
+        const py = oy + cy;
+        const pRow = py * parentW;
+        const cRow = cy * cw;
+        const hRow = haoG ? Math.min(haoW - 1, Math.floor(cy * haoScale)) * haoW : 0;
+        for (let cx = x0; cx < x1; cx++) {
+          if (cAlpha) {
+            if (cAlpha[cRow + cx] < 110) continue;
+          } else {
+            const keep = haoG
+              ? haoG[hRow + Math.min(haoW - 1, Math.floor(cx * haoScale))] > 82
+              : isInsideAnalyticalDiamond(cx, cy, cw);
+            if (!keep) continue;
+          }
+          const pOff = (pRow + ox + cx) * 4;
+          const cOff = (cRow + cx) * 3;
+          parentRgba[pOff] = cRgb[cOff];
+          parentRgba[pOff + 1] = cRgb[cOff + 1];
+          parentRgba[pOff + 2] = cRgb[cOff + 2];
+          parentRgba[pOff + 3] = 255;
+        }
+      }
+    };
+
     const allKeys = await listBunnyTileKeys(bunny, bunnyOrientRel);
     const lod3Coords = new Map<string, { ix: number; iy: number }>();
     const lod2Coords = new Map<string, { ix: number; iy: number }>();
@@ -3610,11 +3678,11 @@ async function main(): Promise<void> {
       else lod1ChildCounts.set(k1, { ix: ix1, iy: iy1, count: 1 });
     }
     const lod1ParentList = Array.from(lod1ChildCounts.entries())
-      .filter(([, v]) => v.count >= 2)
+      .filter(([, v]) => v.count >= 1)
       .sort((a, b) => a[0].localeCompare(b[0]));
 
     console.log(
-      `[Pyramide Zooms 0 € · ${orient}] Étape 2/2 : reconstruction de ${lod1ParentList.length} dalle(s) LOD 1 (4096 m, grille 8×8) depuis ${lod2Coords.size} dalle(s) LOD 2 (512 m)…`,
+      `[Pyramide Zooms 0 € · ${orient}] Étape 2/3 : reconstruction RGBA transparente de ${lod1ParentList.length} dalle(s) LOD 1 (4096 m, grille 8×8) depuis ${lod2Coords.size} dalle(s) LOD 2 (512 m)…`,
     );
 
     const lod2Cache = new Map<string, Promise<DecodedChild | null>>();
@@ -3657,6 +3725,7 @@ async function main(): Promise<void> {
 
     let p2Idx = 0;
     let lod1Done = 0;
+    const lod1ComposedMap = new Map<string, { ix: number; iy: number; smRgba512: Buffer }>();
     const lod1Worker = async () => {
       while (true) {
         const i = p2Idx++;
@@ -3665,29 +3734,9 @@ async function main(): Promise<void> {
         try {
           const parentSpec = makePyramidTile(1, ix1, iy1);
           const parentW = 4096;
-          const parentRgb = new Uint8Array(parentW * parentW * 3);
-          const baseRel = buildPrebakedSynthRelPaths(parentSpec.spanM, orient, 1024, parentSpec.centerE, parentSpec.centerN);
-          const baseAlbBuf = await downloadFromBunny(bunny, baseRel.albedo);
-          if (baseAlbBuf && baseAlbBuf.byteLength > 1024) {
-            const baseRaw = await sharp(baseAlbBuf)
-              .resize(parentW, parentW, { fit: 'fill', kernel: 'lanczos3' })
-              .removeAlpha()
-              .raw()
-              .toBuffer();
-            // Gently warm outer IGN synth diffuse albedo to harmonize with 15:30 sunlit Miniworld tiles
-            for (let p = 0; p < parentW * parentW; p++) {
-              const o = p * 3;
-              parentRgb[o] = Math.min(255, Math.round(baseRaw[o] * 1.15));
-              parentRgb[o + 1] = Math.min(255, Math.round(baseRaw[o + 1] * 1.10));
-              parentRgb[o + 2] = Math.min(255, Math.round(baseRaw[o + 2] * 0.99));
-            }
-          } else {
-            for (let p = 0; p < parentW * parentW; p++) {
-              parentRgb[p * 3] = 200;
-              parentRgb[p * 3 + 1] = 192;
-              parentRgb[p * 3 + 2] = 176;
-            }
-          }
+          // Pure transparent RGBA canvas: opaque (alpha=255) STRICTLY inside real LOD 2/3 Miniworld diamonds,
+          // transparent (alpha=0) outside so live WebGL Synth tiles underneath show seamlessly with ZERO seam box!
+          const parentRgba = new Uint8Array(parentW * parentW * 4);
 
           const children: Array<{ key: string; spec: PyramidTileSpec; depthFwd: number }> = [];
           for (let dy = -1; dy <= lod1ChildFactor; dy++) {
@@ -3707,33 +3756,115 @@ async function main(): Promise<void> {
           for (let k = 0; k < children.length; k++) {
             const ch = loaded[k];
             if (!ch) continue;
-            compositeChildOntoParent(parentRgb, parentW, parentSpec, children[k].spec, ch);
+            compositeChildOntoParentRgba(parentRgba, parentW, parentSpec, children[k].spec, ch);
           }
 
-          const webp4k = await sharp(parentRgb, { raw: { width: parentW, height: parentW, channels: 3 } })
-            .webp({ quality: 87, effort: 4 })
+          const webp4k = await sharp(parentRgba, { raw: { width: parentW, height: parentW, channels: 4 } })
+            .webp({ quality: 87, alphaQuality: 100, effort: 4 })
             .toBuffer();
           const [smBuf, mdBuf, lgBuf] = await Promise.all([
-            makeDerivedTierWebp(webp4k, 512, 84),
-            makeDerivedTierWebp(webp4k, 1024, 84),
-            makeDerivedTierWebp(webp4k, 2048, 85),
+            makeDerivedTierWebp(webp4k, 512, 84, true),
+            makeDerivedTierWebp(webp4k, 1024, 84, true),
+            makeDerivedTierWebp(webp4k, 2048, 85, true),
           ]);
           await Promise.all([
             uploadToBunny(bunny, `${bunnyOrientRel}/${key1}.webp`, webp4k, 'image/webp'),
-            uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key1}.webp`, smBuf, 'image/webp'),
-            uploadToBunny(bunny, `${bunnyOrientRel}/md/${key1}.webp`, mdBuf, 'image/webp'),
             uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key1}.webp`, lgBuf, 'image/webp'),
           ]);
+          await Promise.all([
+            uploadToBunny(bunny, `${bunnyOrientRel}/md/${key1}.webp`, mdBuf, 'image/webp'),
+            uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key1}.webp`, smBuf, 'image/webp'),
+          ]);
+          lod1ComposedMap.set(key1, { ix: ix1, iy: iy1, smRgba512: smBuf });
           lod1Done++;
-          console.log(`  [LOD 1 <- LOD 2] ${lod1Done}/${lod1ParentList.length} dalles 4096 m reconstruites (${key1})`);
+          console.log(`  [LOD 1 RGBA <- LOD 2] ${lod1Done}/${lod1ParentList.length} dalles 4096 m reconstruites (${key1})`);
         } catch (err) {
           console.warn(`  [LOD 1 <- LOD 2 ERREUR] ${key1}:`, err instanceof Error ? err.message : String(err));
         }
       }
     };
-    await Promise.all(Array.from({ length: 3 }, () => lod1Worker()));
+    await Promise.all(Array.from({ length: 2 }, () => lod1Worker()));
+    lod2Cache.clear();
+
+    // PASS 3: Compose LOD 0 (16 384 m = 4x4 LOD 1 tiles, 2048 px RGBA WebP!) from the freshly composed LOD 1 RGBA tiles!
+    // Keeps 100% identical LOD 3/2 color tint & roof/forest texture ALL THE WAY OUT TO MAX ZOOM-OUT (z = 0.010, full Gironde)!
+    const lod0ChildFactor = 4; // OVERVIEW_SPAN_M (16384) / REGIONAL_SPAN_M (4096)
+    const lod0Parents = new Map<string, { ix: number; iy: number }>();
+    for (const { ix, iy } of lod1ComposedMap.values()) {
+      const ix0 = Math.floor(ix / lod0ChildFactor);
+      const iy0 = Math.floor(iy / lod0ChildFactor);
+      const k0 = makeMiniworldTileKey(ix0, iy0, 0);
+      if (!lod0Parents.has(k0)) lod0Parents.set(k0, { ix: ix0, iy: iy0 });
+    }
+    const lod0ParentList = Array.from(lod0Parents.entries()).sort((a, b) => a[0].localeCompare(b[0]));
     console.log(
-      `[Pyramide Zooms 0 € · ${orient}] Terminé : ${lod2Done} dalles LOD 2 + ${lod1Done} dalles LOD 1 (4096 m) reconstruites depuis les dalles 4K LOD 3 (0,00 € d'IA !).`,
+      `[Pyramide Zooms 0 € · ${orient}] Étape 3/3 : reconstruction RGBA transparente de ${lod0ParentList.length} dalle(s) LOD 0 (16 384 m, dézoom max) depuis ${lod1ComposedMap.size} dalle(s) LOD 1…`,
+    );
+
+    let lod0Done = 0;
+    for (const [key0, { ix: ix0, iy: iy0 }] of lod0ParentList) {
+      try {
+        const parentSpec = makePyramidTile(0, ix0, iy0);
+        const parentW = 2048;
+        const parentRgba = new Uint8Array(parentW * parentW * 4);
+        const children: Array<{ key: string; spec: PyramidTileSpec; depthFwd: number; buf: Buffer }> = [];
+        for (let dy = -1; dy <= lod0ChildFactor; dy++) {
+          for (let dx = -1; dx <= lod0ChildFactor; dx++) {
+            const cx = ix0 * lod0ChildFactor + dx;
+            const cy = iy0 * lod0ChildFactor + dy;
+            const ck = makeMiniworldTileKey(cx, cy, 1);
+            const entry1 = lod1ComposedMap.get(ck);
+            if (!entry1) continue;
+            const cSpec = makePyramidTile(1, cx, cy);
+            const depthFwd = (cSpec.centerE - parentSpec.centerE) * fx + -(cSpec.centerN - parentSpec.centerN) * fz;
+            children.push({ key: ck, spec: cSpec, depthFwd, buf: entry1.smRgba512 });
+          }
+        }
+        children.sort((a, b) => b.depthFwd - a.depthFwd);
+
+        for (const ch of children) {
+          const dec = await sharp(ch.buf).ensureAlpha().resize(512, 512, { fit: 'fill' }).raw().toBuffer();
+          const rgb = new Uint8Array(512 * 512 * 3);
+          const alpha = new Uint8Array(512 * 512);
+          for (let p = 0; p < 512 * 512; p++) {
+            rgb[p * 3] = dec[p * 4];
+            rgb[p * 3 + 1] = dec[p * 4 + 1];
+            rgb[p * 3 + 2] = dec[p * 4 + 2];
+            alpha[p] = dec[p * 4 + 3];
+          }
+          compositeChildOntoParentRgba(parentRgba, parentW, parentSpec, ch.spec, {
+            rgb,
+            alpha,
+            w: 512,
+            haoG: null,
+            haoW: 0,
+          });
+        }
+
+        const webp2k = await sharp(parentRgba, { raw: { width: parentW, height: parentW, channels: 4 } })
+          .webp({ quality: 87, alphaQuality: 100, effort: 5 })
+          .toBuffer();
+        const [smBuf, mdBuf] = await Promise.all([
+          makeDerivedTierWebp(webp2k, 512, 84, true),
+          makeDerivedTierWebp(webp2k, 1024, 85, true),
+        ]);
+        await Promise.all([
+          uploadToBunny(bunny, `${bunnyOrientRel}/${key0}.webp`, webp2k, 'image/webp'),
+          uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key0}.webp`, webp2k, 'image/webp'),
+        ]);
+        await Promise.all([
+          uploadToBunny(bunny, `${bunnyOrientRel}/md/${key0}.webp`, mdBuf, 'image/webp'),
+          uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key0}.webp`, smBuf, 'image/webp'),
+        ]);
+        lod0Done++;
+        console.log(`  [LOD 0 RGBA <- LOD 1] ${lod0Done}/${lod0ParentList.length} dalles 16 384 m reconstruites (${key0})`);
+      } catch (err) {
+        console.warn(`  [LOD 0 <- LOD 1 ERREUR] ${key0}:`, err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    console.log(
+      `[Pyramide Zooms 0 € · ${orient}] Terminé : ${lod2Done} LOD 2 + ${lod1Done} LOD 1 (4096 m RGBA) + ${lod0Done} LOD 0 (16 384 m RGBA dézoom max) — 0,00 € d'IA !`,
     );
     return;
   }

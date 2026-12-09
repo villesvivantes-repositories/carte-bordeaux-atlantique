@@ -647,8 +647,14 @@ export function createMultipassPainterlyMaterial(
             }
           }
 
-          vec3 mwAlb = texture2D(uAlbedoMap, mapUv).rgb;
-          float mwZoomT = smoothstep(1.25, 4.5, uZoom);
+          vec4 mwSample = texture2D(uAlbedoMap, mapUv);
+          if (mwSample.a < 0.42) {
+            if (uTransparentBg > 0.5) discard;
+            gl_FragColor = vec4(paperBg, 1.0);
+            return;
+          }
+          vec3 mwAlb = mwSample.rgb;
+          float mwZoomT = smoothstep(1.25, 4.5, uZoom) * step(0.96, mwSample.a);
           if (mwZoomT > 0.02) {
             vec2 sOff = uAlbedoTexelSize * mix(0.80, 0.60, mwZoomT);
             vec3 a1 = texture2D(uAlbedoMap, clamp(mapUv + vec2(sOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
