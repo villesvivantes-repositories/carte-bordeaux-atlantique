@@ -351,19 +351,28 @@ jobs:
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Reconstruire LOD 2 (512 m) depuis LOD 3 (256 m) et LOD 1 (4096 m) depuis LOD 2 (0 € IA)
+      - name: Reconstruire LOD 2 (512 m) depuis LOD 3 (256 m), LOD 1 (4096 m RGBA) et LOD 0 (16 384 m RGBA dézoom max · 0 € IA)
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
           BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
-          LOD1_ONLY_FLAG: ${{ inputs.only_keys == 'lod1' && '--compose-lod1-only' || '' }}
-        run: >
-          npm run bake:miniworld:bordeaux --
-          --orientation=${{ inputs.orientation }}
-          --compose-pyramid
-          $LOD1_ONLY_FLAG
-          --upload
-          --bunny-only
+          ONLY_KEYS_IN: ${{ inputs.only_keys }}
+        run: |
+          LOD1_ONLY_FLAG=""
+          DEL_FLAG=""
+          if [ "$ONLY_KEYS_IN" = "lod1" ]; then
+            LOD1_ONLY_FLAG="--compose-lod1-only"
+          elif [[ "$ONLY_KEYS_IN" == delete:* ]]; then
+            LOD1_ONLY_FLAG="--compose-lod1-only"
+            DEL_FLAG="--delete-keys=${ONLY_KEYS_IN#delete:}"
+          fi
+          npm run bake:miniworld:bordeaux -- \
+            --orientation=${{ inputs.orientation }} \
+            $DEL_FLAG \
+            --compose-pyramid \
+            $LOD1_ONLY_FLAG \
+            --upload \
+            --bunny-only
 
   photo-lidar-nature:
     if: ${{ inputs.mode == 'photo-lidar-nature' }}

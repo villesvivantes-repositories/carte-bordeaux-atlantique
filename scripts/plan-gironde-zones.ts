@@ -371,8 +371,10 @@ function classifyScenario(
       }
       const avgBpsL2 = sumBps / 4;
 
-      // Pure open water (ocean / open lake / open estuary with zero buildings) -> skip (0 EUR, native WebGL water!)
-      if (waterBps >= 9500 && maxChildBps < 30 && !anyChildDoneL3 && !existingLod2.has(key2)) {
+      // Pure open water & coastal tidal flats / estrans (ocean / Bassin d'Arcachon / open lakes with zero buildings)
+      // -> skip (0 EUR, rendered by live dynamic WebGL SHOM tidal water!)
+      const waterSkipThresh = isCoastal ? 7500 : 9500;
+      if (waterBps >= waterSkipThresh && maxChildBps < 30 && !anyChildDoneL3 && !existingLod2.has(key2)) {
         waterSkippedL2++;
         visGridL2[idx2] = 0;
         continue;

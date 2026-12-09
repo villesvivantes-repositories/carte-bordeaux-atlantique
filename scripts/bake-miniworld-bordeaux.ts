@@ -9,6 +9,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { MapOrientation } from '../src/shared/types';
 import {
   decodeIgnDsmPack,
+  decodeShomBathyPack,
   setWorkCanvasFactory,
   synthesizeIgnVectorMultipass,
   type AnyCanvas,
@@ -34,12 +35,13 @@ import {
   getIgnLidarOrthoBuffer,
   getIgnLidarVectorLayersPack,
 } from '../src/server/lidarLabService';
+import { getShomLitto3dBathyPack, isInArcachonBathyZone } from '../src/server/shomBathyService';
 import { getGirondeCommunalBoundaries } from '../src/server/ignTileService';
 
 // Wire @napi-rs/canvas (native Skia) into our clean BD TOPO + lidarRoofFitter + architecturalRoofSolver synthesizer!
 setWorkCanvasFactory((w, h) => createCanvas(w, h) as unknown as AnyCanvas);
 
-const MODEL_NAME = 'gemini-nano-banana-2.1';
+let MODEL_NAME = 'gemini-nano-banana-2.1';
 const VISION_QA_MODEL_NAME = 'gemini-4-hydrogen';
 const STYLE_MASTER_LOD2_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master.jpg');
 const STYLE_MASTER_LOD3_REL_PATH = path.join('scripts', 'assets', 'miniworld-style-master-lod3.jpg');
@@ -115,6 +117,8 @@ interface CliOptions {
   batchPollSec: number;
   batchWave: 'all' | 'A' | 'B';
   zoneFile: string | null;
+  modelName: string;
+  deleteKeys: string[] | null;
   rebuildSynth: boolean;
   auditOnly: boolean;
   repairBadScale: boolean;
@@ -261,6 +265,14 @@ Options:
   const batchPollSec = Math.max(5, Math.min(120, Number(getVal('--batch-poll-sec=') ?? '20') || 20));
   const rawWave = (getVal('--batch-wave=') ?? 'all').toUpperCase();
   const batchWave: 'all' | 'A' | 'B' = rawWave === 'A' ? 'A' : rawWave === 'B' ? 'B' : 'all';
+  const modelName = (getVal('--model=') ?? 'gemini-nano-banana-2.1').trim() || 'gemini-nano-banana-2.1';
+  const delStr = getVal('--delete-keys=');
+  const deleteKeys = delStr
+    ? delStr
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : null;
 
   const upload = args.has('--upload') || args.has('--bunny-only');
 
@@ -303,6 +315,8 @@ Options:
     batchPollSec,
     batchWave,
     zoneFile,
+    modelName,
+    deleteKeys,
     rebuildSynth: args.has('--rebuild-synth'),
     auditOnly: args.has('--audit-only'),
     repairBadScale: args.has('--repair-bad-scale'),
@@ -414,6 +428,25 @@ async function uploadToBunny(
       await new Promise((r) => setTimeout(r, 800 * attempt));
     }
   }
+}
+
+async function deleteFromBunny(bunny: BunnyConfig, relPath: string): Promise<boolean> {
+  const cleanRel = relPath.replace(/^\/+/, '').replace(/\\/g, '/');
+  if (cleanRel.includes('..')) throw new Error(`Chemin relatif invalide : ${relPath}`);
+  const url = `https://${bunny.host}/${bunny.zone}/${cleanRel}`;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(30_000),
+        headers: { AccessKey: bunny.accessKey },
+      });
+      if (res.ok || res.status === 404) return res.ok;
+    } catch {
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 600 * attempt));
+    }
+  }
+  return false;
 }
 
 async function downloadFromBunny(bunny: BunnyConfig, relPath: string): Promise<Buffer | null> {
@@ -2678,17 +2711,27 @@ async function buildExactIsometricOrthoLidarGuide(
         .toBuffer();
   const waterRatio = computeWaterRatioFromPolygons(vectors.waterPolygons, coreSpanM);
 
-  // For LOD 3 (256 m), also export 1024 px pre-baked WebGL G-buffers (nrm/hao/alb) via synthesizeIgnVectorMultipass
-  // so WebGL loads the tile in ~50 ms directly from Bunny CDN with pixel-exact shadows & diamond clipping!
+  // Export 1024 px pre-baked WebGL G-buffers (nrm/hao/alb) via synthesizeIgnVectorMultipass:
+  // - Always for LOD 3 (256 m) so WebGL loads the tile in ~50 ms with exact shadows & diamond clipping
+  // - Also for coastal/Bassin LOD 2 tiles (SHOM Litto3D bathymetry zone) so real-time dynamic tides work on Miniworld!
   let synthPasses1024: CleanGuideBuildResult['synthPasses1024'];
-  if (spec.lod === 3) {
-    const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
+  const inCoastalBathy = isInArcachonBathyZone(spec.centerE, spec.centerN, coreSpanM);
+  if (spec.lod === 3 || inCoastalBathy) {
+    const [orthoImg, bathyBuf] = await Promise.all([
+      loadImage(innerOrthoBuf) as unknown as Promise<AnyOrthoImage>,
+      inCoastalBathy
+        ? getShomLitto3dBathyPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: coreSpanM, size: 384 }).catch(
+            () => null,
+          )
+        : Promise.resolve(null),
+    ]);
+    const bathy = bathyBuf ? decodeShomBathyPack(toStrictArrayBuffer(bathyBuf)) : null;
     const seamlessPadM = 1.8 * spec.tileScale;
     const bitmaps = synthesizeIgnVectorMultipass({
       dsm: innerDsm,
       vectors,
       orthoImg,
-      bathy: null,
+      bathy,
       orientation,
       reliefScale: RELIEF_SCALE,
       canvasSize: 1024,
@@ -3247,6 +3290,7 @@ async function writeManifestAtomic(manifestPath: string, manifest: MiniworldMani
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
+  MODEL_NAME = opts.modelName;
   const price = PRICING[opts.res];
   const outBase = path.resolve(process.cwd(), 'public', 'miniworld-tiles', MINIWORLD_CDN_VERSION);
   const orientDir = path.join(outBase, opts.orientation);
@@ -3384,9 +3428,27 @@ async function main(): Promise<void> {
     selectionSource += ` [filtré --only: ${targetSpecs.length} dalle(s)]`;
   }
 
-  const bunny = readBunnyConfig(opts.upload);
+  const bunny = readBunnyConfig(opts.upload || Boolean(opts.deleteKeys?.length));
   const bunnyOrientRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/${opts.orientation}`;
   const bunnyManifestRel = `miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json`;
+
+  // --delete-keys=... (0 € cleanup): delete specific tile keys (and sm/md/lg tiers) from Bunny Storage!
+  if (opts.deleteKeys && opts.deleteKeys.length > 0) {
+    if (!bunny) throw new Error('Configuration Bunny requise pour --delete-keys.');
+    console.log(`[Bunny Cleanup 0 €] Suppression de ${opts.deleteKeys.length} dalle(s) (${opts.orientation})…`);
+    let removed = 0;
+    for (const k of opts.deleteKeys) {
+      const ok = await deleteFromBunny(bunny, `${bunnyOrientRel}/${k}.webp`);
+      await Promise.all([
+        deleteFromBunny(bunny, `${bunnyOrientRel}/sm/${k}.webp`),
+        deleteFromBunny(bunny, `${bunnyOrientRel}/md/${k}.webp`),
+        deleteFromBunny(bunny, `${bunnyOrientRel}/lg/${k}.webp`),
+      ]);
+      if (ok) removed++;
+    }
+    console.log(`[Bunny Cleanup 0 €] Terminé : ${removed}/${opts.deleteKeys.length} dalle(s) supprimée(s) sur Bunny Storage.`);
+    if (!opts.composePyramid && !opts.rebuildManifest) return;
+  }
 
   // --compose-pyramid (0 € AI cost!):
   // Reconstructs LOD 2 (512 m, 4K) pixel-for-pixel from the 4K/2K LOD 3 (256 m) children,
@@ -3603,27 +3665,19 @@ async function main(): Promise<void> {
         try {
           const parentSpec = makePyramidTile(2, ix2, iy2);
           const parentW = 4096;
-          const parentRgb = new Uint8Array(parentW * parentW * 3);
           const existingBase = await downloadFromBunny(bunny, `${bunnyOrientRel}/${key2}.webp`);
-          if (existingBase && existingBase.byteLength > 2048) {
-            const baseRaw = await sharp(existingBase).resize(parentW, parentW, { fit: 'fill' }).removeAlpha().raw().toBuffer();
-            parentRgb.set(baseRaw);
-          } else {
-            for (let p = 0; p < parentW * parentW; p++) {
-              parentRgb[p * 3] = 216;
-              parentRgb[p * 3 + 1] = 208;
-              parentRgb[p * 3 + 2] = 194;
-            }
-          }
+          const hasExistingBase = Boolean(existingBase && existingBase.byteLength > 2048);
 
           // Collect 4 core children + 12 outer full-bleed neighbors, sorted back-to-front by depthFwd descending!
           const children: Array<{ key: string; spec: PyramidTileSpec; depthFwd: number }> = [];
+          let coreCount = 0;
           for (let dy = -1; dy <= 2; dy++) {
             for (let dx = -1; dx <= 2; dx++) {
               const cx = ix2 * 2 + dx;
               const cy = iy2 * 2 + dy;
               const ck = makeMiniworldTileKey(cx, cy, 3);
               if (!lod3Coords.has(ck)) continue;
+              if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) coreCount++;
               const cSpec = makePyramidTile(3, cx, cy);
               const depthFwd = (cSpec.centerE - parentSpec.centerE) * fx + -(cSpec.centerN - parentSpec.centerN) * fz;
               children.push({ key: ck, spec: cSpec, depthFwd });
@@ -3632,19 +3686,44 @@ async function main(): Promise<void> {
           children.sort((a, b) => b.depthFwd - a.depthFwd);
 
           const loaded = await Promise.all(children.map((c) => loadLod3Child(c.key, c.spec)));
-          for (let k = 0; k < children.length; k++) {
-            const ch = loaded[k];
-            if (!ch) continue;
-            compositeChildOntoParent(parentRgb, parentW, parentSpec, children[k].spec, ch);
+          const useTransparentPartial = !hasExistingBase && coreCount < 4;
+          let webp4k: Buffer;
+          if (useTransparentPartial) {
+            // Partial border LOD 2 tile with no base: use transparent RGBA so uncovered corners NEVER draw a pale beige patch!
+            const parentRgba = new Uint8Array(parentW * parentW * 4);
+            for (let k = 0; k < children.length; k++) {
+              const ch = loaded[k];
+              if (!ch) continue;
+              compositeChildOntoParentRgba(parentRgba, parentW, parentSpec, children[k].spec, ch);
+            }
+            webp4k = await sharp(parentRgba, { raw: { width: parentW, height: parentW, channels: 4 } })
+              .webp({ quality: 88, alphaQuality: 100, effort: 4 })
+              .toBuffer();
+          } else {
+            const parentRgb = new Uint8Array(parentW * parentW * 3);
+            if (hasExistingBase && existingBase) {
+              const baseRaw = await sharp(existingBase).resize(parentW, parentW, { fit: 'fill' }).removeAlpha().raw().toBuffer();
+              parentRgb.set(baseRaw);
+            } else {
+              for (let p = 0; p < parentW * parentW; p++) {
+                parentRgb[p * 3] = 216;
+                parentRgb[p * 3 + 1] = 208;
+                parentRgb[p * 3 + 2] = 194;
+              }
+            }
+            for (let k = 0; k < children.length; k++) {
+              const ch = loaded[k];
+              if (!ch) continue;
+              compositeChildOntoParent(parentRgb, parentW, parentSpec, children[k].spec, ch);
+            }
+            webp4k = await sharp(parentRgb, { raw: { width: parentW, height: parentW, channels: 3 } })
+              .webp({ quality: 88, effort: 4 })
+              .toBuffer();
           }
-
-          const webp4k = await sharp(parentRgb, { raw: { width: parentW, height: parentW, channels: 3 } })
-            .webp({ quality: 88, effort: 4 })
-            .toBuffer();
           const [smBuf, mdBuf, lgBuf] = await Promise.all([
-            makeDerivedTierWebp(webp4k, 512, 84),
-            makeDerivedTierWebp(webp4k, 1024, 84),
-            makeDerivedTierWebp(webp4k, 2048, 85),
+            makeDerivedTierWebp(webp4k, 512, 84, useTransparentPartial),
+            makeDerivedTierWebp(webp4k, 1024, 84, useTransparentPartial),
+            makeDerivedTierWebp(webp4k, 2048, 85, useTransparentPartial),
           ]);
           await Promise.all([
             uploadToBunny(bunny, `${bunnyOrientRel}/${key2}.webp`, webp4k, 'image/webp'),
@@ -3757,6 +3836,46 @@ async function main(): Promise<void> {
             const ch = loaded[k];
             if (!ch) continue;
             compositeChildOntoParentRgba(parentRgba, parentW, parentSpec, children[k].spec, ch);
+          }
+
+          // Water & SHOM tidal-flat transparent cutout on LOD 1 (automatically inherited by LOD 0 max zoom-out!):
+          // Sets alpha=0 on open river water (Garonne/Estuaire b in [11..16]) and coastal ocean/Bassin/tidal flats
+          // (b in [19..115]) at ground elevation (r <= 40), while keeping bridges, quays, buildings & forests 100% opaque!
+          // -> Reveals 100% unified animated WebGL river water & live dynamic SHOM tides at LOD 1 & LOD 0!
+          const l1SynthRel = buildPrebakedSynthRelPaths(parentSpec.spanM, orient, 1024, parentSpec.centerE, parentSpec.centerN);
+          const l1HaoBuf = await downloadFromBunny(bunny, l1SynthRel.heightAo);
+          if (l1HaoBuf && l1HaoBuf.byteLength > 256) {
+            const hDec = await sharp(l1HaoBuf).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+            const hw = hDec.info.width;
+            const hh = hDec.info.height;
+            const hData = hDec.data;
+            const scaleX = hw / parentW;
+            const scaleY = hh / parentW;
+            for (let py = 0; py < parentW; py++) {
+              const hy = Math.min(hh - 1, Math.floor(py * scaleY));
+              const hRow = hy * hw;
+              const pRow = py * parentW;
+              for (let px = 0; px < parentW; px++) {
+                const pOff = (pRow + px) * 4;
+                if (parentRgba[pOff + 3] === 0) continue;
+                const hx = Math.min(hw - 1, Math.floor(px * scaleX));
+                const hi = (hRow + hx) * 3;
+                const rVal = hData[hi];
+                const gVal = hData[hi + 1];
+                const bVal = hData[hi + 2];
+                if (gVal <= 82 || rVal > 40) continue;
+                const isOpenRiverOrTidal = (bVal >= 11 && bVal <= 16) || (bVal >= 19 && bVal <= 115);
+                if (!isOpenRiverOrTidal) continue;
+                // 4-neighbor guard against quay walls (128) & trees (255)
+                const bR = hx + 1 < hw ? hData[(hRow + hx + 1) * 3 + 2] : bVal;
+                const bL = hx > 0 ? hData[(hRow + hx - 1) * 3 + 2] : bVal;
+                const bD = hy + 1 < hh ? hData[((hy + 1) * hw + hx) * 3 + 2] : bVal;
+                const bU = hy > 0 ? hData[((hy - 1) * hw + hx) * 3 + 2] : bVal;
+                if (Math.max(bR, bL, bD, bU) <= 118) {
+                  parentRgba[pOff + 3] = 0;
+                }
+              }
+            }
           }
 
           const webp4k = await sharp(parentRgba, { raw: { width: parentW, height: parentW, channels: 4 } })
@@ -4117,13 +4236,22 @@ async function main(): Promise<void> {
             ...vecPack,
             waterPolygons: waterPack.waterPolygons?.length ? waterPack.waterPolygons : vecPack.waterPolygons,
           };
-          const orthoImg = (await loadImage(innerOrthoBuf)) as unknown as AnyOrthoImage;
+          const inCoastalBathy = isInArcachonBathyZone(spec.centerE, spec.centerN, spec.spanM);
+          const [orthoImg, bathyBuf] = await Promise.all([
+            loadImage(innerOrthoBuf) as unknown as Promise<AnyOrthoImage>,
+            inCoastalBathy
+              ? getShomLitto3dBathyPack({ centerE: spec.centerE, centerN: spec.centerN, spanM: spec.spanM, size: 384 }).catch(
+                  () => null,
+                )
+              : Promise.resolve(null),
+          ]);
+          const bathy = bathyBuf ? decodeShomBathyPack(toStrictArrayBuffer(bathyBuf)) : null;
           const seamlessPadM = 1.8 * spec.tileScale;
           const bitmaps = synthesizeIgnVectorMultipass({
             dsm: innerDsm,
             vectors,
             orthoImg,
-            bathy: null,
+            bathy,
             orientation: opts.orientation,
             reliefScale: RELIEF_SCALE,
             canvasSize: 1024,

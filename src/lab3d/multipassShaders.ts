@@ -770,6 +770,107 @@ export function createMultipassPainterlyMaterial(
                   }
                 }
               }
+            } else if (bByte >= 19.5 && bByte <= 114.5) {
+              // DYNAMIC SHOM LITTO3D TIDES & OFFICIAL DDTM 33 OYSTER PARKS ON MINIWORLD LOD 2 / LOD 3 TILES!
+              // Preserves real 4K Miniworld sand/oyster beds at low tide (with wet-sand waterline sheen),
+              // and physically submerges beaches, sandbars & oyster parks at rising/high tide with live animated
+              // turquoise-to-Atlantic water, moving swash foam, and 8-step LiDAR cast shadows from piers & cabins!
+              vec2 hOff = uTexelSize * 1.15;
+              vec3 nR = texture2D(uHeightAoMap, clamp(mapUv + vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nL = texture2D(uHeightAoMap, clamp(mapUv - vec2(hOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nU = texture2D(uHeightAoMap, clamp(mapUv + vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
+              vec3 nD = texture2D(uHeightAoMap, clamp(mapUv - vec2(0.0, hOff.y), vec2(0.001), vec2(0.999))).rgb;
+              float bR = nR.g > 0.32 ? (nR.g < 0.96 ? nR.b / max(0.32, nR.g) : nR.b) : bUnblended;
+              float bL = nL.g > 0.32 ? (nL.g < 0.96 ? nL.b / max(0.32, nL.g) : nL.b) : bUnblended;
+              float bU = nU.g > 0.32 ? (nU.g < 0.96 ? nU.b / max(0.32, nU.g) : nU.b) : bUnblended;
+              float bD = nD.g > 0.32 ? (nD.g < 0.96 ? nD.b / max(0.32, nD.g) : nD.b) : bUnblended;
+              float maxNb = max(max(bR, bL), max(bU, bD));
+              if (maxNb <= 0.46) {
+                float tHits = nearDiamondEdge
+                  ? 4.0
+                  : (
+                    step(19.5, bR * 255.0) * step(bR * 255.0, 114.5) +
+                    step(19.5, bL * 255.0) * step(bL * 255.0, 114.5) +
+                    step(19.5, bU * 255.0) * step(bU * 255.0, 114.5) +
+                    step(19.5, bD * 255.0) * step(bD * 255.0, 114.5)
+                  );
+                if (tHits >= 2.0) {
+                  float isOyster = step(81.5, bByte);
+                  float zZh = isOyster > 0.5
+                    ? (4.0 - clamp((bByte - 84.0) / 30.0, 0.0, 1.0) * 4.2)
+                    : (4.6 - clamp((bByte - 20.0) / 58.0, 0.0, 1.0) * 8.0);
+                  float bedMacro = noise2(mosaicUv * 24.0 + vec2(2.3, -1.7));
+                  float bedMeso  = noise2(mosaicUv * 92.0 + vec2(-3.4, 2.9));
+                  float effDepth = (uTideHeightM - zZh) + (bedMeso - 0.5) * 0.04;
+                  float dryHeight = max(0.0, -effDepth);
+                  float dPos = max(0.0, effDepth);
+
+                  // Wet-sand darkening & cool moisture sheen on uncovered 4K Miniworld foreshore near the waterline
+                  float wetSand = smoothstep(0.58, 0.0, dryHeight);
+                  vec3 foreshoreCol = mix(mwAlb, mwAlb * vec3(0.72, 0.75, 0.78), wetSand * 0.55);
+                  if (isOyster > 0.5) {
+                    vec2 oUv = vec2(mosaicUv.x * 0.94 + mosaicUv.y * 0.34, -mosaicUv.x * 0.34 + mosaicUv.y * 0.94);
+                    float rackRow = smoothstep(-0.12, 0.32, sin(oUv.y * 1280.0));
+                    foreshoreCol = mix(foreshoreCol, foreshoreCol * mix(0.86, 1.06, rackRow), smoothstep(0.20, 1.10, uZoom) * 0.42);
+                  }
+
+                  // Physical SHOM water gradient matching Synth 3D ocean & Bassin d'Arcachon 1:1
+                  vec3 shallowWaterCol = vec3(0.40, 0.67, 0.67);
+                  vec3 midWaterCol     = vec3(0.19, 0.49, 0.61);
+                  vec3 deepWaterCol    = vec3(0.09, 0.25, 0.44);
+                  vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.18, 1.55, dPos));
+                  waterBody = mix(waterBody, deepWaterCol, smoothstep(1.45, 3.85, dPos));
+                  waterBody *= 0.96 + 0.08 * bedMacro;
+
+                  // 8-step physical LiDAR cast shadow from piers, cabins & shoreline pines onto the tidal water
+                  float wOcc = 0.0;
+                  if (uShadowStrength > 0.05 && dPos > 0.01) {
+                    float slopeW = max(0.35, uHeightRaySlope);
+                    float maxDistW = min(0.045, 0.55 / slopeW);
+                    float stepW = maxDistW / 8.0;
+                    for (int k = 1; k <= 8; k++) {
+                      float dUv = stepW * (float(k) + 0.25);
+                      vec2 sUv = mapUv + uSunDir2D * dUv;
+                      if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
+                      vec3 sH = texture2D(uHeightAoMap, sUv).rgb;
+                      if (sH.g <= 0.66) break;
+                      float rayH = mwHeight + dUv * slopeW;
+                      float diff = sH.r - rayH;
+                      if (diff > 0.012) {
+                        float edgeFade = smoothstep(maxDistW, maxDistW * 0.45, dUv);
+                        wOcc = max(wOcc, smoothstep(0.012, 0.045, diff) * edgeFade);
+                        if (wOcc > 0.95) break;
+                      }
+                    }
+                  }
+                  waterBody = mix(waterBody, waterBody * vec3(0.46, 0.52, 0.62), wOcc * clamp(uShadowStrength * 0.75, 0.0, 0.75));
+
+                  // Lambert-Beer translucent shallows + animated lacy swash foam hugging the moving waterline
+                  float waterOpacity = 1.0 - exp(-dPos * 2.95);
+                  vec3 submergedCol = mix(foreshoreCol * vec3(0.84, 0.96, 1.00), waterBody, clamp(waterOpacity * 0.94 + 0.06, 0.0, 1.0));
+                  float detailVis = smoothstep(0.10, 0.85, uZoom);
+                  float edgeBand = mix(0.12, 0.045, detailVis);
+                  float subMask = smoothstep(-edgeBand * 0.6, edgeBand, effDepth);
+                  vec3 tidalCol = mix(foreshoreCol, submergedCol, subMask);
+
+                  float swashWave = sin(effDepth * 24.0 - uTime * 1.1 + bedMeso * 4.5) * 0.5 + 0.5;
+                  float foamCell = noise2(mosaicUv * 360.0 + vec2(uTime * 0.14, -uTime * 0.09)) * 0.6 +
+                                   noise2(mosaicUv * 820.0 + vec2(-uTime * 0.08, uTime * 0.11)) * 0.4;
+                  float primaryEdge = smoothstep(-0.015, 0.025, effDepth) * (1.0 - smoothstep(0.03, mix(0.16, 0.09, detailVis), effDepth));
+                  float secondSwash = smoothstep(0.06, 0.12, effDepth) * (1.0 - smoothstep(0.12, 0.24, effDepth)) *
+                                      smoothstep(0.55, 0.92, swashWave) * 0.55;
+                  float shoreFoam = clamp(primaryEdge + secondSwash, 0.0, 1.0) * smoothstep(0.32, 0.70, foamCell);
+                  tidalCol = mix(tidalCol, vec3(0.95, 0.97, 0.97), shoreFoam * 0.56);
+
+                  // Preserve crisp bright-white boat hulls & wakes on top of the water
+                  float minC = min(mwAlb.r, min(mwAlb.g, mwAlb.b));
+                  float maxC = max(mwAlb.r, max(mwAlb.g, mwAlb.b));
+                  float isPureWhiteBoat = smoothstep(0.84, 0.93, minC) * (1.0 - smoothstep(0.04, 0.12, maxC - minC));
+
+                  float edgeSoft = smoothstep(1.5, 3.5, tHits);
+                  mwAlb = mix(mwAlb, tidalCol, edgeSoft * (1.0 - isPureWhiteBoat * 0.85));
+                }
+              }
             }
           }
 
