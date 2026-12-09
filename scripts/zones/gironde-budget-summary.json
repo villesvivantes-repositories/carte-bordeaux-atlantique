@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-09T07:05:47.527Z",
+  "generatedAt": "2026-12-09T20:27:42.453Z",
   "existingBunnySE": {
     "lod3": 449,
-    "lod2": 148
+    "lod2": 708
   },
   "pricing": {
     "std4kEur": 0.075,
@@ -25,8 +25,8 @@
         "lod2PeriTotal": 3546,
         "lod2PeriAlreadyDone": 4,
         "lod2PeriRemaining": 3542,
-        "lod2NatureTotal": 20101,
-        "waterSkippedL2": 6184,
+        "lod2NatureTotal": 19704,
+        "waterSkippedL2": 6581,
         "totalAiTilesRemaining": 6357
       },
       "eur": {
@@ -55,8 +55,8 @@
         "lod2PeriTotal": 4065,
         "lod2PeriAlreadyDone": 1,
         "lod2PeriRemaining": 4064,
-        "lod2NatureTotal": 18754,
-        "waterSkippedL2": 6184,
+        "lod2NatureTotal": 18357,
+        "waterSkippedL2": 6581,
         "totalAiTilesRemaining": 9877
       },
       "eur": {
@@ -83,21 +83,21 @@
         "lod3AlreadyDone": 449,
         "lod3Remaining": 8945,
         "lod2PeriTotal": 4978,
-        "lod2PeriAlreadyDone": 1,
-        "lod2PeriRemaining": 4977,
-        "lod2NatureTotal": 16936,
-        "waterSkippedL2": 6184,
-        "totalAiTilesRemaining": 13922
+        "lod2PeriAlreadyDone": 147,
+        "lod2PeriRemaining": 4831,
+        "lod2NatureTotal": 16539,
+        "waterSkippedL2": 6581,
+        "totalAiTilesRemaining": 13776
       },
       "eur": {
         "lod3BatchBase": 339.91,
         "lod3BatchWithQa": 387.5,
-        "lod2BatchBase": 189.13,
-        "lod2BatchWithQa": 215.6,
-        "totalBatchBase": 529.04,
-        "totalBatchWithQa": 603.1,
-        "totalStdWithQa": 1190.33,
-        "savingsVsStd": 587.23
+        "lod2BatchBase": 183.58,
+        "lod2BatchWithQa": 209.28,
+        "totalBatchBase": 523.49,
+        "totalBatchWithQa": 596.78,
+        "totalStdWithQa": 1177.85,
+        "savingsVsStd": 581.07
       }
     }
   ]
