@@ -3596,11 +3596,15 @@ async function main(): Promise<void> {
     const allKeys = await listBunnyTileKeys(bunny, bunnyOrientRel);
     const lod3Coords = new Map<string, { ix: number; iy: number }>();
     const lod2Coords = new Map<string, { ix: number; iy: number }>();
+    const existingLod1Keys = new Set<string>();
+    const existingLod0Keys = new Set<string>();
     for (const k of allKeys) {
       const p = parseKey(k);
       if (!p) continue;
       if (p.lod === 3) lod3Coords.set(k, { ix: p.ix, iy: p.iy });
       else if (p.lod === 2) lod2Coords.set(k, { ix: p.ix, iy: p.iy });
+      else if (p.lod === 1) existingLod1Keys.add(k);
+      else if (p.lod === 0) existingLod0Keys.add(k);
     }
 
     // PASS 1: Compose LOD 2 (512 m, 4096 px) from LOD 3 (256 m, 2048 px lg/)
@@ -3863,7 +3867,13 @@ async function main(): Promise<void> {
                 const rVal = hData[hi];
                 const gVal = hData[hi + 1];
                 const bVal = hData[hi + 2];
-                if (gVal <= 82 || rVal > 40) continue;
+                if (gVal <= 82) {
+                  // Strictly clip LOD 1 RGBA to its own 4096 m isometric diamond so out-of-diamond neighbor margins
+                  // (where l1HaoBuf has no water mask) can NEVER leak unmasked water/mudflats into LOD 1 or LOD 0!
+                  parentRgba[pOff + 3] = 0;
+                  continue;
+                }
+                if (rVal > 40) continue;
                 const isOpenRiverOrTidal = (bVal >= 11 && bVal <= 16) || (bVal >= 19 && bVal <= 115);
                 if (!isOpenRiverOrTidal) continue;
                 // 4-neighbor guard against quay walls (128) & trees (255)
@@ -3876,6 +3886,24 @@ async function main(): Promise<void> {
                 }
               }
             }
+          }
+
+          let opaquePx = 0;
+          for (let p = 3; p < parentRgba.length; p += 4) {
+            if (parentRgba[p] > 128) opaquePx++;
+          }
+          if (opaquePx < 120) {
+            if (existingLod1Keys.has(key1)) {
+              await Promise.all([
+                deleteFromBunny(bunny, `${bunnyOrientRel}/${key1}.webp`),
+                deleteFromBunny(bunny, `${bunnyOrientRel}/sm/${key1}.webp`),
+                deleteFromBunny(bunny, `${bunnyOrientRel}/md/${key1}.webp`),
+                deleteFromBunny(bunny, `${bunnyOrientRel}/lg/${key1}.webp`),
+              ]);
+            }
+            lod1Done++;
+            console.log(`  [LOD 1 RGBA <- LOD 2] ${lod1Done}/${lod1ParentList.length} ignorée/nettoyée (100 % eau: ${key1})`);
+            continue;
           }
 
           const webp4k = await sharp(parentRgba, { raw: { width: parentW, height: parentW, channels: 4 } })
@@ -3905,6 +3933,19 @@ async function main(): Promise<void> {
     await Promise.all(Array.from({ length: 2 }, () => lod1Worker()));
     lod2Cache.clear();
 
+    // Auto-clean any orphan LOD 1 tiles on Bunny that no longer have non-water LOD 2 children
+    for (const stale1 of existingLod1Keys) {
+      if (!lod1ComposedMap.has(stale1)) {
+        await Promise.all([
+          deleteFromBunny(bunny, `${bunnyOrientRel}/${stale1}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/sm/${stale1}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/md/${stale1}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/lg/${stale1}.webp`),
+        ]);
+        console.log(`  [LOD 1 CLEAN] Supprimé dalle orpheline ${stale1}`);
+      }
+    }
+
     // PASS 3: Compose LOD 0 (16 384 m = 4x4 LOD 1 tiles, 2048 px RGBA WebP!) from the freshly composed LOD 1 RGBA tiles!
     // Keeps 100% identical LOD 3/2 color tint & roof/forest texture ALL THE WAY OUT TO MAX ZOOM-OUT (z = 0.010, full Gironde)!
     const lod0ChildFactor = 4; // OVERVIEW_SPAN_M (16384) / REGIONAL_SPAN_M (4096)
@@ -3927,8 +3968,8 @@ async function main(): Promise<void> {
         const parentW = 2048;
         const parentRgba = new Uint8Array(parentW * parentW * 4);
         const children: Array<{ key: string; spec: PyramidTileSpec; depthFwd: number; buf: Buffer }> = [];
-        for (let dy = -1; dy <= lod0ChildFactor; dy++) {
-          for (let dx = -1; dx <= lod0ChildFactor; dx++) {
+        for (let dy = 0; dy < lod0ChildFactor; dy++) {
+          for (let dx = 0; dx < lod0ChildFactor; dx++) {
             const cx = ix0 * lod0ChildFactor + dx;
             const cy = iy0 * lod0ChildFactor + dy;
             const ck = makeMiniworldTileKey(cx, cy, 1);
@@ -3979,6 +4020,18 @@ async function main(): Promise<void> {
         console.log(`  [LOD 0 RGBA <- LOD 1] ${lod0Done}/${lod0ParentList.length} dalles 16 384 m reconstruites (${key0})`);
       } catch (err) {
         console.warn(`  [LOD 0 <- LOD 1 ERREUR] ${key0}:`, err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    for (const stale0 of existingLod0Keys) {
+      if (!lod0Parents.has(stale0)) {
+        await Promise.all([
+          deleteFromBunny(bunny, `${bunnyOrientRel}/${stale0}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/sm/${stale0}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/md/${stale0}.webp`),
+          deleteFromBunny(bunny, `${bunnyOrientRel}/lg/${stale0}.webp`),
+        ]);
+        console.log(`  [LOD 0 CLEAN] Supprimé dalle orpheline ${stale0}`);
       }
     }
 
