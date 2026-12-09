@@ -12,6 +12,7 @@ on:
           - reconstruire-manifeste
           - reconstruire-pyramide-zooms
           - photo-lidar-nature
+          - batch-damier-50pct
           - auditer-dalles-lod2
           - restaurer-7-dalles-photo
           - verifier-et-reparer-lod3
@@ -398,9 +399,56 @@ jobs:
             --upload \
             --bunny-only
 
+  batch-damier:
+    if: ${{ inputs.mode == 'batch-damier-50pct' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - name: Générer les dalles 4K en Batch Damier (-50 % API, qualité 4K identique + QA 4 étapes -> Bunny Storage)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
+          BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
+          BUNNY_STORAGE_HOST: ${{ secrets.BUNNY_STORAGE_HOST || 'storage.bunnycdn.com' }}
+          ONLY_KEYS: ${{ inputs.only_keys }}
+          FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
+        run: |
+          TARGET_LOD="--lod=3"
+          ONLY_ARG=""
+          if [ -n "$ONLY_KEYS" ]; then
+            if [[ "$ONLY_KEYS" == lod2_* ]]; then
+              TARGET_LOD="--lod=2"
+            fi
+            ONLY_ARG="--only=$ONLY_KEYS"
+          fi
+          npm run bake:miniworld:bordeaux -- \
+            $TARGET_LOD \
+            --batch \
+            --batch-chunk=80 \
+            --batch-poll-sec=25 \
+            --style=${{ inputs.style }} \
+            --res=4K \
+            --orientation=${{ inputs.orientation }} \
+            --upload \
+            --bunny-only \
+            $ONLY_ARG \
+            $FORCE_FLAG
+      - name: Publier le rapport QA JSON Batch en artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-batch-damier-${{ inputs.orientation }}
+          path: miniworld-work/qa-report-*.json
+          if-no-files-found: warn
+
   rebuild-manifest:
     if: ${{ always() && !cancelled() && inputs.mode != 'auditer-dalles-lod2' }}
-    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale, compose-pyramid, photo-lidar-nature]
+    needs: [restore-7-photo-tiles, verify-and-repair-lod3, bake-miniworld, extend-lod3-and-repair, pilot-lod3, repair-bad-scale, compose-pyramid, photo-lidar-nature, batch-damier]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

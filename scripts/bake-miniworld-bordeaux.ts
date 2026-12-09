@@ -2,6 +2,7 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas';
 import sharp from 'sharp';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -109,6 +110,11 @@ interface CliOptions {
   composePyramid: boolean;
   composeLod1Only: boolean;
   photoLidarOnly: boolean;
+  batch: boolean;
+  batchChunk: number;
+  batchPollSec: number;
+  batchWave: 'all' | 'A' | 'B';
+  zoneFile: string | null;
   rebuildSynth: boolean;
   auditOnly: boolean;
   repairBadScale: boolean;
@@ -167,6 +173,11 @@ Options:
   --rebuild-manifest    Reconstruit manifest.json + miniatures 512 px sur Bunny Storage (0 €)
   --compose-pyramid     Reconstruit LOD 2 (512 m) depuis LOD 3 (256 m) puis LOD 1 (2048 m) depuis LOD 2 (0 € IA, 100 % cohérence dézoom!)
   --photo-lidar-only    Mode 0 € IA pour forêts/vignobles/parcs : Photo BD ORTHO 12,5 cm/px + LiDAR HD 0,5 m + ombres portées 15h30 + harmonisation Master!
+  --batch               Mode Gemini Batch API (-50 % coût, qualité 4K identique) en damier 2 vagues (Vague A blanches -> QA -> Vague B noires avec 4 voisins -> Vague C/D retours QA)
+  --batch-chunk=80      Nombre max de dalles par job JSONL Batch (1..250, défaut: 80)
+  --batch-poll-sec=20   Intervalle de sondage du statut Batch en secondes (défaut: 20)
+  --batch-wave=all      Restreindre le damier Batch : all (défaut: A puis B puis retours), A (blanches), B (noires)
+  --zone-file=path      Fichier .txt ou .json listant des clés de dalles cibles (ex: centres urbains LOD 3 ou vignobles LOD 2)
   --rebuild-synth       Régénère & uploade les G-buffers 1024 px synth/v2/{spanM} (murs clippés propres, 0 €)
   --audit-only          Audite géométriquement toutes les dalles existantes sur Bunny sans rien régénérer (0 €)
   --repair-bad-scale    Audite les dalles existantes sur Bunny (0 €) et ne régénère que celles qui échouent le contrôle QA
@@ -218,14 +229,38 @@ Options:
   }
 
   const onlyStr = getVal('--only=');
-  const onlyKeys = onlyStr
-    ? new Set(
-        onlyStr
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      )
-    : null;
+  const zoneFile = getVal('--zone-file=') ?? null;
+  const onlyList: string[] = [];
+  if (onlyStr) {
+    onlyList.push(
+      ...onlyStr
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+  }
+  if (zoneFile) {
+    const rawZone = fsSync.readFileSync(zoneFile, 'utf-8').trim();
+    if (rawZone.startsWith('[')) {
+      const parsed = JSON.parse(rawZone);
+      if (Array.isArray(parsed)) {
+        for (const v of parsed) {
+          if (typeof v === 'string' && v.trim()) onlyList.push(v.trim());
+        }
+      }
+    } else {
+      for (const tok of rawZone.split(/[\s,;]+/)) {
+        const clean = tok.trim();
+        if (clean && !clean.startsWith('#')) onlyList.push(clean);
+      }
+    }
+  }
+  const onlyKeys = onlyList.length > 0 ? new Set(onlyList) : null;
+
+  const batchChunk = Math.max(1, Math.min(250, Number(getVal('--batch-chunk=') ?? '80') || 80));
+  const batchPollSec = Math.max(5, Math.min(120, Number(getVal('--batch-poll-sec=') ?? '20') || 20));
+  const rawWave = (getVal('--batch-wave=') ?? 'all').toUpperCase();
+  const batchWave: 'all' | 'A' | 'B' = rawWave === 'A' ? 'A' : rawWave === 'B' ? 'B' : 'all';
 
   const upload = args.has('--upload') || args.has('--bunny-only');
 
@@ -263,6 +298,11 @@ Options:
     composePyramid: args.has('--compose-pyramid') || composeLod1Only,
     composeLod1Only,
     photoLidarOnly: args.has('--photo-lidar-only'),
+    batch: args.has('--batch'),
+    batchChunk,
+    batchPollSec,
+    batchWave,
+    zoneFile,
     rebuildSynth: args.has('--rebuild-synth'),
     auditOnly: args.has('--audit-only'),
     repairBadScale: args.has('--repair-bad-scale'),
@@ -1963,6 +2003,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const vAboveY = new Float32Array(gridN * gridN);
   const vTree = new Uint8Array(gridN * gridN);
   const vBldg = new Uint8Array(gridN * gridN);
+  const vBldgNear = new Uint8Array(gridN * gridN);
   const vU = new Float32Array(gridN * gridN);
   const vV = new Float32Array(gridN * gridN);
   const vShade = new Float32Array(gridN * gridN);
@@ -2035,7 +2076,27 @@ function rasterizeHeightfieldIntoBuffer(params: {
       vShadow[k] = sunVis;
       if (sharpenMasks) {
         vTree[k] = sharpenMasks.treeMask[dsmIdx];
-        vBldg[k] = sharpenMasks.bldgIdGrid[dsmIdx] > 0 ? 1 : 0;
+        const inBldg = sharpenMasks.bldgIdGrid[dsmIdx] > 0 ? 1 : 0;
+        vBldg[k] = inBldg;
+        if (inBldg) {
+          vBldgNear[k] = 1;
+        } else if (photoLidarStyle) {
+          // 1-cell dilated BD TOPO halo (0.5 m) so isolated houses/châteaux in forests NEVER get green leaves on their eaves/walls!
+          let near = 0;
+          for (let dz = -1; dz <= 1 && !near; dz++) {
+            const nz2 = gz + dz;
+            if (nz2 < 0 || nz2 >= size) continue;
+            const rOff = nz2 * size;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx2 = gx + dx;
+              if (nx2 >= 0 && nx2 < size && sharpenMasks.bldgIdGrid[rOff + nx2] > 0) {
+                near = 1;
+                break;
+              }
+            }
+          }
+          vBldgNear[k] = near;
+        }
       } else {
         const ou = Math.min(ortho.width - 1, Math.round(uNorm * (ortho.width - 1)));
         const ov = Math.min(ortho.height - 1, Math.round(vNorm * (ortho.height - 1)));
@@ -2046,6 +2107,7 @@ function rasterizeHeightfieldIntoBuffer(params: {
         const ol = 0.299 * or + 0.587 * og + 0.114 * ob;
         vTree[k] = og - Math.max(or * 0.92, ob) > 5 && og > 34 && ol < 185 ? 1 : 0;
         vBldg[k] = 0;
+        vBldgNear[k] = 0;
       }
       vU[k] = uNorm * (ortho.width - 1);
       vV[k] = vNorm * (ortho.height - 1);
@@ -2101,9 +2163,16 @@ function rasterizeHeightfieldIntoBuffer(params: {
     const isTreeTri = vTree[i0] + vTree[i1] + vTree[i2] >= 2;
     // STRICT BD TOPO building check in photoLidarStyle: NEVER paint white limestone walls on shaded tree flanks or wooded slopes!
     const isBldgTri = sharpenMasks ? vBldg[i0] + vBldg[i1] + vBldg[i2] >= 1 : !photoLidarStyle;
-    const isWallTri = fny < 0.62 && triHeightSpan > 1.4 && isBldgTri && !isTreeTri;
+    const isNearBldgTri = sharpenMasks ? vBldgNear[i0] + vBldgNear[i1] + vBldgNear[i2] >= 1 : false;
+    const isWallTri = fny < 0.62 && triHeightSpan > 1.4 && (isBldgTri || (photoLidarStyle && isNearBldgTri)) && !isTreeTri;
     const triMaxAbove = Math.max(vAboveY[i0], vAboveY[i1], vAboveY[i2]);
-    const isSteepCanopy = photoLidarStyle && !isWallTri && !isBldgTri && fny < 0.70 && (triHeightSpan > 1.1 || triMaxAbove > 1.8);
+    const isSteepCanopy =
+      photoLidarStyle &&
+      !isWallTri &&
+      !isBldgTri &&
+      !isNearBldgTri &&
+      fny < 0.70 &&
+      (triHeightSpan > 1.1 || triMaxAbove > 1.8);
     const faceSunVis = photoLidarStyle ? (vShadow[i0] + vShadow[i1] + vShadow[i2]) / 3 : 1;
     const faceNdl = Math.max(0, fnx * dlx + fny * dly + fnz * dlz) * faceSunVis;
 
@@ -2201,8 +2270,10 @@ function rasterizeHeightfieldIntoBuffer(params: {
 
             // High-contrast golden-afternoon 15:30 photographic maquette grading matching LOD 3 Gemini forests!
             const luma = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
-            const isVeg = isSteepCanopy || (rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 190);
-            if (isSteepCanopy) {
+            const isVegPixel = rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 192;
+            const isLeafFlank = isSteepCanopy && (isTreeTri || isVegPixel || (luma < 128 && rawG >= rawR * 0.84));
+            const isVeg = isLeafFlank || isVegPixel;
+            if (isLeafFlank) {
               // Organic 3D micro-leaf cluster shading on vertical tree flanks (zero vertically stretched ortho!)
               const pwx = b0 * wx0 + b1 * wx1 + b2 * wx2;
               const pwy = b0 * wy0 + b1 * wy1 + b2 * wy2;
@@ -2211,34 +2282,33 @@ function rasterizeHeightfieldIntoBuffer(params: {
               const c1 = Math.sin(pwx * 2.1 + pwz * 1.7 + pwy * 2.4) * Math.cos(pwz * 2.3 - pwx * 1.5 + pwy * 1.9);
               const c2 = Math.sin(pwx * 5.3 - pwy * 4.7 + pwz * 4.1);
               const tuft = 0.5 + 0.34 * c1 + 0.16 * c2; // [0..1] 3D leaf-tuft relief
-              const groundAo = 0.34 + 0.66 * Math.min(1, hAbove / 5.5);
-              const litSide = Math.pow(Math.max(0, Math.min(1, (faceNdl * 0.72 + sh * 0.28) * 1.28)), 0.85);
-              const lit = Math.max(0, Math.min(1, litSide * (0.62 + 0.62 * tuft) * groundAo));
-              // Blend local ortho canopy warmth with rich Bordeaux olive-emerald foliage palette
-              const baseR = rawR * 0.32 + 78 * 0.68;
-              const baseG = rawG * 0.32 + 104 * 0.68;
-              const baseB = rawB * 0.32 + 34 * 0.68;
-              const warmBoost = lit > 0.40 ? (lit - 0.40) * 76 : 0;
-              r = Math.min(255, Math.max(0, Math.round(baseR * (0.24 + 1.48 * lit) + warmBoost * 1.10)));
-              g = Math.min(255, Math.max(0, Math.round(baseG * (0.30 + 1.44 * lit) + warmBoost * 1.18)));
-              b = Math.min(255, Math.max(0, Math.round(baseB * (0.28 + 0.65 * lit) + warmBoost * 0.16)));
+              // Lifted velvety forest shadow floor + warm golden 15:30 crests matching Gemini LOD 3 foliage!
+              const groundAo = 0.42 + 0.58 * Math.min(1, hAbove / 5.5);
+              const litSide = Math.pow(Math.max(0, Math.min(1, (faceNdl * 0.72 + sh * 0.28) * 1.30)), 0.82);
+              const lit = Math.max(0, Math.min(1, litSide * (0.64 + 0.58 * tuft) * groundAo));
+              const baseR = rawR * 0.34 + 84 * 0.66;
+              const baseG = rawG * 0.34 + 108 * 0.66;
+              const baseB = rawB * 0.34 + 34 * 0.66;
+              const warmBoost = lit > 0.34 ? (lit - 0.34) * 82 : 0;
+              r = Math.min(255, Math.max(0, Math.round(baseR * (0.34 + 1.38 * lit) + warmBoost * 1.12)));
+              g = Math.min(255, Math.max(0, Math.round(baseG * (0.39 + 1.34 * lit) + warmBoost * 1.18)));
+              b = Math.min(255, Math.max(0, Math.round(baseB * (0.30 + 0.60 * lit) + warmBoost * 0.14)));
             } else {
-              // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides drop deep!
-              const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.28)), 0.84);
+              // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides stay rich velvety forest green!
+              const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.30)), 0.82);
               if (isVeg) {
-                // Lift natural ortho foliage brightness/warmth on sunlit crests, plunge into velvety dark forest in shadow!
-                const gainR = 0.25 + 1.32 * lit;
-                const gainG = 0.32 + 1.34 * lit;
-                const gainB = 0.26 + 0.64 * lit;
-                const warmBoost = lit > 0.38 ? (lit - 0.38) * 68 : 0;
-                r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.08)));
-                g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.16)));
-                b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.16)));
+                const gainR = 0.34 + 1.24 * lit;
+                const gainG = 0.40 + 1.26 * lit;
+                const gainB = 0.28 + 0.60 * lit;
+                const warmBoost = lit > 0.34 ? (lit - 0.34) * 76 : 0;
+                r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.10)));
+                g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.18)));
+                b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.14)));
               } else {
-                // Roads, clearings, limestone paths & roofs: warm sunlit cream vs crisp cool-slate cast shadow!
-                const gainR = 0.42 + 0.78 * lit;
-                const gainG = 0.45 + 0.73 * lit;
-                const gainB = 0.52 + 0.60 * lit;
+                // Roads, clearings, limestone paths & roofs: warm golden-afternoon sunlight vs clean cool-slate cast shadow!
+                const gainR = 0.48 + 0.78 * lit;
+                const gainG = 0.49 + 0.72 * lit;
+                const gainB = 0.52 + 0.56 * lit;
                 r = Math.min(255, Math.max(0, Math.round(rawR * gainR)));
                 g = Math.min(255, Math.max(0, Math.round(rawG * gainG)));
                 b = Math.min(255, Math.max(0, Math.round(rawB * gainB)));
@@ -2694,56 +2764,45 @@ interface GenerateTileOutput {
   qaEntry: TileQaReportEntry;
 }
 
-async function generateMiniworldTile(params: {
-  ai: GoogleGenAI;
+type ModelPart = { inlineData?: { data: string; mimeType: string }; text?: string };
+
+/**
+ * Shared prompt + inline image payload builder used by BOTH Standard API and Batch API (-50%)
+ * so Batch 4K visual quality is 100% bit-for-bit identical to Standard 4K!
+ */
+function buildMiniworldModelPayload(params: {
   style: RenderStylePreset;
   styleMasterJpeg: Buffer | null;
-  masterStats: ColorStats | null;
   guideJpeg: Buffer;
-  /** Optional guide with already-validated neighbor tiles composited outside the central diamond for 1:1 scale & seam anchoring */
   promptGuideJpeg?: Buffer;
   neighborCount?: number;
-  /** Fraction [0..1] of the tile covered by river/water polygons (enables strict open-river anti-hallucination lock) */
   waterRatio?: number;
   panoramaxRefs: Array<{ data: string; mimeType: string }>;
   spec: PyramidTileSpec;
   orientation: MapOrientation;
-  res: ImageResPreset;
   neutralLighting: boolean;
-  harmonizeColors: boolean;
-  visionQa: boolean;
-  autoSnap: boolean;
-  allowFallback: boolean;
-  tileKey: string;
-  label: string;
-}): Promise<GenerateTileOutput> {
+  retryAttempt?: number;
+  maxAttempts?: number;
+  retryFeedback?: string;
+}): { parts: ModelPart[]; promptText: string } {
   const {
-    ai,
     style,
     styleMasterJpeg,
-    masterStats,
     guideJpeg,
     panoramaxRefs,
     orientation,
-    res,
     neutralLighting,
-    harmonizeColors,
-    visionQa,
-    autoSnap,
-    allowFallback,
-    tileKey,
-    label,
+    retryAttempt = 1,
+    maxAttempts = 3,
+    retryFeedback = '',
   } = params;
-  const targetPx = PRICING[res].px;
   const isLigneClaire = style === 'ligne-claire';
   const viewModeLabel =
     orientation === 'PLAN'
       ? 'top-down 90-degree orthographic plan'
       : `35.264-degree orthographic isometric (${orientation} viewing direction)`;
 
-  // Put the exact 1:1 3D IGN LiDAR + BD ORTHO guide FIRST (IMAGE #1) so Gemini locks 100% onto its
-  // exact camera altitude, scale, street widths, and real building heights/story counts!
-  const parts: Array<{ inlineData?: { data: string; mimeType: string }; text?: string }> = [];
+  const parts: ModelPart[] = [];
   const inputGuideForModel = params.promptGuideJpeg ?? guideJpeg;
   const neighborCount = params.neighborCount ?? 0;
   const waterRatio = params.waterRatio ?? 0;
@@ -2839,6 +2898,164 @@ async function generateMiniworldTile(params: {
         lightingLine,
       ];
 
+  const promptText =
+    retryAttempt <= 1
+      ? basePromptLines.join('\n')
+      : `${basePromptLines.join('\n')}\nCRITICAL QA RETRY CORRECTION (Attempt ${retryAttempt}/${maxAttempts}): The previous attempt FAILED automated cartographic verification because: ${retryFeedback || 'scale/framing drifted from IMAGE #1'}. You MUST lock EVERY building, street, courtyard, and riverbank PIXEL-FOR-PIXEL onto IMAGE #1 at the EXACT 1:1 ${spanM} m scale with ZERO zooming, ZERO shifting, and ZERO invented landmarks!`;
+
+  return { parts: [...parts, { text: promptText }], promptText };
+}
+
+/**
+ * Shared 4-stage QA evaluator (Stage A math + Stage B Auto-Snap 4K + Stage C Vision QA + color harmonization)
+ * used identically by both Standard and Batch (-50%) modes.
+ */
+async function evaluateTileCandidate(params: {
+  ai: GoogleGenAI;
+  rawImg: Buffer;
+  guideJpeg: Buffer;
+  masterStats: ColorStats | null;
+  orientation: MapOrientation;
+  spanM: number;
+  targetPx: number;
+  tileKey: string;
+  lod: BakeLod;
+  attempt: number;
+  autoSnap: boolean;
+  visionQa: boolean;
+  harmonizeColors: boolean;
+}): Promise<{
+  pass: boolean;
+  workingImg: Buffer;
+  audit: GeometricAuditResult;
+  vision: VisionQaResult | null;
+  snapped: boolean;
+  reasons: string[];
+  webpBuf?: Buffer;
+  qaEntry?: TileQaReportEntry;
+}> {
+  const {
+    ai,
+    rawImg,
+    guideJpeg,
+    masterStats,
+    orientation,
+    spanM,
+    targetPx,
+    tileKey,
+    lod,
+    attempt,
+    autoSnap,
+    visionQa,
+    harmonizeColors,
+  } = params;
+
+  let audit = await verifyTileGeometry(rawImg, guideJpeg, orientation, false);
+  let workingImg = rawImg;
+  let snapped = false;
+
+  if (audit.pass && autoSnap) {
+    const snapRes = await snapTileToGuide4K(rawImg, guideJpeg, targetPx, orientation, audit);
+    if (snapRes.snapped) {
+      const postSnapAudit = await verifyTileGeometry(snapRes.buf, guideJpeg, orientation, false);
+      if (postSnapAudit.pass && postSnapAudit.zeroHp >= audit.zeroHp) {
+        workingImg = snapRes.buf;
+        audit = postSnapAudit;
+        snapped = true;
+        console.log(
+          `  [Auto-Snap 4K] ${tileKey} recalé (${snapRes.shiftPx4K[0] >= 0 ? '+' : ''}${snapRes.shiftPx4K[0]}, ${snapRes.shiftPx4K[1] >= 0 ? '+' : ''}${snapRes.shiftPx4K[1]} px, sc=${snapRes.scaleApplied.toFixed(3)}) -> zeroHp=${audit.zeroHp.toFixed(3)}`,
+        );
+      }
+    }
+  }
+
+  let vision: VisionQaResult | null = null;
+  if (audit.pass && visionQa) {
+    vision = await verifyTileWithVisionQA({
+      ai,
+      guideJpeg,
+      candidateBuf: workingImg,
+      orientation,
+      spanM,
+    });
+  }
+
+  const pass = audit.pass && (!vision || vision.pass);
+  const reasons: string[] = [
+    ...audit.failReasons,
+    ...(vision && !vision.pass ? [`Vision QA: ${vision.defectSummary || 'défaut visuel/alignement détecté'}`] : []),
+  ];
+
+  if (!pass) {
+    return { pass: false, workingImg, audit, vision, snapped, reasons };
+  }
+
+  const webpBuf = await harmonizeTileToMaster(workingImg, targetPx, harmonizeColors ? masterStats : null);
+  const qaEntry: TileQaReportEntry = {
+    key: tileKey,
+    lod,
+    status: 'PASS',
+    attempts: attempt,
+    zeroHp: Number(audit.zeroHp.toFixed(4)),
+    bestHp: Number(audit.bestHp.toFixed(4)),
+    minQuadHp: Number(audit.minQuadHp.toFixed(4)),
+    bestScale: Number(audit.bestScale.toFixed(4)),
+    bestDxPx160: audit.bestDx,
+    bestDyPx160: audit.bestDy,
+    fineCorr512: Number(audit.fineCorr512.toFixed(4)),
+    scaleRatio512: Number(audit.scaleRatio512.toFixed(4)),
+    maxDarkBlobPx: audit.maxDarkBlobPx,
+    snapped,
+    visionPass: vision ? (vision.skipped ? null : vision.pass) : null,
+    reasons: [],
+    timestamp: new Date().toISOString(),
+  };
+  return { pass: true, workingImg, audit, vision, snapped, reasons: [], webpBuf, qaEntry };
+}
+
+async function generateMiniworldTile(params: {
+  ai: GoogleGenAI;
+  style: RenderStylePreset;
+  styleMasterJpeg: Buffer | null;
+  masterStats: ColorStats | null;
+  guideJpeg: Buffer;
+  /** Optional guide with already-validated neighbor tiles composited outside the central diamond for 1:1 scale & seam anchoring */
+  promptGuideJpeg?: Buffer;
+  neighborCount?: number;
+  /** Fraction [0..1] of the tile covered by river/water polygons (enables strict open-river anti-hallucination lock) */
+  waterRatio?: number;
+  panoramaxRefs: Array<{ data: string; mimeType: string }>;
+  spec: PyramidTileSpec;
+  orientation: MapOrientation;
+  res: ImageResPreset;
+  neutralLighting: boolean;
+  harmonizeColors: boolean;
+  visionQa: boolean;
+  autoSnap: boolean;
+  allowFallback: boolean;
+  tileKey: string;
+  label: string;
+}): Promise<GenerateTileOutput> {
+  const {
+    ai,
+    style,
+    styleMasterJpeg,
+    masterStats,
+    guideJpeg,
+    panoramaxRefs,
+    orientation,
+    res,
+    neutralLighting,
+    harmonizeColors,
+    visionQa,
+    autoSnap,
+    allowFallback,
+    tileKey,
+    label,
+  } = params;
+  const targetPx = PRICING[res].px;
+  const spanM = params.spec.spanM;
+  const lod: BakeLod = params.spec.lod === 3 ? 3 : 2;
   const MAX_QA_ATTEMPTS = 3;
   let lastErr: unknown;
   let retryFeedback = '';
@@ -2852,11 +3069,21 @@ async function generateMiniworldTile(params: {
 
   for (let attempt = 1; attempt <= MAX_QA_ATTEMPTS; attempt++) {
     try {
-      const attemptPrompt =
-        attempt === 1
-          ? basePromptLines.join('\n')
-          : `${basePromptLines.join('\n')}\nCRITICAL QA RETRY CORRECTION (Attempt ${attempt}/${MAX_QA_ATTEMPTS}): The previous attempt FAILED automated cartographic verification because: ${retryFeedback || 'scale/framing drifted from IMAGE #1'}. You MUST lock EVERY building, street, courtyard, and riverbank PIXEL-FOR-PIXEL onto IMAGE #1 at the EXACT 1:1 ${spanM} m scale with ZERO zooming, ZERO shifting, and ZERO invented landmarks!`;
-      const attemptParts = [...parts, { text: attemptPrompt }];
+      const { parts: attemptParts } = buildMiniworldModelPayload({
+        style,
+        styleMasterJpeg,
+        guideJpeg,
+        promptGuideJpeg: params.promptGuideJpeg,
+        neighborCount: params.neighborCount,
+        waterRatio: params.waterRatio,
+        panoramaxRefs,
+        spec: params.spec,
+        orientation,
+        neutralLighting,
+        retryAttempt: attempt,
+        maxAttempts: MAX_QA_ATTEMPTS,
+        retryFeedback,
+      });
 
       const response = await Promise.race([
         ai.models.generateContent({
@@ -2886,57 +3113,40 @@ async function generateMiniworldTile(params: {
         throw new Error('Réponse Gemini sans image inlineData.');
       }
 
-      // STAGE A (0 €): Multi-scale + 4-quadrant mathematical pixel-lock audit against exact 1:1 IGN guide!
-      let audit = await verifyTileGeometry(rawImg, guideJpeg, orientation, false);
-      let workingImg = rawImg;
-      let snapped = false;
-
-      // STAGE B (0 €): If Stage A passes with tiny stochastic jitter (dx/dy/scale), auto-snap 4K to < 0.3 m lock!
-      if (audit.pass && autoSnap) {
-        const snapRes = await snapTileToGuide4K(rawImg, guideJpeg, targetPx, orientation, audit);
-        if (snapRes.snapped) {
-          const postSnapAudit = await verifyTileGeometry(snapRes.buf, guideJpeg, orientation, false);
-          if (postSnapAudit.pass && postSnapAudit.zeroHp >= audit.zeroHp) {
-            workingImg = snapRes.buf;
-            audit = postSnapAudit;
-            snapped = true;
-            console.log(
-              `  [Auto-Snap 4K] ${tileKey} recalé (${snapRes.shiftPx4K[0] >= 0 ? '+' : ''}${snapRes.shiftPx4K[0]}, ${snapRes.shiftPx4K[1] >= 0 ? '+' : ''}${snapRes.shiftPx4K[1]} px, sc=${snapRes.scaleApplied.toFixed(3)}) -> zeroHp=${audit.zeroHp.toFixed(3)}`,
-            );
-          }
-        }
-      }
-
-      // STAGE C (~0.0005 €/tile): Independent Gemini Vision QA audit (ONLY run if Stage A passed so we don't waste Vision QA on mathematically broken tiles!)
-      let vision: VisionQaResult | null = null;
-      if (audit.pass && visionQa) {
-        vision = await verifyTileWithVisionQA({
-          ai,
-          guideJpeg,
-          candidateBuf: workingImg,
-          orientation,
-          spanM,
-        });
-      }
-
-      const combinedPass = audit.pass && (!vision || vision.pass);
-      const reasons: string[] = [
-        ...audit.failReasons,
-        ...(vision && !vision.pass ? [`Vision QA: ${vision.defectSummary || 'défaut visuel/alignement détecté'}`] : []),
-      ];
+      const evalRes = await evaluateTileCandidate({
+        ai,
+        rawImg,
+        guideJpeg,
+        masterStats,
+        orientation,
+        spanM,
+        targetPx,
+        tileKey,
+        lod,
+        attempt,
+        autoSnap,
+        visionQa,
+        harmonizeColors,
+      });
 
       if (
         !bestCandidate ||
-        (combinedPass && !(bestCandidate.audit.pass && (!bestCandidate.vision || bestCandidate.vision.pass))) ||
-        audit.bestHp + audit.minQuadHp > bestCandidate.audit.bestHp + bestCandidate.audit.minQuadHp
+        (evalRes.pass && !(bestCandidate.audit.pass && (!bestCandidate.vision || bestCandidate.vision.pass))) ||
+        evalRes.audit.bestHp + evalRes.audit.minQuadHp > bestCandidate.audit.bestHp + bestCandidate.audit.minQuadHp
       ) {
-        bestCandidate = { rawImg: workingImg, audit, vision, snapped, attempt };
+        bestCandidate = {
+          rawImg: evalRes.workingImg,
+          audit: evalRes.audit,
+          vision: evalRes.vision,
+          snapped: evalRes.snapped,
+          attempt,
+        };
       }
 
-      if (!combinedPass) {
-        retryFeedback = reasons.join(' ; ');
+      if (!evalRes.pass) {
+        retryFeedback = evalRes.reasons.join(' ; ');
         console.warn(
-          `[QA REJET ${attempt}/${MAX_QA_ATTEMPTS}] ${tileKey} (${label}) — ${retryFeedback} [hp=${audit.bestHp.toFixed(3)}, minQ=${audit.minQuadHp.toFixed(3)}, sc=${audit.bestScale.toFixed(2)}, dx=${audit.bestDx}, dy=${audit.bestDy}]`,
+          `[QA REJET ${attempt}/${MAX_QA_ATTEMPTS}] ${tileKey} (${label}) — ${retryFeedback} [hp=${evalRes.audit.bestHp.toFixed(3)}, minQ=${evalRes.audit.minQuadHp.toFixed(3)}, sc=${evalRes.audit.bestScale.toFixed(2)}, dx=${evalRes.audit.bestDx}, dy=${evalRes.audit.bestDy}]`,
         );
         if (attempt < MAX_QA_ATTEMPTS) {
           await new Promise((r) => setTimeout(r, 1500));
@@ -2945,34 +3155,7 @@ async function generateMiniworldTile(params: {
         break;
       }
 
-      // PASSED ALL STAGES! Harmonize color gently to master (skip heavy LUT on Ligne Claire if neutral, else gentle 0.35!)
-      const finalWebp = await harmonizeTileToMaster(
-        workingImg,
-        targetPx,
-        harmonizeColors ? masterStats : null,
-      );
-      return {
-        webpBuf: finalWebp,
-        qaEntry: {
-          key: tileKey,
-          lod: params.spec.lod === 3 ? 3 : 2,
-          status: 'PASS',
-          attempts: attempt,
-          zeroHp: Number(audit.zeroHp.toFixed(4)),
-          bestHp: Number(audit.bestHp.toFixed(4)),
-          minQuadHp: Number(audit.minQuadHp.toFixed(4)),
-          bestScale: Number(audit.bestScale.toFixed(4)),
-          bestDxPx160: audit.bestDx,
-          bestDyPx160: audit.bestDy,
-          fineCorr512: Number(audit.fineCorr512.toFixed(4)),
-          scaleRatio512: Number(audit.scaleRatio512.toFixed(4)),
-          maxDarkBlobPx: audit.maxDarkBlobPx,
-          snapped,
-          visionPass: vision ? (vision.skipped ? null : vision.pass) : null,
-          reasons: [],
-          timestamp: new Date().toISOString(),
-        },
-      };
+      return { webpBuf: evalRes.webpBuf!, qaEntry: evalRes.qaEntry! };
     } catch (err) {
       lastErr = err;
       if (attempt < MAX_QA_ATTEMPTS) {
@@ -3954,6 +4137,8 @@ async function main(): Promise<void> {
   console.log('===================================================================');
   if (opts.photoLidarOnly) {
     console.log(` Photo-LiDAR HD 15h30 (0,00 € IA) — ${opts.orientation}, dalles ${tileSpanLabel}, 2048×2048 WebP`);
+  } else if (opts.batch) {
+    console.log(` Miniworld ${opts.res} BATCH DAMIER (-50 %) — ${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP`);
   } else {
     console.log(` Miniworld ${opts.res} Baker — Bordeaux (${opts.orientation}, dalles ${tileSpanLabel}, ${price.px}x${price.px} WebP)`);
   }
@@ -3970,13 +4155,23 @@ async function main(): Promise<void> {
   console.log(` À générer ce run   : ${todo.length} (plafond --max-tiles=${opts.maxTiles})`);
   console.log(` Mode éclairage     : ${opts.neutralLighting ? 'Option B (albédo neutre)' : 'Option A (lumière dorée 15h30 maquette)'}`);
   console.log(` Panoramax façades  : ${opts.photoLidarOnly ? 'Désactivé (0 €)' : opts.usePanoramax ? 'Activé' : 'Désactivé'}`);
-  console.log(` Coût estimé (API)  : ${opts.photoLidarOnly ? '0,00 € (Photo-LiDAR 100 % IGN)' : `~${estStdEur} € (~$${estStdUsd} Standard) | ~${estBatchEur} € en Batch (-50%)`}`);
-  console.log(` Durée estimée      : ~${estMins} min (concurrence ${opts.concurrency})`);
+  console.log(` Coût estimé (API)  : ${opts.photoLidarOnly ? '0,00 € (Photo-LiDAR 100 % IGN)' : opts.batch ? `~${estBatchEur} € en Batch (-50 %) [vs ~${estStdEur} € Standard]` : `~${estStdEur} € (~$${estStdUsd} Standard) | ~${estBatchEur} € en Batch (-50%)`}`);
+  console.log(` Durée estimée      : ${opts.batch ? `asynchrone Batch API (chunks de ${opts.batchChunk}, poll ${opts.batchPollSec}s)` : `~${estMins} min (concurrence ${opts.concurrency})`}`);
 
   if (opts.dryRun) {
     console.log('-------------------------------------------------------------------');
     console.log(' [DRY-RUN] Aucun appel Gemini effectué (0,00 € dépensé).');
-    if (opts.lod === 3) {
+    if (opts.batch) {
+      const waveACount = todo.filter(({ spec }) => ((spec.ix + spec.iy) & 1) === 0).length;
+      const waveBCount = todo.length - waveACount;
+      const estRetries = Math.round(todo.length * 0.14);
+      const estTotalBatchEur = ((todo.length + estRetries) * price.batchEur).toFixed(2);
+      console.log(` Plan Batch Damier (-50 %, chunks de ${opts.batchChunk}, vague=${opts.batchWave}) :`);
+      console.log(`   - Vague A (cases blanches) : ${waveACount} dalle(s) (${Math.ceil(waveACount / opts.batchChunk)} job(s) JSONL)`);
+      console.log(`   - Vague B (cases noires, avec 4 voisins validés de A) : ${waveBCount} dalle(s) (${Math.ceil(waveBCount / opts.batchChunk)} job(s) JSONL)`);
+      console.log(`   - Vague C/D (retours QA ~14 % estimés) : ~${estRetries} dalle(s)`);
+      console.log(`   - Budget total estimé (retours QA inclus) : ~${estTotalBatchEur} € (-50 % vs ~${((todo.length + estRetries) * price.stdEur).toFixed(2)} € Standard)`);
+    } else if (opts.lod === 3) {
       console.log(' 4 dalles pilote LOD 3 (256 m — secteur dense Saint-Pierre / Sainte-Catherine / Grosse Cloche) :');
       for (const p of PILOT_LOD3_TILE_COORDS) {
         const sp = makePyramidTile(3, p.ix, p.iy);
@@ -4084,6 +4279,405 @@ async function main(): Promise<void> {
       release();
     }
   };
+
+  // ── GEMINI BATCH API (-50 %) CHECKERBOARD MODE ──────────────────────────────────────────
+  // Wave A (white squares) -> exact 4-stage QA + Bunny upload -> Wave B (black squares, each seeing
+  // up to 4 validated Wave A neighbors!) -> Wave C/D QA retries (-50%) -> Stage D quarantine!
+  if (opts.batch && !opts.photoLidarOnly) {
+    const batchAi = ai!;
+    const targetPx = PRICING[opts.res].px;
+    let totalBatchApiCalls = 0;
+
+    type BatchTodoItem = { spec: PyramidTileSpec; label: string };
+    type BatchPreparedTile = {
+      key: string;
+      spec: PyramidTileSpec;
+      label: string;
+      guideJpeg: Buffer;
+      synthPasses1024: CleanGuideBuildResult['synthPasses1024'];
+    };
+
+    const publishValidatedTile = async (
+      key: string,
+      spec: PyramidTileSpec,
+      webpBuf: Buffer,
+      synthPasses1024: CleanGuideBuildResult['synthPasses1024'],
+    ): Promise<{ kb: number; smKb: number }> => {
+      const [smWebpBuf, mdWebpBuf, lgWebpBuf] = await Promise.all([
+        makeDerivedTierWebp(webpBuf, 512, 84),
+        makeDerivedTierWebp(webpBuf, 1024, 84),
+        makeDerivedTierWebp(webpBuf, 2048, 85),
+      ]);
+      if (bunny && opts.upload) {
+        // Gently throttle Bunny Storage PUTs (2 at a time) so US CI runners never saturate Bunny Europe!
+        await Promise.all([
+          uploadToBunny(bunny, `${bunnyOrientRel}/${key}.webp`, webpBuf, 'image/webp'),
+          uploadToBunny(bunny, `${bunnyOrientRel}/lg/${key}.webp`, lgWebpBuf, 'image/webp'),
+        ]);
+        await Promise.all([
+          uploadToBunny(bunny, `${bunnyOrientRel}/md/${key}.webp`, mdWebpBuf, 'image/webp'),
+          uploadToBunny(bunny, `${bunnyOrientRel}/sm/${key}.webp`, smWebpBuf, 'image/webp'),
+        ]);
+        if (synthPasses1024) {
+          const rel = buildPrebakedSynthRelPaths(spec.spanM, opts.orientation, 1024, spec.centerE, spec.centerN);
+          await Promise.all([
+            uploadToBunny(bunny, rel.albedo, synthPasses1024.albedoWebp, 'image/webp'),
+            uploadToBunny(bunny, rel.normal, synthPasses1024.normalWebp, 'image/webp'),
+            uploadToBunny(bunny, rel.heightAo, synthPasses1024.heightAoPng, 'image/png'),
+          ]);
+        }
+      }
+      if (!opts.bunnyOnly) {
+        await Promise.all([
+          fs.mkdir(path.join(orientDir, 'md'), { recursive: true }),
+          fs.mkdir(path.join(orientDir, 'lg'), { recursive: true }),
+        ]);
+        await Promise.all([
+          fs.writeFile(path.join(orientDir, `${key}.webp`), webpBuf),
+          fs.writeFile(path.join(orientSmDir, `${key}.webp`), smWebpBuf),
+          fs.writeFile(path.join(orientDir, 'md', `${key}.webp`), mdWebpBuf),
+          fs.writeFile(path.join(orientDir, 'lg', `${key}.webp`), lgWebpBuf),
+        ]);
+      }
+      await registerTileInManifest(key);
+      excludedNeighborKeys.delete(key);
+      return {
+        kb: Math.round(webpBuf.byteLength / 1024),
+        smKb: Math.round(smWebpBuf.byteLength / 1024),
+      };
+    };
+
+    const runBatchWave = async (
+      waveLabel: string,
+      items: BatchTodoItem[],
+      attemptNumber: number,
+      retryReasons: Map<string, string>,
+    ): Promise<{ retryItems: BatchTodoItem[]; retryReasonMap: Map<string, string> }> => {
+      const nextRetryItems: BatchTodoItem[] = [];
+      const nextRetryReasons = new Map<string, string>();
+      if (items.length === 0) return { retryItems: nextRetryItems, retryReasonMap: nextRetryReasons };
+
+      await fs.mkdir(guideDir, { recursive: true });
+      const totalChunks = Math.ceil(items.length / opts.batchChunk);
+      console.log(
+        `\n[BATCH ${waveLabel}] ${items.length} dalle(s) -> ${totalChunks} chunk(s) de max ${opts.batchChunk} (tentative ${attemptNumber}/3, -50 % API)…`,
+      );
+
+      for (let c = 0; c < totalChunks; c++) {
+        const chunkItems = items.slice(c * opts.batchChunk, (c + 1) * opts.batchChunk);
+        const chunkTag = `${waveLabel}-c${c + 1}of${totalChunks}`;
+        const inJsonlPath = path.join(guideDir, `batch-in-${opts.lod}-${opts.orientation}-${chunkTag}.jsonl`);
+        const outJsonlPath = path.join(guideDir, `batch-out-${opts.lod}-${opts.orientation}-${chunkTag}.jsonl`);
+
+        console.log(`[BATCH ${chunkTag}] Préparation de ${chunkItems.length} guide(s) 3D IGN + voisins 1:1 + JSONL…`);
+        const preparedMap = new Map<string, BatchPreparedTile>();
+        const ws = fsSync.createWriteStream(inJsonlPath, { encoding: 'utf-8' });
+        let prepIdx = 0;
+        let writtenLines = 0;
+
+        const prepWorker = async () => {
+          while (true) {
+            const idx = prepIdx++;
+            if (idx >= chunkItems.length) break;
+            const { spec, label } = chunkItems[idx];
+            const key = makeMiniworldTileKey(spec.ix, spec.iy, opts.lod);
+            try {
+              const [guideResult, panoramaxRefs] = await Promise.all([
+                buildExactIsometricOrthoLidarGuide(spec, opts.orientation, opts.neutralLighting, opts.useCleanSynth),
+                opts.usePanoramax ? fetchPanoramaxRefs(spec.centerE, spec.centerN) : Promise.resolve([]),
+              ]);
+              const { guideJpeg, waterRatio, synthPasses1024 } = guideResult;
+              const effectivePanoramax = waterRatio >= 0.35 ? [] : panoramaxRefs;
+              const { stitchedGuideJpeg, neighborCount } =
+                waterRatio >= 0.7
+                  ? { stitchedGuideJpeg: guideJpeg, neighborCount: 0 }
+                  : await compositeNeighborsAroundGuide({
+                      guideJpeg,
+                      spec,
+                      lod: opts.lod,
+                      orientation: opts.orientation,
+                      bunny,
+                      bunnyOrientRel,
+                      orientDir,
+                      validNeighborKeys: orientSet,
+                      excludedKeys: excludedNeighborKeys.size > 0 ? excludedNeighborKeys : null,
+                    });
+
+              if (opts.saveGuides) {
+                await fs.writeFile(path.join(guideDir, `${key}_guide.jpg`), stitchedGuideJpeg);
+              }
+
+              const { parts } = buildMiniworldModelPayload({
+                style: opts.style,
+                styleMasterJpeg,
+                guideJpeg,
+                promptGuideJpeg: stitchedGuideJpeg,
+                neighborCount,
+                waterRatio,
+                panoramaxRefs: effectivePanoramax,
+                spec,
+                orientation: opts.orientation,
+                neutralLighting: opts.neutralLighting,
+                retryAttempt: attemptNumber,
+                maxAttempts: 3,
+                retryFeedback: retryReasons.get(key) ?? '',
+              });
+
+              const jsonlObj = {
+                key,
+                request: {
+                  contents: [{ role: 'user', parts }],
+                  generationConfig: {
+                    responseModalities: ['IMAGE'],
+                    imageConfig: {
+                      aspectRatio: '1:1',
+                      imageSize: opts.res,
+                    },
+                  },
+                },
+              };
+              const okWrite = ws.write(JSON.stringify(jsonlObj) + '\n');
+              if (!okWrite) {
+                await new Promise<void>((r) => ws.once('drain', r));
+              }
+              preparedMap.set(key, { key, spec, label, guideJpeg, synthPasses1024 });
+              writtenLines++;
+              if (writtenLines % 10 === 0 || writtenLines === chunkItems.length) {
+                console.log(
+                  `  [BATCH ${chunkTag}] Guides prêts : ${writtenLines}/${chunkItems.length} (dernier: ${key}, ${neighborCount} voisin(s))`,
+                );
+              }
+            } catch (err) {
+              failed++;
+              console.error(
+                `  [BATCH ${chunkTag}] ERREUR prep ${key}:`,
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: Math.min(3, chunkItems.length) }, () => prepWorker()));
+        await new Promise<void>((resolve, reject) => {
+          ws.end(() => resolve());
+          ws.on('error', reject);
+        });
+
+        if (preparedMap.size === 0) {
+          await fs.rm(inJsonlPath, { force: true });
+          continue;
+        }
+
+        const inMb = (fsSync.statSync(inJsonlPath).size / (1024 * 1024)).toFixed(1);
+        console.log(`[BATCH ${chunkTag}] Upload JSONL (${preparedMap.size} dalles, ${inMb} Mo) vers Gemini Files API…`);
+        const uploadedFile = await batchAi.files.upload({
+          file: inJsonlPath,
+          config: { mimeType: 'application/jsonl' },
+        });
+        if (!uploadedFile.name) {
+          throw new Error(`Upload Gemini Files sans nom de ressource pour ${chunkTag}.`);
+        }
+
+        console.log(`[BATCH ${chunkTag}] Création du Batch Job sur ${MODEL_NAME} (${uploadedFile.name})…`);
+        let job = await batchAi.batches.create({
+          model: MODEL_NAME,
+          src: { fileName: uploadedFile.name },
+          config: { displayName: `bordeaux-lod${opts.lod}-${opts.orientation}-${chunkTag}` },
+        });
+        totalBatchApiCalls += preparedMap.size;
+        const jobName = job.name!;
+        const pollT0 = Date.now();
+        console.log(`[BATCH ${chunkTag}] Job lancé : ${jobName} (état initial: ${job.state ?? 'UNKNOWN'})`);
+
+        const terminalStates = new Set([
+          'JOB_STATE_SUCCEEDED',
+          'JOB_STATE_FAILED',
+          'JOB_STATE_CANCELLED',
+          'JOB_STATE_EXPIRED',
+        ]);
+        while (!terminalStates.has(String(job.state ?? ''))) {
+          await new Promise((r) => setTimeout(r, opts.batchPollSec * 1000));
+          job = await batchAi.batches.get({ name: jobName });
+          const elapsedMin = ((Date.now() - pollT0) / 60_000).toFixed(1);
+          console.log(`[BATCH ${chunkTag}] ${jobName} -> ${job.state ?? 'UNKNOWN'} (${elapsedMin} min)…`);
+        }
+
+        if (String(job.state) !== 'JOB_STATE_SUCCEEDED') {
+          const errMsg = job.error ? JSON.stringify(job.error) : String(job.state);
+          throw new Error(`Batch job ${jobName} terminé en échec : ${errMsg}`);
+        }
+
+        const seenKeys = new Set<string>();
+        const processRawBatchResult = async (key: string, respObj: any, errObj: any) => {
+          const prep = preparedMap.get(key);
+          if (!prep) return;
+          seenKeys.add(key);
+
+          if (errObj) {
+            const msg = typeof errObj === 'string' ? errObj : JSON.stringify(errObj);
+            console.warn(`[BATCH ${chunkTag}] ERREUR API sur ${key} : ${msg}`);
+            nextRetryItems.push({ spec: prep.spec, label: prep.label });
+            nextRetryReasons.set(key, `Erreur API Batch: ${msg}`);
+            return;
+          }
+
+          const respParts: any[] = respObj?.candidates?.[0]?.content?.parts ?? [];
+          let rawImg: Buffer | null = null;
+          for (const p of respParts) {
+            const b64 = p?.inlineData?.data ?? p?.inline_data?.data;
+            if (typeof b64 === 'string' && b64.length > 0) {
+              rawImg = Buffer.from(b64, 'base64');
+              break;
+            }
+          }
+          if (!rawImg) {
+            console.warn(`[BATCH ${chunkTag}] Réponse sans image pour ${key}`);
+            nextRetryItems.push({ spec: prep.spec, label: prep.label });
+            nextRetryReasons.set(key, 'Réponse Batch sans image inlineData');
+            return;
+          }
+
+          const evalRes = await evaluateTileCandidate({
+            ai: batchAi,
+            rawImg,
+            guideJpeg: prep.guideJpeg,
+            masterStats,
+            orientation: opts.orientation,
+            spanM: prep.spec.spanM,
+            targetPx,
+            tileKey: key,
+            lod: opts.lod,
+            attempt: attemptNumber,
+            autoSnap: opts.autoSnap,
+            visionQa: opts.visionQa,
+            harmonizeColors: opts.harmonizeColors && opts.style !== 'ligne-claire',
+          });
+
+          if (evalRes.pass && evalRes.webpBuf && evalRes.qaEntry) {
+            qaReport.push(evalRes.qaEntry);
+            const { kb, smKb } = await publishValidatedTile(key, prep.spec, evalRes.webpBuf, prep.synthPasses1024);
+            completed++;
+            console.log(
+              `[BATCH ${chunkTag}] QA PASS ${key} [hp=${evalRes.qaEntry.zeroHp.toFixed(2)}, minQ=${evalRes.qaEntry.minQuadHp.toFixed(2)}${evalRes.qaEntry.snapped ? ', SNAPPED' : ''}${evalRes.qaEntry.visionPass ? ', VISION-OK' : ''}] (${kb} Ko 4K + ${smKb} Ko 512px -> Bunny) — ${completed}/${todo.length}`,
+            );
+          } else {
+            const reasonStr = evalRes.reasons.join(' ; ');
+            console.warn(
+              `[BATCH ${chunkTag}] QA REJET (${attemptNumber}/3) ${key} — ${reasonStr} [hp=${evalRes.audit.bestHp.toFixed(3)}, minQ=${evalRes.audit.minQuadHp.toFixed(3)}]`,
+            );
+            nextRetryItems.push({ spec: prep.spec, label: prep.label });
+            nextRetryReasons.set(key, reasonStr);
+          }
+        };
+
+        if (job.dest?.fileName) {
+          console.log(`[BATCH ${chunkTag}] Téléchargement des résultats JSONL (${job.dest.fileName})…`);
+          await batchAi.files.download({ file: job.dest.fileName, downloadPath: outJsonlPath });
+          const rl = readline.createInterface({
+            input: fsSync.createReadStream(outJsonlPath, { encoding: 'utf-8' }),
+            crlfDelay: Infinity,
+          });
+          for await (const line of rl) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const parsed = JSON.parse(trimmed);
+              const key = String(parsed.key ?? '');
+              if (key) {
+                await processRawBatchResult(key, parsed.response, parsed.error);
+              }
+            } catch (err) {
+              console.warn(`[BATCH ${chunkTag}] Ligne JSONL illisible:`, err instanceof Error ? err.message : String(err));
+            }
+          }
+        } else if (Array.isArray(job.dest?.inlinedResponses)) {
+          const orderedKeys = Array.from(preparedMap.keys());
+          for (let i = 0; i < job.dest.inlinedResponses.length; i++) {
+            const item = job.dest.inlinedResponses[i];
+            const key = orderedKeys[i];
+            if (key) {
+              await processRawBatchResult(key, item.response, item.error);
+            }
+          }
+        } else {
+          throw new Error(`Batch job ${jobName} sans dest.fileName ni dest.inlinedResponses.`);
+        }
+
+        // Any prepared key missing from output JSONL goes to retry
+        for (const [key, prep] of preparedMap.entries()) {
+          if (!seenKeys.has(key)) {
+            console.warn(`[BATCH ${chunkTag}] Clé absente des résultats : ${key}`);
+            nextRetryItems.push({ spec: prep.spec, label: prep.label });
+            nextRetryReasons.set(key, 'Absent du fichier résultat Batch');
+          }
+        }
+
+        // Clean up temp JSONL files & Gemini Files API upload
+        await Promise.all([
+          fs.rm(inJsonlPath, { force: true }),
+          fs.rm(outJsonlPath, { force: true }),
+          batchAi.files.delete({ name: uploadedFile.name }).catch(() => {}),
+        ]);
+      }
+
+      return { retryItems: nextRetryItems, retryReasonMap: nextRetryReasons };
+    };
+
+    const waveA =
+      opts.batchWave === 'B' ? [] : todo.filter(({ spec }) => ((spec.ix + spec.iy) & 1) === 0);
+    const waveB =
+      opts.batchWave === 'A' ? [] : todo.filter(({ spec }) => ((spec.ix + spec.iy) & 1) === 1);
+
+    const resA = await runBatchWave('WaveA-blanches', waveA, 1, new Map());
+    const resB = await runBatchWave('WaveB-noires', waveB, 1, new Map());
+
+    // Wave C (Retry 1, -50%) on all QA rejects from Wave A + Wave B (with updated neighbor stitching!)
+    const waveCItems = [...resA.retryItems, ...resB.retryItems];
+    const waveCReasons = new Map<string, string>([...resA.retryReasonMap, ...resB.retryReasonMap]);
+    const resC = await runBatchWave('WaveC-retry1', waveCItems, 2, waveCReasons);
+
+    // Wave D (Retry 2, -50%) on any stubborn tiles still failing after Wave C (3 total attempts = parity with Standard!)
+    const resD = await runBatchWave('WaveD-retry2', resC.retryItems, 3, resC.retryReasonMap);
+
+    // Stage D — Hard quarantine for anything still failing after 3 Batch attempts
+    for (const item of resD.retryItems) {
+      const key = makeMiniworldTileKey(item.spec.ix, item.spec.iy, opts.lod);
+      const reason = resD.retryReasonMap.get(key) ?? 'Échec QA après 3 tentatives Batch';
+      quarantined++;
+      qaReport.push({
+        key,
+        lod: opts.lod,
+        status: 'QUARANTINED',
+        attempts: 3,
+        zeroHp: 0,
+        bestHp: 0,
+        minQuadHp: 0,
+        bestScale: 0,
+        bestDxPx160: 0,
+        bestDyPx160: 0,
+        snapped: false,
+        visionPass: false,
+        reasons: [reason],
+        timestamp: new Date().toISOString(),
+      });
+      console.error(`[BATCH QUARANTAINE] ${key} (non publiée sur Bunny) : ${reason}`);
+    }
+
+    await fs.mkdir(path.dirname(qaReportPath), { recursive: true });
+    await fs.writeFile(qaReportPath, JSON.stringify(qaReport, null, 2) + '\n', 'utf-8');
+
+    const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    console.log('===================================================================');
+    console.log(
+      ` BATCH DAMIER (-50 %) terminé en ${totalSec} s : ${completed} dalle(s) QA PASS, ${quarantined} en QUARANTAINE, ${failed} erreur(s), ${totalBatchApiCalls} appel(s) Batch (~${(
+        totalBatchApiCalls * price.batchEur
+      ).toFixed(2)} €)`,
+    );
+    console.log(` Rapport QA         : ${qaReportPath}`);
+    console.log(` Total connu (${opts.orientation}) : ${orientSet.size} dalle(s)`);
+    console.log('===================================================================');
+    return;
+  }
 
   const worker = async (workerId: number) => {
     while (true) {
