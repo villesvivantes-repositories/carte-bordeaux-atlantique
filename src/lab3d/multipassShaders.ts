@@ -1543,6 +1543,15 @@ export function createMultipassPainterlyMaterial(
 
         vec3 litLin = mix(stdLitLin, miniLitLin, effMiniLand);
 
+        // Match LOD 0 / LOD 1 / Synth Garonne, Dordogne & Gironde Estuary lighting 1:1 with LOD 2/3 Miniworld river tone
+        // (prevents warm winter/sunset diffuse sun multiplication from turning the golden-sand river dark caramel-orange when zoomed out!)
+        if (isSiltyEstuary > 0.5 && inlandCov > 0.15) {
+          float gShadow = mix(1.0, 0.52, (1.0 - castShadow) * 0.85);
+          vec3 garonneGrade = mix(miniNightGrade, mix(miniNoonGrade, miniGoldenGrade, goldenT * 0.30), dayElev);
+          vec3 garonneMatchedLin = albLin * garonneGrade * mix(0.34, 1.04, dayElev) * gShadow;
+          litLin = mix(litLin, garonneMatchedLin, smoothstep(0.18, 0.65, inlandCov));
+        }
+
         // Subtle sunlit warm cream catchlight on sun-facing roof ridges
         float sunRidge = nEdge * smoothstep(0.42, 0.88, directLit) * (1.0 - isAnyTidal) * (1.0 - isGreen) * (1.0 - uIsMiniworld);
         litLin += sunLin * (sunRidge * mix(0.09, 0.05, zoomT));
@@ -1571,9 +1580,9 @@ export function createMultipassPainterlyMaterial(
           float waveLight = (dot(Nw, sunDirN) - dot(vec3(0.0, 1.0, 0.0), sunDirN)) * 0.45;
 
           vec3 skyRefl = mix(skyLin * 0.78, mix(skyLin, sunLin, 0.25), smoothstep(0.15, 0.75, sunDirN.y));
-          // Silty Garonne/Estuaire reflects sky more softly so its rich golden-ochre sediment stays unmistakably warm & readable!
-          float reflMul = mix(1.0, 0.42, isSiltyEstuary);
-          float glintMul = mix(1.0, 0.58, isSiltyEstuary);
+          // Silty Garonne/Estuaire reflects sky gently so its luminous golden-sand tone stays identical across LOD 0/1/2/3!
+          float reflMul = mix(1.0, 0.16, isSiltyEstuary);
+          float glintMul = mix(1.0, 0.28, isSiltyEstuary);
           vec3 waterOptics = mix(litLin * (1.0 + waveLight * 0.28), skyRefl * (0.68 + 0.32 * castShadow), fresnel * reflMul * (1.0 - shoreFoam * 0.8));
           waterOptics += sunLin * (glint * glintMul * castShadow * (1.0 - shoreFoam));
           litLin = mix(litLin, waterOptics, isWater);
