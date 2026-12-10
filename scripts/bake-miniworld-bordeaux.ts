@@ -2407,8 +2407,9 @@ function rasterizeHeightfieldIntoBuffer(params: {
             const rawB = orthoData[i00 + 2] * w00 + orthoData[i10 + 2] * w10 + orthoData[i01 + 2] * w01 + orthoData[i11 + 2] * w11;
 
             // High-contrast golden-afternoon 15:30 photographic maquette grading matching LOD 3 Gemini forests!
+            // Strict green excess guard prevents greenish-turquoise wet Atlantic sand & surf foam (luma 155..192) from being classified as grass!
             const luma = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
-            const isVegPixel = rawG - Math.max(rawR * 0.90, rawB) > 4 && luma < 192;
+            const isVegPixel = rawG - Math.max(rawR * 0.96, rawB + 4) > 5 && luma < 168;
             const isLeafFlank = isSteepCanopy && (isTreeTri || isVegPixel || (luma < 128 && rawG >= rawR * 0.84));
             const isVeg = isLeafFlank || isVegPixel;
             if (isLeafFlank) {
@@ -2455,15 +2456,15 @@ function rasterizeHeightfieldIntoBuffer(params: {
                 g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.06)));
                 b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.18)));
               } else {
-                // Roads, clearings, limestone paths & sandy dunes: warm golden-afternoon sunlight with soft filmic shoulder (zero clipped 255 white sand!)
-                const isBrightSand = luma > 188 && Math.abs(rawR - rawB) < 28;
-                const gainR = 0.50 + (isBrightSand ? 0.52 : 0.72) * lit;
-                const gainG = 0.51 + (isBrightSand ? 0.48 : 0.68) * lit;
-                const gainB = 0.54 + (isBrightSand ? 0.40 : 0.54) * lit;
-                const softClip = (v: number) => (v <= 205 ? v : 205 + ((v - 205) * 46) / ((v - 205) + 46));
-                r = Math.min(252, Math.max(0, Math.round(softClip(rawR * gainR))));
-                g = Math.min(248, Math.max(0, Math.round(softClip(rawG * gainG))));
-                b = Math.min(238, Math.max(0, Math.round(softClip(rawB * gainB))));
+                // Roads, clearings, limestone paths & sandy dunes: warm golden-afternoon sunlight with natural Aquitaine sand rolloff (zero chalk-white beaches!)
+                const isBrightSand = luma > 180 && Math.abs(rawR - rawB) < 32;
+                const gainR = 0.48 + (isBrightSand ? 0.42 : 0.72) * lit;
+                const gainG = 0.48 + (isBrightSand ? 0.39 : 0.68) * lit;
+                const gainB = 0.50 + (isBrightSand ? 0.32 : 0.54) * lit;
+                const softClip = (v: number) => (v <= 192 ? v : 192 + ((v - 192) * 38) / ((v - 192) + 38));
+                r = Math.min(230, Math.max(0, Math.round(softClip(rawR * gainR))));
+                g = Math.min(222, Math.max(0, Math.round(softClip(rawG * gainG))));
+                b = Math.min(206, Math.max(0, Math.round(softClip(rawB * gainB))));
               }
             }
           } else {

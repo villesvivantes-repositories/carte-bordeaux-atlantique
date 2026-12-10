@@ -857,21 +857,39 @@ export function createMultipassPainterlyMaterial(
                   float dryHeight = max(0.0, -effDepth);
                   float dPos = max(0.0, effDepth);
 
-                  // Wet-sand darkening & cool moisture sheen on uncovered 4K Miniworld foreshore near the waterline
-                  float wetSand = smoothstep(0.58, 0.0, dryHeight);
-                  vec3 foreshoreCol = mix(mwAlb, mwAlb * vec3(0.72, 0.75, 0.78), wetSand * 0.55);
+                  // Synthesize seamless world-continuous Aquitaine quartz foreshore sand (matches Synth tidal beaches 1:1,
+                  // eliminating any baked IGN surf/yellow-green beach tint while keeping live SHOM wet-sand darkening & oyster racks!)
+                  float bedFine = noise2(mosaicUv * 240.0 + vec2(1.4, -2.1)) * 0.6 + noise2(mosaicUv * 540.0) * 0.4;
+                  float sandMask = smoothstep(1.55, 2.95, zZh + (bedMacro - 0.5) * 0.65 + (bedMeso - 0.5) * 0.24);
+                  float upperWarmth = smoothstep(2.9, 4.25, zZh + (bedMacro - 0.5) * 0.35);
+                  vec3 paleBeachSand = mix(vec3(0.75, 0.70, 0.61), vec3(0.69, 0.64, 0.55), bedMeso);
+                  vec3 goldBankSand  = mix(vec3(0.69, 0.64, 0.54), vec3(0.63, 0.58, 0.48), bedMeso);
+                  vec3 drySand = mix(goldBankSand, paleBeachSand, upperWarmth);
+                  drySand += vec3(0.024, 0.021, 0.017) * (bedFine - 0.5);
+
+                  // Wet-sand darkening & cool taupe-sand moisture gradient near the moving waterline
+                  vec3 satWetSand  = mix(vec3(0.45, 0.41, 0.35), vec3(0.39, 0.36, 0.30), bedMeso);
+                  vec3 dampMidSand = mix(vec3(0.58, 0.53, 0.45), vec3(0.52, 0.47, 0.40), bedFine);
+                  vec3 wetSandCol  = mix(dampMidSand, satWetSand, smoothstep(0.62, 0.04, dryHeight));
+                  vec3 sandCol     = mix(drySand, wetSandCol, smoothstep(0.98, 0.02, dryHeight));
+
+                  vec3 siltLight = mix(vec3(0.56, 0.52, 0.43), vec3(0.49, 0.46, 0.38), bedMeso);
+                  vec3 siltDark  = mix(vec3(0.40, 0.39, 0.33), vec3(0.34, 0.35, 0.30), bedFine);
+                  vec3 mudCol    = mix(siltDark, siltLight, smoothstep(0.25, 0.85, bedMacro * 0.6 + bedMeso * 0.4));
+                  vec3 foreshoreCol = mix(mudCol, sandCol, sandMask);
                   if (isOyster > 0.5) {
                     vec2 oUv = vec2(mosaicUv.x * 0.94 + mosaicUv.y * 0.34, -mosaicUv.x * 0.34 + mosaicUv.y * 0.94);
                     float rackRow = smoothstep(-0.12, 0.32, sin(oUv.y * 1280.0));
-                    foreshoreCol = mix(foreshoreCol, foreshoreCol * mix(0.86, 1.06, rackRow), smoothstep(0.20, 1.10, uZoom) * 0.42);
+                    vec3 parkCol = mix(vec3(0.33, 0.35, 0.31), vec3(0.42, 0.43, 0.38), bedFine);
+                    foreshoreCol = mix(foreshoreCol, parkCol * mix(0.84, 1.06, rackRow), smoothstep(0.18, 1.10, uZoom) * 0.72 + 0.20);
                   }
 
-                  // Physical SHOM water gradient matching Synth 3D ocean & Bassin d'Arcachon 1:1
-                  vec3 shallowWaterCol = vec3(0.40, 0.67, 0.67);
-                  vec3 midWaterCol     = vec3(0.19, 0.49, 0.61);
-                  vec3 deepWaterCol    = vec3(0.09, 0.25, 0.44);
-                  vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.18, 1.55, dPos));
-                  waterBody = mix(waterBody, deepWaterCol, smoothstep(1.45, 3.85, dPos));
+                  // Physical SHOM water gradient calibrated to match Synth Atlantic slate-navy & turquoise shallows 1:1
+                  vec3 shallowWaterCol = vec3(0.32, 0.55, 0.58);
+                  vec3 midWaterCol     = vec3(0.19, 0.43, 0.50);
+                  vec3 deepWaterCol    = vec3(0.13, 0.25, 0.38);
+                  vec3 waterBody = mix(shallowWaterCol, midWaterCol, smoothstep(0.16, 1.35, dPos));
+                  waterBody = mix(waterBody, deepWaterCol, smoothstep(1.25, 3.20, dPos));
                   waterBody *= 0.96 + 0.08 * bedMacro;
 
                   // 8-step physical LiDAR cast shadow from piers, cabins & shoreline pines onto the tidal water
@@ -923,6 +941,30 @@ export function createMultipassPainterlyMaterial(
                   mwAlb = mix(mwAlb, tidalCol, edgeSoft * (1.0 - isPureWhiteBoat * 0.85));
                 }
               }
+            }
+          }
+
+          // Calm overexposed snowy-white IGN beach/dune sand & neutralize any yellow-green surf-sand fringe above +4.6m ZH
+          // (strictly targets bright sand luma > 0.72; leaves water, boats, pine forests & Bordeaux stone facades untouched!)
+          if (mwTrulyWater < 0.5) {
+            float mwLuma = dot(mwAlb, vec3(0.299, 0.587, 0.114));
+            if (mwLuma > 0.66) {
+              float mwSat = max(max(mwAlb.r, mwAlb.g), mwAlb.b) - min(min(mwAlb.r, mwAlb.g), mwAlb.b);
+              // 1. Neutralize bright yellow-lime coastal surf/sand artifacts (e.g., rgb(216,248,135) or rgb(242,253,197) above +4.6m ZH)
+              float yellowSandArtifact = smoothstep(0.65, 0.78, mwLuma) *
+                                         smoothstep(0.65, 0.78, mwAlb.r) *
+                                         smoothstep(0.92, 1.00, mwAlb.g / max(0.001, mwAlb.r)) *
+                                         smoothstep(0.08, 0.22, mwAlb.g - mwAlb.b);
+              if (yellowSandArtifact > 0.01) {
+                vec3 naturalBeachTone = vec3(0.73, 0.68, 0.59) * (0.76 + 0.28 * mwLuma);
+                mwAlb = mix(mwAlb, naturalBeachTone, yellowSandArtifact * 0.92);
+                mwLuma = dot(mwAlb, vec3(0.299, 0.587, 0.114));
+                mwSat = max(max(mwAlb.r, mwAlb.g), mwAlb.b) - min(min(mwAlb.r, mwAlb.g), mwAlb.b);
+              }
+              // 2. Pull blown-out midday chalk-white beach & coastal dune highlights (#F4F3EE) smoothly down
+              //    to authentic warm sunlit Aquitaine quartz sand (#D2C5AE) while keeping full sculpted dune shadows
+              float brightSandMask = smoothstep(0.74, 0.92, mwLuma) * (1.0 - smoothstep(0.12, 0.28, mwSat));
+              mwAlb *= mix(vec3(1.0), vec3(0.79, 0.75, 0.67), brightSandMask);
             }
           }
 
@@ -1097,34 +1139,34 @@ export function createMultipassPainterlyMaterial(
           // Smooth sand vs estuarine silt/mudflat transition (wide organic transition -> zero hard brown blocks!)
           float sandMask = smoothstep(1.55, 2.95, zSmooth + (bedMacro - 0.5) * 0.65 + (bedMeso - 0.5) * 0.24);
 
-          // 2a. RICH AQUITAINE BEACH & SANDBANK PALETTE (matches crisp pale upper beach & deepens gracefully to wet foreshore)
+          // 2a. NATURAL AQUITAINE QUARTZ BEACH & SANDBANK PALETTE (warm champagne-beige dry sand -> satin taupe wet foreshore, zero canary yellow!)
           float upperWarmth = smoothstep(2.9, 4.25, zSmooth + (bedMacro - 0.5) * 0.35);
-          vec3 paleBeachSand = mix(vec3(0.90, 0.85, 0.72), vec3(0.84, 0.77, 0.62), bedMeso);
-          vec3 goldBankSand  = mix(vec3(0.84, 0.76, 0.59), vec3(0.77, 0.68, 0.51), bedMeso);
+          vec3 paleBeachSand = mix(vec3(0.79, 0.75, 0.67), vec3(0.74, 0.69, 0.60), bedMeso);
+          vec3 goldBankSand  = mix(vec3(0.73, 0.68, 0.59), vec3(0.67, 0.62, 0.53), bedMeso);
           vec3 drySand = mix(goldBankSand, paleBeachSand, upperWarmth);
           // Wind-blown sand undulations & fine quartz/shell micro-grain at close zoom
-          drySand += vec3(0.032, 0.028, 0.020) * (bedFine - 0.5) * (0.55 + 0.45 * detailVis);
-          drySand += vec3(0.048, 0.044, 0.036) * microGrain * ultraVis;
-          // Sun-catching sand-ripple highlights & warm ochre troughs
-          drySand *= 1.0 + (sandRipple - 0.5) * 0.065 * detailVis + (rippleFine - 0.5) * 0.028 * ultraVis;
+          drySand += vec3(0.028, 0.025, 0.020) * (bedFine - 0.5) * (0.55 + 0.45 * detailVis);
+          drySand += vec3(0.042, 0.039, 0.033) * microGrain * ultraVis;
+          // Sun-catching sand-ripple highlights & gentle warm troughs
+          drySand *= 1.0 + (sandRipple - 0.5) * 0.060 * detailVis + (rippleFine - 0.5) * 0.025 * ultraVis;
 
           // Subtle organic high-tide wrack line (laisse de haute mer: dried zostera & shell strandline around +3.85..+4.18 m ZH)
           float wrackBand = smoothstep(3.75, 3.96, zSmooth + (bedMeso - 0.5) * 0.14) *
                             (1.0 - smoothstep(4.02, 4.26, zSmooth + (bedMeso - 0.5) * 0.14));
           float wrackTufts = smoothstep(0.54, 0.82, noise2(rCoord * vec2(190.0, 520.0) + bedFine * 2.5));
-          drySand = mix(drySand, vec3(0.56, 0.50, 0.39), wrackBand * wrackTufts * (0.28 + 0.38 * detailVis));
+          drySand = mix(drySand, vec3(0.50, 0.46, 0.38), wrackBand * wrackTufts * (0.28 + 0.38 * detailVis));
 
-          // Saturated wet-sand & damp mid-foreshore tones (rich amber-bronze -> satin ochre -> dry gold)
-          vec3 satWetSand  = mix(vec3(0.54, 0.46, 0.34), vec3(0.47, 0.40, 0.30), bedMeso);
-          vec3 dampMidSand = mix(vec3(0.71, 0.63, 0.48), vec3(0.64, 0.55, 0.41), bedFine);
+          // Saturated wet-sand & damp mid-foreshore tones (authentic cool taupe-brown -> satin damp beige -> pale champagne quartz)
+          vec3 satWetSand  = mix(vec3(0.46, 0.42, 0.36), vec3(0.40, 0.37, 0.31), bedMeso);
+          vec3 dampMidSand = mix(vec3(0.60, 0.55, 0.47), vec3(0.54, 0.49, 0.42), bedFine);
           // Fine parallel tide-recession swash ridges along the damp slope
           float swashBands = smoothstep(0.72, 0.94, sin(dryHeight * 34.0 + bedMeso * 5.2) * 0.5 + 0.5) *
                              smoothstep(0.65, 0.08, dryHeight) * detailVis;
-          vec3 wetSand = mix(dampMidSand, satWetSand, smoothstep(0.58, 0.04, dryHeight));
+          vec3 wetSand = mix(dampMidSand, satWetSand, smoothstep(0.62, 0.04, dryHeight));
           wetSand = mix(wetSand, satWetSand * 0.88, swashBands * 0.35);
-          wetSand += vec3(0.035, 0.030, 0.024) * microGrain * ultraVis;
+          wetSand += vec3(0.032, 0.028, 0.024) * microGrain * ultraVis;
 
-          float wetBlend = smoothstep(0.85, 0.02, dryHeight);
+          float wetBlend = smoothstep(0.95, 0.02, dryHeight);
           vec3 sandCol = mix(drySand, wetSand, wetBlend);
 
           // 2b. FINE ESTUARINE MUDFLATS (SLIKKE / VASIÈRES), DENDRITIC RUNNELS & FIBROUS EELGRASS (ZOSTÈRES)
@@ -1446,9 +1488,19 @@ export function createMultipassPainterlyMaterial(
         float hemiUp = clamp(Nlit.y * 0.5 + 0.5, 0.0, 1.0);
         vec3 warmAmbBounce = mix(shadowLin * 0.96, vec3(0.46, 0.44, 0.38), 0.24 * dayElev);
         vec3 hemiAmb = mix(warmAmbBounce, skyLin * 1.04, hemiUp) * (uAmbientPower * 0.92 * aoVal);
-        vec3 sunContrib = sunLin * (directLit * uSunPower * (isLigneClaire ? 1.56 : 1.66));
+        // Temper the boosted winter-sun diffuse lift & golden cast on uncovered coastal foreshore & bright dry beach sand
+        // so both dry dunes and low-tide sandbanks stay natural Aquitaine champagne-taupe (never snow-white or neon yellow!)
+        float dryBrightSand = (1.0 - isAnyTidal) * (1.0 - isFoliage) *
+                              smoothstep(0.72, 0.90, albLuma) * (1.0 - smoothstep(0.10, 0.22, albSat));
+        float sandCalmMask = clamp(max(isUncoveredWet, dryBrightSand * 0.85), 0.0, 1.0);
+        vec3 foreshoreSunLin = mix(sunLin, vec3(dot(sunLin, vec3(0.299, 0.587, 0.114))), sandCalmMask * 0.45);
+        float coastalSunScale = mix(1.0, 0.70, sandCalmMask);
+        vec3 sunContrib = foreshoreSunLin * (directLit * uSunPower * (isLigneClaire ? 1.56 : 1.66) * coastalSunScale);
 
         vec3 stdLitLin = albLin * (hemiAmb + sunContrib);
+        if (dryBrightSand > 0.01 && uIsMiniworld < 0.5) {
+          stdLitLin *= mix(vec3(1.0), vec3(0.84, 0.80, 0.72), dryBrightSand * 0.72);
+        }
 
         // Miniworld-matched golden-afternoon foliage sculpture on 3D tree crowns & forests (0 EUR!)
         // Matches the exact rich olive-emerald sunlit tops & deep dark forest shadow pockets of LOD 3 Bordeaux trees!
@@ -1551,8 +1603,8 @@ export function createMultipassPainterlyMaterial(
 
           if (regionalT > 0.02) {
             float regLuma = dot(finalCol, vec3(0.299, 0.587, 0.114));
-            finalCol = mix(vec3(regLuma), finalCol, 1.0 + regionalT * 0.10);
-            finalCol = mix(finalCol, pow(max(finalCol, vec3(0.0)), vec3(0.94)), regionalT * 0.45);
+            finalCol = mix(vec3(regLuma), finalCol, 1.0 + regionalT * 0.10 * (1.0 - isAnyTidal));
+            finalCol = mix(finalCol, pow(max(finalCol, vec3(0.0)), vec3(0.94)), regionalT * 0.45 * (1.0 - isAnyTidal * 0.75));
           }
 
           if (uDaMode < 0.5) {
@@ -1562,7 +1614,7 @@ export function createMultipassPainterlyMaterial(
             finalCol = mix(finalCol, inkCol, crispEdge * gouacheEdgeWeight * effOutline);
           } else if (uDaMode < 1.5) {
             float cl = dot(finalCol, vec3(0.299, 0.587, 0.114));
-            finalCol = mix(vec3(cl), finalCol, 1.06);
+            finalCol = mix(vec3(cl), finalCol, 1.0 + 0.06 * (1.0 - isAnyTidal));
             finalCol *= 1.0 + (screenPaper - 0.5) * mix(0.018, 0.009, zoomT);
             float baseInkW = uPackVersion >= 1.5 ? mix(0.42, 0.46, zoomT) : mix(0.18, 0.22, zoomT);
             float silInkW = mix(0.28, 0.16, zoomT);
