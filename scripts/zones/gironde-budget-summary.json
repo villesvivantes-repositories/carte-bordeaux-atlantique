@@ -1,12 +1,13 @@
 {
-  "generatedAt": "2026-12-09T20:27:42.453Z",
+  "generatedAt": "2026-12-10T06:04:39.276Z",
   "existingBunnySE": {
     "lod3": 449,
-    "lod2": 708
+    "lod2Ai": 146,
+    "lod2PhotoLidar": 1800
   },
   "pricing": {
-    "std4kEur": 0.075,
-    "batch4kEur": 0.038,
+    "std4kEur": 0.105,
+    "batch4kEur": 0.053,
     "qaRetryFactor": 1.14
   },
   "scenarios": [
@@ -19,25 +20,25 @@
         "lod2PeriurbanMinPct": 2.5
       },
       "counts": {
-        "lod3Total": 3264,
+        "lod3Total": 5426,
         "lod3AlreadyDone": 449,
-        "lod3Remaining": 2815,
-        "lod2PeriTotal": 3546,
+        "lod3Remaining": 4977,
+        "lod2PeriTotal": 4540,
         "lod2PeriAlreadyDone": 4,
-        "lod2PeriRemaining": 3542,
-        "lod2NatureTotal": 19704,
-        "waterSkippedL2": 6581,
-        "totalAiTilesRemaining": 6357
+        "lod2PeriRemaining": 4536,
+        "lod2NatureTotal": 16738,
+        "waterSkippedL2": 6694,
+        "totalAiTilesRemaining": 9513
       },
       "eur": {
-        "lod3BatchBase": 106.97,
-        "lod3BatchWithQa": 121.95,
-        "lod2BatchBase": 134.6,
-        "lod2BatchWithQa": 153.44,
-        "totalBatchBase": 241.57,
-        "totalBatchWithQa": 275.39,
-        "totalStdWithQa": 543.52,
-        "savingsVsStd": 268.14
+        "lod3BatchBase": 263.78,
+        "lod3BatchWithQa": 300.71,
+        "lod2BatchBase": 240.41,
+        "lod2BatchWithQa": 274.07,
+        "totalBatchBase": 504.19,
+        "totalBatchWithQa": 574.78,
+        "totalStdWithQa": 1138.71,
+        "savingsVsStd": 563.93
       }
     },
     {
@@ -49,25 +50,25 @@
         "lod2PeriurbanMinPct": 1.5
       },
       "counts": {
-        "lod3Total": 6262,
+        "lod3Total": 8299,
         "lod3AlreadyDone": 449,
-        "lod3Remaining": 5813,
-        "lod2PeriTotal": 4065,
+        "lod3Remaining": 7850,
+        "lod2PeriTotal": 5046,
         "lod2PeriAlreadyDone": 1,
-        "lod2PeriRemaining": 4064,
-        "lod2NatureTotal": 18357,
-        "waterSkippedL2": 6581,
-        "totalAiTilesRemaining": 9877
+        "lod2PeriRemaining": 5045,
+        "lod2NatureTotal": 15436,
+        "waterSkippedL2": 6694,
+        "totalAiTilesRemaining": 12895
       },
       "eur": {
-        "lod3BatchBase": 220.89,
-        "lod3BatchWithQa": 251.82,
-        "lod2BatchBase": 154.43,
-        "lod2BatchWithQa": 176.05,
-        "totalBatchBase": 375.33,
-        "totalBatchWithQa": 427.87,
-        "totalStdWithQa": 844.48,
-        "savingsVsStd": 416.61
+        "lod3BatchBase": 416.05,
+        "lod3BatchWithQa": 474.3,
+        "lod2BatchBase": 267.38,
+        "lod2BatchWithQa": 304.82,
+        "totalBatchBase": 683.43,
+        "totalBatchWithQa": 779.12,
+        "totalStdWithQa": 1543.53,
+        "savingsVsStd": 764.42
       }
     },
     {
@@ -79,25 +80,25 @@
         "lod2PeriurbanMinPct": 0.75
       },
       "counts": {
-        "lod3Total": 9394,
+        "lod3Total": 11350,
         "lod3AlreadyDone": 449,
-        "lod3Remaining": 8945,
-        "lod2PeriTotal": 4978,
-        "lod2PeriAlreadyDone": 147,
-        "lod2PeriRemaining": 4831,
-        "lod2NatureTotal": 16539,
-        "waterSkippedL2": 6581,
-        "totalAiTilesRemaining": 13776
+        "lod3Remaining": 10901,
+        "lod2PeriTotal": 5930,
+        "lod2PeriAlreadyDone": 0,
+        "lod2PeriRemaining": 5930,
+        "lod2NatureTotal": 13937,
+        "waterSkippedL2": 6694,
+        "totalAiTilesRemaining": 16831
       },
       "eur": {
-        "lod3BatchBase": 339.91,
-        "lod3BatchWithQa": 387.5,
-        "lod2BatchBase": 183.58,
-        "lod2BatchWithQa": 209.28,
-        "totalBatchBase": 523.49,
-        "totalBatchWithQa": 596.78,
-        "totalStdWithQa": 1177.85,
-        "savingsVsStd": 581.07
+        "lod3BatchBase": 577.75,
+        "lod3BatchWithQa": 658.64,
+        "lod2BatchBase": 314.29,
+        "lod2BatchWithQa": 358.29,
+        "totalBatchBase": 892.04,
+        "totalBatchWithQa": 1016.93,
+        "totalStdWithQa": 2014.67,
+        "savingsVsStd": 997.74
       }
     }
   ]

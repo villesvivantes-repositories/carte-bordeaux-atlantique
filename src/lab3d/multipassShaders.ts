@@ -63,6 +63,14 @@ export interface MultipassShaderUniforms {
   uIsMiniworld: { value: number };
   /** 1.0 when real uHeightAoMap/uNormalMap G-buffers are bound; 0.0 for zero-G-buffer fast Miniworld mode (analytical diamond clip) */
   uHasGbuffer: { value: number };
+  /** Dual-resolution real public street-lighting lightmaps (R=amber lamps, G=architectural highlights/bridges, B=residential windows) */
+  uNightLightMap: { value: THREE.Texture };
+  uNightLightHdMap: { value: THREE.Texture };
+  uHasNightLights: { value: number };
+  /** 0.0 during full daylight -> smoothly ramps to 1.0 at dusk/night */
+  uNightFactor: { value: number };
+  /** 1.0 evening (18h-23h30) -> smoothly dims to 0.45 late night (00h30-05h00) */
+  uLateNightDim: { value: number };
 }
 
 let dummyBlackTex: THREE.DataTexture | null = null;
@@ -129,6 +137,11 @@ export function createMultipassPainterlyMaterial(
     uOrientAz: { value: (45 * Math.PI) / 180 },
     uIsMiniworld: { value: 0.0 },
     uHasGbuffer: { value: 1.0 },
+    uNightLightMap: { value: getDummyBlackTexture() },
+    uNightLightHdMap: { value: getDummyBlackTexture() },
+    uHasNightLights: { value: 0.0 },
+    uNightFactor: { value: 0.0 },
+    uLateNightDim: { value: 1.0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -202,6 +215,11 @@ export function createMultipassPainterlyMaterial(
       uniform float uOrientAz;
       uniform float uIsMiniworld;
       uniform float uHasGbuffer;
+      uniform sampler2D uNightLightMap;
+      uniform sampler2D uNightLightHdMap;
+      uniform float uHasNightLights;
+      uniform float uNightFactor;
+      uniform float uLateNightDim;
 
       varying vec2 vScreenUv;
 
@@ -581,6 +599,104 @@ export function createMultipassPainterlyMaterial(
         return clamp(outCol, 0.0, 1.0);
       }
 
+      vec2 computeWorldLambert93(vec2 mUv, float hVal) {
+        float isPlanF = step(0.5, uIsPlan);
+        float sinIsoB = mix(0.57735027, 1.0, isPlanF);
+        float cosIsoB = mix(0.81649658, 0.0, isPlanF);
+        float scalePerM = mix(0.95 / (512.0 * 1.41421356), 0.94 / 512.0, isPlanF);
+        float panUB = mUv.x - 0.5;
+        float panVB = (mUv.y - 0.5) - hVal * (68.0 * 1.35) * cosIsoB * scalePerM;
+        float rDistB = panUB / scalePerM;
+        float fDistB = panVB / (sinIsoB * scalePerM);
+        float cAz = cos(uOrientAz);
+        float sAz = sin(uOrientAz);
+        float rxB = mix(cAz, 1.0, isPlanF);
+        float rzB = mix(-sAz, 0.0, isPlanF);
+        float fxB = mix(-sAz, 0.0, isPlanF);
+        float fzB = mix(-cAz, -1.0, isPlanF);
+        float wxB = rDistB * rxB + fDistB * fxB;
+        float wzB = rDistB * rzB + fDistB * fzB;
+        return vec2(393216.0 + wxB, 6430720.0 - wzB);
+      }
+
+      vec3 sampleDualNightLights(vec2 worldEN) {
+        vec2 gUv = vec2((worldEN.x - 352256.0) / 81920.0, (worldEN.y - 6381568.0) / 98304.0);
+        if (gUv.x < 0.0 || gUv.x > 1.0 || gUv.y < 0.0 || gUv.y > 1.0) return vec3(0.0);
+        vec3 gCol = texture2D(uNightLightMap, gUv).rgb;
+        // Crossfade smoothly into 4096x4096 HD Bordeaux Métropole lightmap (92 536 real lamps + IGN BD TOPO streets)
+        vec2 mUv = vec2((worldEN.x - 400000.0) / 26000.0, (worldEN.y - 6410000.0) / 26000.0);
+        if (mUv.x > 0.0 && mUv.x < 1.0 && mUv.y > 0.0 && mUv.y < 1.0) {
+          float edgeX = smoothstep(0.0, 0.025, mUv.x) * (1.0 - smoothstep(0.975, 1.0, mUv.x));
+          float edgeY = smoothstep(0.0, 0.025, mUv.y) * (1.0 - smoothstep(0.975, 1.0, mUv.y));
+          float mBlend = edgeX * edgeY;
+          vec3 mCol = texture2D(uNightLightHdMap, mUv).rgb;
+          return mix(gCol, mCol, mBlend);
+        }
+        return gCol;
+      }
+
+      vec3 evalNightPublicLighting(
+        vec2 mUv,
+        vec3 albLin,
+        float hVal,
+        float isWaterSurface,
+        float isTreeSurface
+      ) {
+        if (uHasNightLights < 0.5 || uNightFactor < 0.004) return vec3(0.0);
+        vec2 worldEN = computeWorldLambert93(mUv, hVal);
+        vec3 nl = sampleDualNightLights(worldEN);
+
+        // Silky shimmering warm golden waterfront & bridge reflections on Garonne & Bassin d'Arcachon water at night
+        if (isWaterSurface > 0.5) {
+          float nearDist = mix(120.0, 22.0, smoothstep(0.05, 0.60, uZoom));
+          float farDist = nearDist * 2.1;
+          vec3 shoreNear =
+            (sampleDualNightLights(worldEN + vec2(nearDist, 0.0)) +
+             sampleDualNightLights(worldEN + vec2(-nearDist, 0.0)) +
+             sampleDualNightLights(worldEN + vec2(0.0, nearDist)) +
+             sampleDualNightLights(worldEN + vec2(0.0, -nearDist))) * 0.25;
+          vec3 shoreFar =
+            (sampleDualNightLights(worldEN + vec2(farDist, 0.0)) +
+             sampleDualNightLights(worldEN + vec2(-farDist, 0.0)) +
+             sampleDualNightLights(worldEN + vec2(0.0, farDist)) +
+             sampleDualNightLights(worldEN + vec2(0.0, -farDist))) * 0.25;
+          vec3 shoreGlow = shoreNear * 0.72 + shoreFar * 0.28;
+          float ripple = 0.65 + 0.35 * noise2(worldEN * 0.18 + vec2(uTime * 0.35, -uTime * 0.55));
+          vec3 reflCol = vec3(1.00, 0.52, 0.16) * shoreGlow.r * 0.16 + vec3(1.00, 0.78, 0.42) * shoreGlow.g * 0.24;
+          // Crisp bridge lights crossing the river (high G monument/bridge channel directly on bridge span)
+          float isBridgeSpan = smoothstep(0.32, 0.62, nl.g);
+          vec3 bridgeCol = (vec3(1.00, 0.62, 0.22) * nl.r * 0.45 + vec3(1.00, 0.86, 0.54) * nl.g * 0.85) * isBridgeSpan;
+          return (reflCol * ripple + bridgeCol) * uNightFactor;
+        }
+
+        float closeZoomT = smoothstep(0.05, 0.65, uZoom);
+        // Relief-aware street lighting (note: 15 m Bordeaux building roof = hVal ~0.10):
+        // lamps bathe streets, plazas & lower facades in warm amber while rooftops stay deep moonlit midnight-slate!
+        float roofAtten = mix(1.0, 1.0 - smoothstep(0.032, 0.125, hVal) * 0.86, closeZoomT);
+        float treeAtten = 1.0 - isTreeSurface * mix(0.45, 0.86, closeZoomT);
+
+        // 1. Warm amber-gold public street lighting (2850K sodium/LED)
+        float streetDim = mix(0.76, 1.0, uLateNightDim);
+        float rPow = pow(nl.r, mix(1.05, 1.25, closeZoomT)) * roofAtten * treeAtten * streetDim;
+        vec3 streetHue = vec3(1.00, 0.48, 0.13);
+        vec3 streetBounce = albLin * streetHue * (rPow * mix(1.65, 2.35, closeZoomT));
+        vec3 streetCore = streetHue * (pow(nl.r, 1.75) * roofAtten * treeAtten * streetDim * mix(0.38, 0.20, closeZoomT));
+
+        // 2. Architectural highlights & monuments (Bordeaux ILL: Place de la Bourse, quays, bridges, dense centers — 3600K warm white-gold)
+        float gPow = pow(nl.g, 1.15) * (1.0 - isTreeSurface * 0.55);
+        vec3 monumentHue = vec3(1.00, 0.78, 0.42);
+        vec3 monumentGlow = albLin * monumentHue * (gPow * 1.95) + monumentHue * (pow(nl.g, 1.60) * mix(0.44, 0.26, closeZoomT));
+
+        // 3. Residential warm apartment window glow (dims smoothly after midnight)
+        float isRaisedBldg = smoothstep(0.024, 0.075, hVal) * (1.0 - isTreeSurface);
+        float winSparkle = smoothstep(0.54, 0.92, hash21(floor(worldEN * 0.18)));
+        float winMask = mix(0.32, 0.06 + 0.82 * isRaisedBldg * winSparkle, closeZoomT);
+        vec3 winHue = vec3(1.00, 0.66, 0.26);
+        vec3 windowGlow = (albLin * 0.45 + vec3(0.11, 0.06, 0.02)) * winHue * (nl.b * winMask * uLateNightDim * mix(0.26, 0.44, closeZoomT));
+
+        return (streetBounce + streetCore + monumentGlow + windowGlow) * uNightFactor;
+      }
+
       void main() {
         // Aspect-preserving pan & zoom mapping into [0..1] G-Buffer UV
         vec2 centered = (vScreenUv - 0.5);
@@ -874,16 +990,30 @@ export function createMultipassPainterlyMaterial(
             }
           }
 
-          vec3 sunDirN = normalize(uSunDir);
-          float dayElev = smoothstep(-0.04, 0.32, sunDirN.y);
-          float goldenT = smoothstep(0.02, 0.18, sunDirN.y) * (1.0 - smoothstep(0.20, 0.48, sunDirN.y));
+          // True solar day/twilight/night factor (note: uSunDir.y is soft-floored at 4.2° for shadows, so uNightFactor drives true midnight darkening!)
+          float miniDay = clamp(1.0 - uNightFactor, 0.0, 1.0);
+          float goldenT = smoothstep(0.06, 0.52, miniDay) * (1.0 - smoothstep(0.52, 0.96, miniDay));
           vec3 miniGrade = mix(
-            vec3(0.18, 0.24, 0.38),
-            mix(vec3(1.00, 1.00, 1.00), vec3(1.12, 0.92, 0.76), goldenT * 0.65),
-            dayElev
+            vec3(0.08, 0.13, 0.24),
+            mix(vec3(1.00, 1.00, 1.00), vec3(1.12, 0.90, 0.72), goldenT * 0.58),
+            miniDay
           );
-          float miniExposure = mix(0.36, 1.04, dayElev);
-          vec3 mwLin = srgbToLinear(mwAlb) * miniGrade * miniExposure;
+          float miniExposure = mix(0.15, 1.04, miniDay);
+          vec3 mwAlbLin = srgbToLinear(mwAlb);
+          // Desaturate bright daytime green forests smoothly into cool moonlit slate-blue at deep night so Lot 2 forests blend seamlessly with Synth!
+          float mwLumaLin = dot(mwAlbLin, vec3(0.299, 0.587, 0.114));
+          vec3 mwBaseNightLin = mix(mwAlbLin, mix(mwAlbLin, vec3(mwLumaLin), 0.55), uNightFactor);
+          vec3 mwLin = mwBaseNightLin * miniGrade * miniExposure;
+          if (uHasNightLights > 0.5 && uNightFactor > 0.004) {
+            float mwBUnb = (uHasGbuffer > 0.5)
+              ? (mwHao.g < 0.96 ? (mwHao.b / max(0.32, mwHao.g)) : mwHao.b) * 255.0
+              : 0.0;
+            float mwIsWater = (uHasGbuffer > 0.5 && mwHeight <= 0.16 && ((mwBUnb >= 6.5 && mwBUnb <= 16.5) || (mwBUnb >= 19.5 && mwBUnb <= 114.5))) ? 1.0 : 0.0;
+            float mwIsTree = (uHasGbuffer > 0.5 && mwBUnb >= 180.0)
+              ? 1.0
+              : smoothstep(0.03, 0.12, mwAlb.g - max(mwAlb.r * 0.92, mwAlb.b));
+            mwLin += evalNightPublicLighting(mosaicUv, mwAlbLin, mwHeight, mwIsWater, mwIsTree);
+          }
           vec3 mwCol = linearToSrgb(toneMapEditorial(mwLin * 1.10));
 
           if (uMistDensity > 0.005) {
@@ -1298,25 +1428,8 @@ export function createMultipassPainterlyMaterial(
         float burnEdgeLine = 0.0;
         if (uScenarioMode > 0.5 && uScenarioMode < 1.5 && uHasBurnMask > 0.5) {
           // Exact inverse of worldOffsetToPanUv + ISO height parallax removal -> ground Lambert-93 (E, N)
-          float isPlanF = step(0.5, uIsPlan);
-          float sinIsoB = mix(0.57735027, 1.0, isPlanF);
-          float cosIsoB = mix(0.81649658, 0.0, isPlanF);
-          float scalePerM = mix(0.95 / (512.0 * 1.41421356), 0.94 / 512.0, isPlanF);
-          float panUB = mosaicUv.x - 0.5;
-          float panVB = (mosaicUv.y - 0.5) - heightVal * (68.0 * 1.35) * cosIsoB * scalePerM;
-          float rDistB = panUB / scalePerM;
-          float fDistB = panVB / (sinIsoB * scalePerM);
-          float cAz = cos(uOrientAz);
-          float sAz = sin(uOrientAz);
-          float rxB = mix(cAz, 1.0, isPlanF);
-          float rzB = mix(-sAz, 0.0, isPlanF);
-          float fxB = mix(-sAz, 0.0, isPlanF);
-          float fzB = mix(-cAz, -1.0, isPlanF);
-          float wxB = rDistB * rxB + fDistB * fxB;
-          float wzB = rDistB * rzB + fDistB * fzB;
-          float eastingM = 393216.0 + wxB;
-          float northingM = 6430720.0 - wzB;
-          vec2 burnUv = vec2((eastingM - 352256.0) / 81920.0, (northingM - 6381568.0) / 98304.0);
+          vec2 worldBurnEN = computeWorldLambert93(mosaicUv, heightVal);
+          vec2 burnUv = vec2((worldBurnEN.x - 352256.0) / 81920.0, (worldBurnEN.y - 6381568.0) / 98304.0);
 
           if (burnUv.x >= 0.0 && burnUv.x <= 1.0 && burnUv.y >= 0.0 && burnUv.y <= 1.0) {
             vec2 bSamp = texture2D(uBurnMask, burnUv).rg;
@@ -1500,6 +1613,15 @@ export function createMultipassPainterlyMaterial(
           vec3 wetSkyRefl = mix(skyLin * 0.82, mix(skyLin, sunLin, 0.22), smoothstep(0.15, 0.75, sunDirN.y));
           litLin = mix(litLin, mix(litLin, wetSkyRefl, wetFresnel), wetFactor * isUncoveredWet * (0.55 + 0.45 * puddleMask));
           litLin += sunLin * wetSpec * castShadow * wetFactor * isUncoveredWet;
+        }
+
+        // Real-time public street lighting & warm urban night glow (Bordeaux Métropole Open Data + IGN BD TOPO Gironde)
+        if (uHasNightLights > 0.5 && uNightFactor > 0.004) {
+          // Deepen moonlit unlit ground/forests cleanly into rich midnight blue so glowing streets & towns pop cinematically!
+          float synthLuma = dot(litLin, vec3(0.299, 0.587, 0.114));
+          vec3 moonSynth = mix(litLin, vec3(synthLuma) * vec3(0.55, 0.72, 1.10), uNightFactor * 0.45);
+          litLin = mix(litLin, moonSynth * 0.42, uNightFactor * (1.0 - uIsMiniworld));
+          litLin += evalNightPublicLighting(mosaicUv, albLin, heightVal, isWater, isFoliage);
         }
 
         // Balanced editorial tone-mapping back to sRGB

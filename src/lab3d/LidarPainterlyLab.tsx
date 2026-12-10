@@ -758,6 +758,26 @@ function computeSunUniforms(
   };
 }
 
+function computeNightLightingFactors(elevationDeg: number, targetHour: number): {
+  nightFactor: number;
+  lateNightDim: number;
+} {
+  // Smooth twilight activation: street lamps fade in gracefully as sun drops from +4° to -5.5°
+  const nightFactor = 1 - smoothstep(-5.5, 4.0, elevationDeg);
+  const h = ((targetHour % 24) + 24) % 24;
+  let lateNightDim = 1.0;
+  if (h >= 23.5) {
+    lateNightDim = 1.0 - smoothstep(23.5, 24.0, h) * 0.28;
+  } else if (h < 1.0) {
+    lateNightDim = 0.72 - smoothstep(0.0, 1.0, h) * 0.28;
+  } else if (h < 5.5) {
+    lateNightDim = 0.44;
+  } else if (h < 7.0) {
+    lateNightDim = 0.44 + smoothstep(5.5, 7.0, h) * 0.34;
+  }
+  return { nightFactor, lateNightDim };
+}
+
 function formatHourLabel(hour: number): string {
   const wrapped = ((hour % 24) + 24) % 24;
   const h = Math.floor(wrapped);
@@ -915,7 +935,16 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const daMode: PainterlyDaMode = 'ligne-claire';
   const [scenario, setScenario] = useState<LabScenarioMode>('actuel');
   const [solarDate, setSolarDate] = useState<string>(() => getFrenchNow().dateStr);
-  const [hour, setHour] = useState<number>(15.5);
+  const [hour, setHour] = useState<number>(() => {
+    if (typeof window !== 'undefined') {
+      const hRaw = new URLSearchParams(window.location.search).get('h');
+      if (hRaw !== null) {
+        const hv = Number(hRaw);
+        if (Number.isFinite(hv) && hv >= 0 && hv <= 24) return hv;
+      }
+    }
+    return 15.5;
+  });
   const [liveNowMode, setLiveNowMode] = useState<boolean>(false);
   const [playingSun, setPlayingSun] = useState<boolean>(false);
   const [mistDensity, setMistDensity] = useState<number>(0.08);
@@ -1009,6 +1038,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const tiltSceneRef = useRef<THREE.Scene | null>(null);
   const tiltUniformsRef = useRef<TiltShiftUniforms | null>(null);
   const burnMaskTexRef = useRef<THREE.CanvasTexture | null>(null);
+  const nightLightTexRef = useRef<THREE.Texture | null>(null);
+  const nightLightHdTexRef = useRef<THREE.Texture | null>(null);
+  const nightFactorRef = useRef<number>(0);
+  const lateNightDimRef = useRef<number>(1);
   const blockDiagramRef = useRef<BlockDiagramController | null>(null);
   const blockProfileTileCountRef = useRef<number>(-1);
 
@@ -1509,6 +1542,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         uniforms.uBurnMask.value = burnMaskTexRef.current;
         uniforms.uHasBurnMask.value = 1.0;
       }
+      if (nightLightTexRef.current && nightLightHdTexRef.current) {
+        uniforms.uNightLightMap.value = nightLightTexRef.current;
+        uniforms.uNightLightHdMap.value = nightLightHdTexRef.current;
+        uniforms.uHasNightLights.value = 1.0;
+      }
+      uniforms.uNightFactor.value = nightFactorRef.current;
+      uniforms.uLateNightDim.value = lateNightDimRef.current;
 
       const mesh = new THREE.Mesh(quadGeo, material);
       mesh.frustumCulled = false;
@@ -1842,6 +1882,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         GLOBAL_MAX_ELEV_SPAN,
       );
       const tide = computeArcachonTide(activeDate, targetHour, shomTides, focusCoords.e, focusCoords.n);
+      const { nightFactor, lateNightDim } = computeNightLightingFactors(sun.elevationDeg, targetHour);
+      nightFactorRef.current = nightFactor;
+      lateNightDimRef.current = lateNightDim;
 
       for (const entry of entries) {
         const u = entry.uniforms;
@@ -1862,6 +1905,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           u.uBurnMask.value = burnMaskTexRef.current;
           u.uHasBurnMask.value = 1.0;
         }
+        if (nightLightTexRef.current && nightLightHdTexRef.current) {
+          u.uNightLightMap.value = nightLightTexRef.current;
+          u.uNightLightHdMap.value = nightLightHdTexRef.current;
+          u.uHasNightLights.value = 1.0;
+        }
+        u.uNightFactor.value = nightFactor;
+        u.uLateNightDim.value = lateNightDim;
         u.uDaMode.value = PAINTERLY_DA_INDEX[daMode];
         u.uScenarioMode.value = LAB_SCENARIO_INDEX[scenario];
         u.uMistDensity.value = mistDensity;
@@ -1993,6 +2043,58 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       window.clearTimeout(timer);
     };
   }, []);
+
+  // Load real-time dual-resolution Gironde & Bordeaux Métropole public street-lighting lightmaps asynchronously (0 ms startup impact)
+  useEffect(() => {
+    let cancelled = false;
+    const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
+    const loadLinearTex = async (url: string): Promise<THREE.Texture | null> => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+        const tex = new THREE.Texture(bmp);
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        // WebGL2 ignores tex.flipY on ImageBitmap — flipY is already baked via createImageBitmap({ imageOrientation: 'flipY' })!
+        tex.flipY = false;
+        tex.needsUpdate = true;
+        return tex;
+      } catch {
+        return null;
+      }
+    };
+    void Promise.all([
+      loadLinearTex(`${base}night-lights/gironde-night-2048.webp`),
+      loadLinearTex(`${base}night-lights/metropole-night-4096.webp`),
+    ]).then(([gTex, hdTex]) => {
+      if (cancelled || !gTex || !hdTex) {
+        gTex?.dispose();
+        hdTex?.dispose();
+        return;
+      }
+      nightLightTexRef.current = gTex;
+      nightLightHdTexRef.current = hdTex;
+      for (const entry of tileEntriesRef.current) {
+        entry.uniforms.uNightLightMap.value = gTex;
+        entry.uniforms.uNightLightHdMap.value = hdTex;
+        entry.uniforms.uHasNightLights.value = 1.0;
+        entry.uniforms.uNightFactor.value = nightFactorRef.current;
+        entry.uniforms.uLateNightDim.value = lateNightDimRef.current;
+      }
+      if (tileEntriesRef.current.length > 0 && !isFree3DRef.current) {
+        renderFrame();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [renderFrame]);
 
   // Lazy-load official Copernicus EFFIS 2026 Gironde burn perimeters ONLY when 'post-incendie' scenario is selected (0 ms startup cost!)
   useEffect(() => {

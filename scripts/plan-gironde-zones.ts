@@ -31,8 +31,8 @@ const ROWS_L2 = Math.round(GIRONDE_BOUNDS.spanN / CANONICAL_HD_SPAN_M); // 192
 const COLS_L3 = Math.round(GIRONDE_BOUNDS.spanE / ULTRA_HD_SPAN_M); // 320
 const ROWS_L3 = Math.round(GIRONDE_BOUNDS.spanN / ULTRA_HD_SPAN_M); // 384
 
-const PRICE_4K_STD_EUR = 0.075;
-const PRICE_4K_BATCH_EUR = 0.038;
+const PRICE_4K_STD_EUR = 0.105;
+const PRICE_4K_BATCH_EUR = 0.053;
 const MEASURED_QA_RETRY_FACTOR = 1.14; // Empirically measured on our 471-tile Bordeaux LOD 3 run (382 1st, 48 2nd, 16 3rd)
 
 const BUNNY_MANIFEST_URL = `https://bordeaux-atlantique.b-cdn.net/miniworld-tiles/${MINIWORLD_CDN_VERSION}/manifest.json`;
@@ -318,13 +318,48 @@ interface ScenarioResult {
   visGridL2: Uint8Array;
 }
 
+/**
+ * Iconic natural landmarks that must be upgraded from 0 EUR Photo-LiDAR to Gemini Batch IA
+ * so dunes, maritime pines, and lakefronts render with true organic foliage & golden sand (zero LiDAR pillars).
+ */
+function classifyIconicNaturalSite(
+  centerE: number,
+  centerN: number,
+  isCoastal: boolean,
+  waterBps: number,
+): 'lod3' | 'lod2' | null {
+  if (waterBps >= 7500) return null;
+  // 1. Dune du Pilat + Banc d'Arguin + Forêt frontale du Pilat (LOD 3 ultra-fin)
+  if (centerE >= 365500 && centerE <= 372200 && centerN >= 6391500 && centerN <= 6402500) {
+    return 'lod3';
+  }
+  // 2. Pointe & Presqu'île du Cap Ferret (LOD 3 ultra-fin)
+  if (centerE >= 365000 && centerE <= 373800 && centerN >= 6401500 && centerN <= 6416000) {
+    return 'lod3';
+  }
+  // 3. Île aux Oiseaux (LOD 3 ultra-fin, seulement terre sèche)
+  if (centerE >= 373200 && centerE <= 376200 && centerN >= 6406200 && centerN <= 6408800 && waterBps < 5500) {
+    return 'lod3';
+  }
+  // 4. Pourtour du Bassin d'Arcachon & Delta de la Leyre (LOD 2 Batch IA)
+  if (isCoastal && centerE >= 372000 && centerE <= 388000 && centerN >= 6397500 && centerN <= 6418500 && waterBps < 5000) {
+    return 'lod2';
+  }
+  // 5. Cordon dunaire & plages océanes atlantiques + rives des Grands Lacs (Hourtin-Carcans, Lacanau, Cazaux)
+  if (isCoastal && centerE <= 391000 && waterBps < 6500) {
+    return 'lod2';
+  }
+  return null;
+}
+
 function classifyScenario(
   cfg: ScenarioConfig,
   bldgBpsL3: Uint16Array,
   waterBpsL2: Uint16Array,
   coastalL2: Uint8Array,
   existingLod3: Set<string>,
-  existingLod2: Set<string>,
+  existingAiLod2: Set<string>,
+  photoLidarDoneL2: Set<string>,
 ): ScenarioResult {
   const lod3UrbanBps = Math.round(cfg.lod3UrbanMinPct * 100);
   const lod3CoastalBps = Math.round(cfg.lod3CoastalMinPct * 100);
@@ -373,16 +408,23 @@ function classifyScenario(
 
       // Pure open water & coastal tidal flats / estrans (ocean / Bassin d'Arcachon / open lakes with zero buildings)
       // -> skip (0 EUR, rendered by live dynamic WebGL SHOM tidal water!)
-      const waterSkipThresh = isCoastal ? 7500 : 9500;
-      if (waterBps >= waterSkipThresh && maxChildBps < 30 && !anyChildDoneL3 && !existingLod2.has(key2)) {
+      const centerE = GIRONDE_BOUNDS.eMin + (ix2 + 0.5) * CANONICAL_HD_SPAN_M;
+      const centerN = GIRONDE_BOUNDS.nMin + (iy2 + 0.5) * CANONICAL_HD_SPAN_M;
+      const inBassinCore =
+        centerE >= 367000 && centerE <= 386000 && centerN >= 6399000 && centerN <= 6416500;
+      const waterSkipThresh = inBassinCore ? 4800 : isCoastal ? 7500 : 9500;
+      if (waterBps >= waterSkipThresh && maxChildBps < 30 && !anyChildDoneL3 && !existingAiLod2.has(key2)) {
         waterSkippedL2++;
         visGridL2[idx2] = 0;
         continue;
       }
 
-      // Check if this LOD 2 cell qualifies for Couche 1 (LOD 3 · 256 m urban core or built littoral)
+      const iconicTier = classifyIconicNaturalSite(centerE, centerN, isCoastal, waterBps);
+
+      // Check if this LOD 2 cell qualifies for Couche 1 (LOD 3 · 256 m urban core, built littoral, or iconic landmark)
       const lod3Thresh = isCoastal ? lod3CoastalBps : lod3UrbanBps;
       const qualifiesLod3 =
+        iconicTier === 'lod3' ||
         anyChildDoneL3 ||
         avgBpsL2 >= lod3Thresh ||
         (isCoastal && maxChildBps >= lod3CoastalBps * 1.4) ||
@@ -393,11 +435,15 @@ function classifyScenario(
         for (const [cx, cy] of childCoords) {
           const childBps = bldgBpsL3[cy * COLS_L3 + cx];
           const k3 = makeMiniworldTileKey(cx, cy, 3);
-          // Only include LOD 3 children that actually have buildings (or complete a dense 2x2 urban block)
+          // Only include LOD 3 children that actually have buildings, belong to a dense 2x2 urban block, or an iconic site (Pilat / Cap Ferret)
           if (existingLod3.has(k3)) {
             lod3Total++;
             lod3AlreadyDone++;
-          } else if (childBps >= (isCoastal ? Math.max(150, lod3CoastalBps * 0.45) : Math.max(300, lod3UrbanBps * 0.45)) || avgBpsL2 >= lod3Thresh) {
+          } else if (
+            iconicTier === 'lod3' ||
+            childBps >= (isCoastal ? Math.max(150, lod3CoastalBps * 0.45) : Math.max(300, lod3UrbanBps * 0.45)) ||
+            avgBpsL2 >= lod3Thresh
+          ) {
             lod3Total++;
             lod3KeysRemaining.push(k3);
             addedAnyNewL3 = true;
@@ -407,10 +453,10 @@ function classifyScenario(
         continue;
       }
 
-      // Check if this LOD 2 cell qualifies for Couche 2 (LOD 2 · 512 m periurban, towns, villages & built vineyards)
-      if (avgBpsL2 >= lod2PeriBps || maxChildBps >= lod2PeriBps * 2.2) {
+      // Check if this LOD 2 cell qualifies for Couche 2 (LOD 2 · 512 m periurban, towns, villages, vineyards & iconic dunes/lakes)
+      if (iconicTier === 'lod2' || avgBpsL2 >= lod2PeriBps || maxChildBps >= lod2PeriBps * 2.2) {
         lod2PeriTotal++;
-        if (existingLod2.has(key2)) {
+        if (existingAiLod2.has(key2)) {
           lod2PeriAlreadyDone++;
           visGridL2[idx2] = 1;
         } else {
@@ -421,7 +467,9 @@ function classifyScenario(
       }
 
       // Otherwise: Couche 3 — Photo-LiDAR HD 15h30 Nature (0,00 € IA!)
-      lod2NatureKeys.push(key2);
+      if (!photoLidarDoneL2.has(key2)) {
+        lod2NatureKeys.push(key2);
+      }
       visGridL2[idx2] = 4;
     }
   }
@@ -521,11 +569,11 @@ async function renderZoningMapPng(
       </text>
       <rect x="610" y="58" width="20" height="20" rx="4" fill="#dc2626"/>
       <text x="640" y="75" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#e2e8f0">
-        LOD 3 Urbain &amp; Littoral (256 m) : ${res.lod3Remaining} dalles (${res.lod3BatchWithQaEur.toFixed(2)} €)
+        LOD 3 Urbain, Pilat &amp; Cap Ferret (256 m) : ${res.lod3Remaining} dalles (${res.lod3BatchWithQaEur.toFixed(2)} €)
       </text>
       <rect x="32" y="94" width="20" height="20" rx="4" fill="#f59e0b"/>
       <text x="62" y="111" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#e2e8f0">
-        LOD 2 Périurbain &amp; Vignobles (512 m) : ${res.lod2PeriRemaining} dalles (${res.lod2BatchWithQaEur.toFixed(2)} €)
+        LOD 2 Périurbain, Dunes &amp; Lacs (512 m) : ${res.lod2PeriRemaining} dalles (${res.lod2BatchWithQaEur.toFixed(2)} €)
       </text>
       <rect x="610" y="94" width="20" height="20" rx="4" fill="#65a30d"/>
       <text x="640" y="111" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#e2e8f0">
@@ -574,14 +622,26 @@ async function main() {
   } catch (err) {
     console.warn('[Manifest Bunny] Lecture directe échouée:', err instanceof Error ? err.message : String(err));
   }
+  const photoLidarDoneL2 = new Set<string>();
+  for (const lotFile of ['lot1-photo-lidar-nature-600.txt', 'lot2-photo-lidar-nature-1200.txt']) {
+    const p = path.join(zonesDir, lotFile);
+    if (fsSync.existsSync(p)) {
+      const txt = await fs.readFile(p, 'utf-8');
+      for (const line of txt.split(/\r?\n/)) {
+        const k = line.trim();
+        if (k.startsWith('lod2_')) photoLidarDoneL2.add(k);
+      }
+    }
+  }
+
   const existingLod3 = new Set<string>();
-  const existingLod2 = new Set<string>();
+  const existingAiLod2 = new Set<string>();
   for (const k of manifest?.orientations?.SE ?? []) {
     if (k.startsWith('lod3_')) existingLod3.add(k);
-    else if (k.startsWith('lod2_')) existingLod2.add(k);
+    else if (k.startsWith('lod2_') && !photoLidarDoneL2.has(k)) existingAiLod2.add(k);
   }
   console.log(
-    `[Bunny CDN] Déjà publiées en SE : ${existingLod3.size} LOD 3 (256 m) + ${existingLod2.size} LOD 2 (512 m)`,
+    `[Bunny CDN] Déjà publiées en SE : ${existingLod3.size} LOD 3 IA + ${existingAiLod2.size} LOD 2 IA (+ ${photoLidarDoneL2.size} Photo-LiDAR Nature 0 €)`,
   );
 
   // Note: Exclude the 4 Parc Palmer 0 € Photo-LiDAR test tiles from "paid Gemini LOD 3" count only if needed,
@@ -650,7 +710,7 @@ async function main() {
   ];
 
   const results = scenarios.map((cfg) =>
-    classifyScenario(cfg, bldgBpsL3, waterBpsL2, coastalL2, existingLod3, existingLod2),
+    classifyScenario(cfg, bldgBpsL3, waterBpsL2, coastalL2, existingLod3, existingAiLod2, photoLidarDoneL2),
   );
 
   const recommended = results[1];
@@ -691,7 +751,7 @@ async function main() {
   const summaryPath = path.join(zonesDir, 'gironde-budget-summary.json');
   const summary = {
     generatedAt: new Date().toISOString(),
-    existingBunnySE: { lod3: existingLod3.size, lod2: existingLod2.size },
+    existingBunnySE: { lod3: existingLod3.size, lod2Ai: existingAiLod2.size, lod2PhotoLidar: photoLidarDoneL2.size },
     pricing: {
       std4kEur: PRICE_4K_STD_EUR,
       batch4kEur: PRICE_4K_BATCH_EUR,

@@ -1924,6 +1924,65 @@ function buildDespikedElevGrid(dsm: DecodedDsmPack, masks?: SharpenMasks | null)
  * `reliefScale = 1.35`, `GLOBAL_MIN_MNT = 0`, 1:1 physical building height above MNT)
  * so every pixel locks 1:1 to uHeightAoMap and uNormalMap in WebGL!
  */
+/**
+ * Selective organic smoothing for 0 EUR Photo-LiDAR Nature tiles:
+ * - Bare ground & sand dunes (aboveGround < 2.2 m, non-building): 2-pass Gaussian smoothing removes IGN LiDAR quantization contour rings.
+ * - Tall maritime pine canopies (aboveGround >= 2.2 m, non-building): gentle 3x3 crown rounding breaks sharp triangular "stalagmite" spikes.
+ * - BD TOPO buildings: strictly untouched so isolated houses/châteaux stay razor-sharp.
+ */
+function smoothPhotoLidarElevGrid(
+  rawElev: Float32Array,
+  dsm: DecodedDsmPack,
+  sharpenMasks?: SharpenMasks | null,
+): Float32Array {
+  const size = dsm.size;
+  const bldg = sharpenMasks?.bldgIdGrid ?? null;
+  let cur = new Float32Array(rawElev);
+  let nxt = new Float32Array(size * size);
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let z = 0; z < size; z++) {
+      const rOff = z * size;
+      const z0 = Math.max(0, z - 1);
+      const z2 = Math.min(size - 1, z + 1);
+      for (let x = 0; x < size; x++) {
+        const idx = rOff + x;
+        if (bldg && bldg[idx] > 0) {
+          nxt[idx] = cur[idx];
+          continue;
+        }
+        const groundY = Math.max(0, dsm.mnt[idx] - GLOBAL_MIN_MNT) * RELIEF_SCALE;
+        const above = Math.max(0, cur[idx] - groundY);
+        const x0 = Math.max(0, x - 1);
+        const x2 = Math.min(size - 1, x + 1);
+        const avg9 =
+          (cur[z0 * size + x0] +
+            2 * cur[z0 * size + x] +
+            cur[z0 * size + x2] +
+            2 * cur[rOff + x0] +
+            4 * cur[idx] +
+            2 * cur[rOff + x2] +
+            cur[z2 * size + x0] +
+            2 * cur[z2 * size + x] +
+            cur[z2 * size + x2]) /
+          16;
+        if (above < 2.2) {
+          // Bare ground & sand dunes: strong smooth removes LiDAR stair-stepping rings completely
+          nxt[idx] = cur[idx] * 0.15 + avg9 * 0.85;
+        } else {
+          // Tree canopies: round sharp 1-cell spikes into organic pine crowns without flattening forest relief
+          const blend = pass === 0 ? 0.58 : 0.42;
+          nxt[idx] = cur[idx] * (1 - blend) + avg9 * blend;
+        }
+      }
+    }
+    const tmp = cur;
+    cur = nxt;
+    nxt = tmp;
+  }
+  return cur;
+}
+
 function computeDsmCastShadowGrid(
   elevGrid: Float32Array,
   size: number,
@@ -1945,6 +2004,20 @@ function computeDsmCastShadowGrid(
   const outerSize = outerDsm ? outerDsm.size : 0;
   const outerSpanM = outerDsm ? outerDsm.spanM : 0;
 
+  const sampleBilinear = (fx: number, fz: number): number => {
+    const x0 = Math.max(0, Math.min(size - 2, Math.floor(fx)));
+    const z0 = Math.max(0, Math.min(size - 2, Math.floor(fz)));
+    const ux = Math.max(0, Math.min(1, fx - x0));
+    const uz = Math.max(0, Math.min(1, fz - z0));
+    const r0 = z0 * size;
+    const r1 = (z0 + 1) * size;
+    const h00 = elevGrid[r0 + x0];
+    const h10 = elevGrid[r0 + x0 + 1];
+    const h01 = elevGrid[r1 + x0];
+    const h11 = elevGrid[r1 + x0 + 1];
+    return (h00 * (1 - ux) + h10 * ux) * (1 - uz) + (h01 * (1 - ux) + h11 * ux) * uz;
+  };
+
   for (let z = 0; z < size; z++) {
     const rowOff = z * size;
     for (let x = 0; x < size; x++) {
@@ -1954,11 +2027,9 @@ function computeDsmCastShadowGrid(
         const distCells = s * 1.15;
         const fx = x + stepDx * distCells;
         const fz = z + stepDz * distCells;
-        const sx = Math.round(fx);
-        const sz = Math.round(fz);
         let sampleH: number;
-        if (sx >= 0 && sx < size && sz >= 0 && sz < size) {
-          sampleH = elevGrid[sz * size + sx];
+        if (fx >= 0 && fx <= size - 1 && fz >= 0 && fz <= size - 1) {
+          sampleH = sampleBilinear(fx, fz);
         } else if (outerDsm && outerSize > 1 && outerSpanM > 0) {
           const wx = -halfM + (fx / (size - 1)) * spanM;
           const wz = -halfM + (fz / (size - 1)) * spanM;
@@ -1972,12 +2043,33 @@ function computeDsmCastShadowGrid(
         const rayH = h0 + distCells * cellM * tanSunElev;
         const diff = sampleH - rayH;
         if (diff > 0.45) {
-          const soft = Math.min(1, (diff - 0.45) / 2.2);
+          const soft = Math.min(1, (diff - 0.45) / 2.6);
           if (soft > occ) occ = soft;
           if (occ >= 0.98) break;
         }
       }
       shadow[rowOff + x] = 1.0 - occ;
+    }
+  }
+
+  // 2-pass separable 3x3 penumbra filter eliminates sawtooth staircase shadow edges on steep slopes & dunes!
+  const tmp = new Float32Array(size * size);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let z = 0; z < size; z++) {
+      const rOff = z * size;
+      for (let x = 0; x < size; x++) {
+        const xm = Math.max(0, x - 1);
+        const xp = Math.min(size - 1, x + 1);
+        tmp[rOff + x] = (shadow[rOff + xm] + 2 * shadow[rOff + x] + shadow[rOff + xp]) * 0.25;
+      }
+    }
+    for (let z = 0; z < size; z++) {
+      const zm = Math.max(0, z - 1) * size;
+      const zc = z * size;
+      const zp = Math.min(size - 1, z + 1) * size;
+      for (let x = 0; x < size; x++) {
+        shadow[zc + x] = (tmp[zm + x] + 2 * tmp[zc + x] + tmp[zp + x]) * 0.25;
+      }
     }
   }
   return shadow;
@@ -2036,7 +2128,8 @@ function rasterizeHeightfieldIntoBuffer(params: {
   const spanM = dsm.spanM;
   const halfM = spanM * 0.5;
   const cellM = spanM / (size - 1);
-  const elevGrid = buildDespikedElevGrid(dsm, sharpenMasks);
+  const rawElevGrid = buildDespikedElevGrid(dsm, sharpenMasks);
+  const elevGrid = photoLidarStyle ? smoothPhotoLidarElevGrid(rawElevGrid, dsm, sharpenMasks) : rawElevGrid;
 
   const gridN = Math.floor((size - 1) / stepCells) + 1;
   const vSx = new Float32Array(gridN * gridN);
@@ -2319,44 +2412,58 @@ function rasterizeHeightfieldIntoBuffer(params: {
             const isLeafFlank = isSteepCanopy && (isTreeTri || isVegPixel || (luma < 128 && rawG >= rawR * 0.84));
             const isVeg = isLeafFlank || isVegPixel;
             if (isLeafFlank) {
-              // Organic 3D micro-leaf cluster shading on vertical tree flanks (zero vertically stretched ortho!)
+              // Organic 3D pine/deciduous canopy flank shading:
+              // - Upper crown gets natural warm-olive needle clusters
+              // - Lower trunk/understory curtain fades into deep shaded pine-bark & forest shadow (breaks bright green "stalagmite" pillars!)
               const pwx = b0 * wx0 + b1 * wx1 + b2 * wx2;
               const pwy = b0 * wy0 + b1 * wy1 + b2 * wy2;
               const pwz = b0 * wz0 + b1 * wz1 + b2 * wz2;
               const hAbove = b0 * a0 + b1 * a1 + b2 * a2;
-              const c1 = Math.sin(pwx * 2.1 + pwz * 1.7 + pwy * 2.4) * Math.cos(pwz * 2.3 - pwx * 1.5 + pwy * 1.9);
-              const c2 = Math.sin(pwx * 5.3 - pwy * 4.7 + pwz * 4.1);
+              const maxTriH = Math.max(a0, a1, a2, 4.0);
+              const crownFrac = Math.max(0, Math.min(1, hAbove / maxTriH)); // 1.0 at crown crest -> 0.0 at trunk base
+              const c1 = Math.sin(pwx * 1.9 + pwz * 1.5 + pwy * 2.1) * Math.cos(pwz * 2.1 - pwx * 1.3 + pwy * 1.7);
+              const c2 = Math.sin(pwx * 4.9 - pwy * 4.3 + pwz * 3.8);
               const tuft = 0.5 + 0.34 * c1 + 0.16 * c2; // [0..1] 3D leaf-tuft relief
-              // Lifted velvety forest shadow floor + warm golden 15:30 crests matching Gemini LOD 3 foliage!
-              const groundAo = 0.42 + 0.58 * Math.min(1, hAbove / 5.5);
-              const litSide = Math.pow(Math.max(0, Math.min(1, (faceNdl * 0.72 + sh * 0.28) * 1.30)), 0.82);
-              const lit = Math.max(0, Math.min(1, litSide * (0.64 + 0.58 * tuft) * groundAo));
-              const baseR = rawR * 0.34 + 84 * 0.66;
-              const baseG = rawG * 0.34 + 108 * 0.66;
-              const baseB = rawB * 0.34 + 34 * 0.66;
-              const warmBoost = lit > 0.34 ? (lit - 0.34) * 82 : 0;
-              r = Math.min(255, Math.max(0, Math.round(baseR * (0.34 + 1.38 * lit) + warmBoost * 1.12)));
-              g = Math.min(255, Math.max(0, Math.round(baseG * (0.39 + 1.34 * lit) + warmBoost * 1.18)));
-              b = Math.min(255, Math.max(0, Math.round(baseB * (0.30 + 0.60 * lit) + warmBoost * 0.14)));
+              // Smooth understory depth darkening + soft crown transition so 22 m maritime pines look like dark trunks under rounded crowns
+              const canopyDepthAo = 0.24 + 0.76 * Math.pow(crownFrac, 1.35);
+              const litSide = Math.pow(Math.max(0, Math.min(1, (faceNdl * 0.62 + sh * 0.38) * 1.18)), 0.88);
+              const lit = Math.max(0, Math.min(1, litSide * (0.62 + 0.54 * tuft) * canopyDepthAo));
+              // Natural Landes maritime pine olive-green (less neon yellow-green) blending to deep warm pine-bark shadow below
+              const crownMix = Math.max(0, Math.min(1, (crownFrac - 0.25) / 0.55));
+              const pineR = rawR * 0.32 + 66 * 0.68;
+              const pineG = rawG * 0.32 + 86 * 0.68;
+              const pineB = rawB * 0.32 + 34 * 0.68;
+              const barkR = 46;
+              const barkG = 48;
+              const barkB = 34;
+              const baseR = barkR + (pineR - barkR) * crownMix;
+              const baseG = barkG + (pineG - barkG) * crownMix;
+              const baseB = barkB + (pineB - barkB) * crownMix;
+              const warmBoost = lit > 0.42 ? (lit - 0.42) * 48 : 0;
+              r = Math.min(255, Math.max(0, Math.round(baseR * (0.36 + 1.28 * lit) + warmBoost * 1.05)));
+              g = Math.min(255, Math.max(0, Math.round(baseG * (0.40 + 1.24 * lit) + warmBoost * 1.02)));
+              b = Math.min(255, Math.max(0, Math.round(baseB * (0.34 + 0.66 * lit) + warmBoost * 0.22)));
             } else {
-              // Strong sculptural clair-obscur: sunlit upper-left crowns glow warm golden-olive, shaded undersides stay rich velvety forest green!
-              const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.30)), 0.82);
+              // Sculptural 15:30 lighting with natural pine foliage & filmic highlight rolloff (prevents blown-out white sand!)
+              const lit = Math.pow(Math.max(0, Math.min(1, sh * 1.22)), 0.86);
               if (isVeg) {
-                const gainR = 0.34 + 1.24 * lit;
-                const gainG = 0.40 + 1.26 * lit;
-                const gainB = 0.28 + 0.60 * lit;
-                const warmBoost = lit > 0.34 ? (lit - 0.34) * 76 : 0;
-                r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.10)));
-                g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.18)));
-                b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.14)));
+                const gainR = 0.36 + 1.12 * lit;
+                const gainG = 0.41 + 1.14 * lit;
+                const gainB = 0.31 + 0.62 * lit;
+                const warmBoost = lit > 0.40 ? (lit - 0.40) * 46 : 0;
+                r = Math.min(255, Math.max(0, Math.round(rawR * gainR + warmBoost * 1.05)));
+                g = Math.min(255, Math.max(0, Math.round(rawG * gainG + warmBoost * 1.06)));
+                b = Math.min(255, Math.max(0, Math.round(rawB * gainB + warmBoost * 0.18)));
               } else {
-                // Roads, clearings, limestone paths & roofs: warm golden-afternoon sunlight vs clean cool-slate cast shadow!
-                const gainR = 0.48 + 0.78 * lit;
-                const gainG = 0.49 + 0.72 * lit;
-                const gainB = 0.52 + 0.56 * lit;
-                r = Math.min(255, Math.max(0, Math.round(rawR * gainR)));
-                g = Math.min(255, Math.max(0, Math.round(rawG * gainG)));
-                b = Math.min(255, Math.max(0, Math.round(rawB * gainB)));
+                // Roads, clearings, limestone paths & sandy dunes: warm golden-afternoon sunlight with soft filmic shoulder (zero clipped 255 white sand!)
+                const isBrightSand = luma > 188 && Math.abs(rawR - rawB) < 28;
+                const gainR = 0.50 + (isBrightSand ? 0.52 : 0.72) * lit;
+                const gainG = 0.51 + (isBrightSand ? 0.48 : 0.68) * lit;
+                const gainB = 0.54 + (isBrightSand ? 0.40 : 0.54) * lit;
+                const softClip = (v: number) => (v <= 205 ? v : 205 + ((v - 205) * 46) / ((v - 205) + 46));
+                r = Math.min(252, Math.max(0, Math.round(softClip(rawR * gainR))));
+                g = Math.min(248, Math.max(0, Math.round(softClip(rawG * gainG))));
+                b = Math.min(238, Math.max(0, Math.round(softClip(rawB * gainB))));
               }
             }
           } else {
