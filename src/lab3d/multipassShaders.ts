@@ -791,9 +791,34 @@ export function createMultipassPainterlyMaterial(
                     float edgeSoft = smoothstep(1.5, 3.5, wHits);
                     mwAlb = mix(mwAlb, unifiedWater, edgeSoft * (1.0 - isPureWhiteBoat * 0.85));
                   } else {
-                    // Clear inland lake / pond: gentle continuous tonal flow
-                    mwAlb *= 0.96 + 0.08 * riverFlow;
+                    // Unified clear inland lake / pond / canal water (Étang de Cousseau, Médoc ponds, gravel pits)
+                    // Replaces crushed dark tannin ortho water with crisp natural lacustrine blue-teal matching Synth lakes!
+                    vec3 lakeCol = mix(vec3(0.17, 0.43, 0.51), vec3(0.23, 0.51, 0.58), riverFlow);
+                    lakeCol += vec3(0.010, 0.014, 0.012) * siltFine;
+                    float edgeSoft = smoothstep(1.5, 3.5, wHits);
+                    float isBrightReedOrBoat = smoothstep(0.32, 0.52, dot(mwAlb, vec3(0.299, 0.587, 0.114)));
+                    mwAlb = mix(mwAlb, lakeCol, edgeSoft * (1.0 - isBrightReedOrBoat * 0.75));
                   }
+                }
+              }
+            } else if (bByte < 6.5 && mwHeight <= 0.065) {
+              // Lift crushed jet-black flat flooded peat-bog marshes (e.g., Marais de Cousseau, Médoc wetlands)
+              // strictly on wide flat ground (4-neighbor height guard ensures building & tree cast shadows stay 100% untouched!)
+              float pLuma = dot(mwAlb, vec3(0.299, 0.587, 0.114));
+              if (pLuma < 0.17) {
+                vec2 mOff = uTexelSize * 6.5;
+                float hR = texture2D(uHeightAoMap, clamp(mapUv + vec2(mOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
+                float hL = texture2D(uHeightAoMap, clamp(mapUv - vec2(mOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
+                float hU = texture2D(uHeightAoMap, clamp(mapUv + vec2(0.0, mOff.y), vec2(0.001), vec2(0.999))).r;
+                float hD = texture2D(uHeightAoMap, clamp(mapUv - vec2(0.0, mOff.y), vec2(0.001), vec2(0.999))).r;
+                float maxFlatH = max(max(hR, hL), max(hU, hD));
+                float isWideFlatMarsh = 1.0 - smoothstep(0.055, 0.095, maxFlatH);
+                float crushAmt = smoothstep(0.17, 0.05, pLuma) * isWideFlatMarsh;
+                if (crushAmt > 0.01) {
+                  float marshTex = noise2(mosaicUv * 26.0 + vec2(2.1, -1.4)) * 0.65 +
+                                   noise2(mosaicUv * 72.0 + vec2(-1.8, 3.2)) * 0.35;
+                  vec3 peatMarshCol = mix(vec3(0.15, 0.27, 0.24), vec3(0.21, 0.34, 0.27), marshTex);
+                  mwAlb = mix(mwAlb, peatMarshCol, crushAmt * 0.88);
                 }
               }
             } else if (bByte >= 19.5 && bByte <= 114.5) {
