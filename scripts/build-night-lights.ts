@@ -35,8 +35,8 @@ export const METROPOLE_LIGHT_BOUNDS = {
   nMax: 6436000,
 } as const;
 
-const GIRONDE_W = 2048;
-const GIRONDE_H = 2048;
+const GIRONDE_W = 4096;
+const GIRONDE_H = 4096;
 const METRO_W = 4096;
 const METRO_H = 4096;
 
@@ -386,67 +386,69 @@ async function applyIgnRoadsAndUrbanGlow(
       const maxPct = sampler.localMaxPct(e, n);
       const { waterPct, isCoastal } = sampler.waterCoastal(e, n);
 
-      // Smooth bilinear residential window glow (Channel B) — ZERO 256 m dots, ZERO light in forests/water!
-      if (bPct > 0.8 && waterPct < 88) {
-        const winGlow = Math.min(1.0, Math.pow(Math.max(0, (bPct - 0.8) / 20.0), 0.78));
-        canvas.b[idx] += winGlow * (isHdMetropole ? 0.68 : 0.78);
+      // Smooth bilinear residential window glow (Channel B) — ZERO light in forests/fields/water!
+      if (bPct > 1.4 && waterPct < 82) {
+        const winGlow = Math.min(1.0, Math.pow(Math.max(0, (bPct - 1.4) / 22.0), 0.85));
+        canvas.b[idx] += winGlow * (isHdMetropole ? 0.52 : 0.48);
       }
 
       // Check IGN BD TOPO Road pixel (`TRANSPORTNETWORKS.ROADS` transparent RGBA)
       const p4 = idx * 4;
       const a = roadsRgba[p4 + 3];
-      if (a < 70) continue;
+      if (a < 95) continue;
 
       const rr = roadsRgba[p4];
       const gg = roadsRgba[p4 + 1];
       const bb = roadsRgba[p4 + 2];
       // Classify road hierarchy from IGN TRANSPORTNETWORKS.ROADS styling:
-      // - Motorways/Rocade/Primary (red/orange/yellow saturated): lit in urban/periurban & Bordeaux Rocade!
-      // - Urban streets/boulevards (white/light grey/pale yellow with dark casing): lit where BD TOPO bldg density >= 1.5%!
       const isMotorwayRedOrange = rr > 180 && rr - bb > 75 && gg < 195;
       const isSecondaryYellow = rr > 195 && gg > 165 && rr - bb > 55;
       const inRocadeZone = e >= 404500 && e <= 424500 && n >= 6414000 && n <= 6433500;
-      // Bridges over Garonne inside Bordeaux Métropole (Pont d'Aquitaine, Chaban, Pierre, Saint-Jean, Mitterrand, Simone Veil)
       const isGaronneBridge =
         inRocadeZone && waterPct > 30 && (isMotorwayRedOrange || isSecondaryYellow || (rr > 180 && gg > 180 && bb > 180));
 
-      // Keep rural roads through empty pine forests, dunes & deep countryside STRICTLY DARK (trame noire!)
+      // STRICT URBAN-ONLY RULE (matching real French street lighting!):
+      // Rural departmental roads & countryside highways between villages are UNLIT (0)!
+      // Only illuminate streets inside actual built-up towns/villages (bPct >= 2.8%) + Bordeaux Rocade A630 + Garonne bridges!
       const isLitUrbanRoad =
         isGaronneBridge ||
-        (isMotorwayRedOrange && (inRocadeZone || maxPct >= 2.2)) ||
-        (isSecondaryYellow && maxPct >= 2.0) ||
-        maxPct >= 2.4;
+        (isMotorwayRedOrange && inRocadeZone) ||
+        (bPct >= 2.8 && (isMotorwayRedOrange || isSecondaryYellow || bPct >= 3.4));
       if (!isLitUrbanRoad) continue;
 
       // Avoid double-saturating streets where Bordeaux Métropole already gave exact ±40 cm geolocated lamps!
       const existingLamp = canvas.r[idx];
-      const fillFactor = existingLamp > 0.35 ? 0.22 : 1.0;
+      const fillFactor = existingLamp > 0.25 ? 0.16 : 1.0;
 
-      const urbanStrength = Math.min(1.0, 0.38 + (maxPct / 18.0) * 0.62);
-      const roadWeight = (a / 255) * fillFactor * urbanStrength;
+      // Match Bordeaux Métropole's delicate fine intensity everywhere across Gironde (zero thick searchlight beams!)
+      const urbanStrength = Math.min(1.0, Math.pow(Math.max(0, (bPct - 2.2) / 14.0), 0.72));
+      const baseScale = isHdMetropole ? 0.85 : 0.52;
+      const roadWeight = (a / 255) * fillFactor * (isGaronneBridge || inRocadeZone ? 0.92 : urbanStrength) * baseScale;
       if (isGaronneBridge) {
-        roadR[idx] += 0.85 * roadWeight;
-        roadG[idx] += 0.95 * roadWeight;
-      } else if (isMotorwayRedOrange) {
-        roadR[idx] += 0.92 * roadWeight;
-        roadG[idx] += 0.28 * roadWeight;
-      } else if (isSecondaryYellow) {
         roadR[idx] += 0.78 * roadWeight;
-        roadG[idx] += (isCoastal || bPct > 12 ? 0.32 : 0.14) * roadWeight;
-      } else {
+        roadG[idx] += 0.88 * roadWeight;
+      } else if (isMotorwayRedOrange) {
+        roadR[idx] += 0.78 * roadWeight;
+        roadG[idx] += 0.18 * roadWeight;
+      } else if (isSecondaryYellow) {
         roadR[idx] += 0.62 * roadWeight;
-        roadG[idx] += (bPct > 15 || isCoastal ? 0.24 : 0.08) * roadWeight;
+        roadG[idx] += (isCoastal || bPct > 14 ? 0.20 : 0.08) * roadWeight;
+      } else {
+        roadR[idx] += 0.50 * roadWeight;
+        roadG[idx] += (bPct > 16 || isCoastal ? 0.16 : 0.05) * roadWeight;
       }
     }
   }
 
-  // Add delicate crisp road core + tight soft street-lamp halo (never thick washed-out ribbons!)
+  // Keep roads razor-fine & delicate on BOTH Gironde 4096 and Métropole 4096 (NO fat multi-pass blur outside Bordeaux!)
   for (let i = 0; i < w * h; i++) {
-    canvas.r[i] += roadR[i] * (isHdMetropole ? 0.42 : 0.62);
-    canvas.g[i] += roadG[i] * (isHdMetropole ? 0.36 : 0.55);
+    canvas.r[i] += roadR[i] * (isHdMetropole ? 0.46 : 0.44);
+    canvas.g[i] += roadG[i] * (isHdMetropole ? 0.38 : 0.36);
   }
-  addSoftHalo(roadR, canvas.r, w, h, isHdMetropole ? 0.36 : 0.40, isHdMetropole ? 2 : 1);
-  addSoftHalo(roadG, canvas.g, w, h, isHdMetropole ? 0.30 : 0.34, isHdMetropole ? 2 : 1);
+  if (isHdMetropole) {
+    addSoftHalo(roadR, canvas.r, w, h, 0.26, 1);
+    addSoftHalo(roadG, canvas.g, w, h, 0.22, 1);
+  }
 }
 
 async function encodeLightCanvasToWebp(c: LightCanvas, outPath: string, quality: number): Promise<void> {
@@ -520,18 +522,18 @@ async function main() {
     }
   }
 
-  // 2. IGN BD TOPO `TRANSPORTNETWORKS.ROADS` across ALL of Gironde + HD Métropole (0 EUR, exhaustive!)
-  console.log('[2/4] Téléchargement réseau routier IGN BD TOPO (TRANSPORTNETWORKS.ROADS · Gironde 2048 px + Métropole 4096 px)…');
+  // 2. IGN BD TOPO `TRANSPORTNETWORKS.ROADS` across ALL of Gironde (4096 px = 20 m/px!) + HD Métropole (4096 px = 6.35 m/px!)
+  console.log('[2/4] Téléchargement réseau routier IGN BD TOPO (TRANSPORTNETWORKS.ROADS · Gironde 4096 px + Métropole 4096 px)…');
   const [girondeRoads, metroRoads] = await Promise.all([
     fetchIgnRoadsMosaic(
-      path.join(cacheDir, 'ign-roads-gironde-2048.png'),
+      path.join(cacheDir, 'ign-roads-gironde-4096.png'),
       GIRONDE_BOUNDS.eMin,
       GIRONDE_BOUNDS.eMax,
       GIRONDE_BOUNDS.nMin,
       GIRONDE_BOUNDS.nMax,
       GIRONDE_W,
       GIRONDE_H,
-      2,
+      4,
     ),
     fetchIgnRoadsMosaic(
       path.join(cacheDir, 'ign-roads-metro-4096.png'),

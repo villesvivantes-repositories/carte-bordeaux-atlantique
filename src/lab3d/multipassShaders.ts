@@ -650,7 +650,7 @@ export function createMultipassPainterlyMaterial(
 
         // Silky shimmering warm golden waterfront & bridge reflections on Garonne & Bassin d'Arcachon water at night
         if (isWaterSurface > 0.5) {
-          float nearDist = mix(115.0, 20.0, smoothstep(0.05, 0.60, uZoom));
+          float nearDist = mix(105.0, 18.0, smoothstep(0.05, 0.60, uZoom));
           float farDist = nearDist * 2.1;
           vec3 shoreNear =
             (sampleDualNightLights(worldEN + vec2(nearDist, 0.0)) +
@@ -664,111 +664,153 @@ export function createMultipassPainterlyMaterial(
              sampleDualNightLights(worldEN + vec2(0.0, -farDist))) * 0.25;
           vec3 shoreGlow = shoreNear * 0.72 + shoreFar * 0.28;
           float ripple = 0.68 + 0.32 * noise2(worldEN * 0.20 + vec2(uTime * 0.32, -uTime * 0.48));
-          vec3 reflCol = vec3(1.00, 0.50, 0.16) * shoreGlow.r * 0.11 + vec3(1.00, 0.78, 0.42) * shoreGlow.g * 0.17;
+          vec3 reflCol = vec3(1.00, 0.50, 0.16) * shoreGlow.r * 0.10 + vec3(1.00, 0.78, 0.42) * shoreGlow.g * 0.16;
           float isBridgeSpan = smoothstep(0.32, 0.62, nl.g);
-          vec3 bridgeCol = (vec3(1.00, 0.60, 0.22) * nl.r * 0.34 + vec3(1.00, 0.84, 0.52) * nl.g * 0.64) * isBridgeSpan;
+          vec3 bridgeCol = (vec3(1.00, 0.60, 0.22) * nl.r * 0.32 + vec3(1.00, 0.84, 0.52) * nl.g * 0.60) * isBridgeSpan;
           return (reflCol * ripple + bridgeCol) * uNightFactor;
         }
 
         float closeZoomT = smoothstep(0.05, 0.65, uZoom);
-        float facadeZoomT = smoothstep(0.14, 0.55, uZoom);
+        float winZoomT = smoothstep(0.28, 1.15, uZoom);
 
-        // 3D LiDAR vertical facade detection (strictly walls rising toward camera, NEVER flat streets or rooftops!)
-        float isFacade = 0.0;
-        if (uHasGbuffer > 0.5 && facadeZoomT > 0.02 && isTreeSurface < 0.75) {
-          vec2 fOff = uTexelSize * 1.45;
-          float hU = texture2D(uHeightAoMap, clamp(tileUv + vec2(0.0, fOff.y), vec2(0.001), vec2(0.999))).r;
-          float hD = texture2D(uHeightAoMap, clamp(tileUv - vec2(0.0, fOff.y), vec2(0.001), vec2(0.999))).r;
-          float hR = texture2D(uHeightAoMap, clamp(tileUv + vec2(fOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
-          float hL = texture2D(uHeightAoMap, clamp(tileUv - vec2(fOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
-          float wallSpan = max(hU - hD, abs(hR - hL) * 0.55);
-          isFacade = smoothstep(0.007, 0.022, wallSpan)
-                   * smoothstep(0.0015, 0.0085, hU - hVal)
-                   * smoothstep(0.006, 0.022, hVal)
-                   * (1.0 - isTreeSurface)
-                   * facadeZoomT;
+        // Smooth 5-tap blurred elevation (ZERO hard 1px silhouette contours or jagged wireframe lines around 4K roofs!)
+        float hSoft = uHasGbuffer > 0.5 ? hVal : 0.12;
+        if (uHasGbuffer > 0.5 && closeZoomT > 0.05) {
+          vec2 bOff = uTexelSize * 4.5;
+          float h1 = texture2D(uHeightAoMap, clamp(tileUv + vec2(bOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
+          float h2 = texture2D(uHeightAoMap, clamp(tileUv - vec2(bOff.x, 0.0), vec2(0.001), vec2(0.999))).r;
+          float h3 = texture2D(uHeightAoMap, clamp(tileUv + vec2(0.0, bOff.y), vec2(0.001), vec2(0.999))).r;
+          float h4 = texture2D(uHeightAoMap, clamp(tileUv - vec2(0.0, bOff.y), vec2(0.001), vec2(0.999))).r;
+          hSoft = hVal * 0.36 + (h1 + h2 + h3 + h4) * 0.16;
         }
 
-        // Strict rooftop mask: keeps elevated flat/pitched roofs dark cool midnight-slate while streets & lower facades stay softly lit
-        float hMeters = hVal * 68.0;
-        float isRoof = smoothstep(4.2, 11.5, hMeters) * (1.0 - isFacade * 0.72);
-        float streetReliefAtten = mix(1.0, 1.0 - isRoof * 0.88 - isFacade * smoothstep(3.5, 12.0, hMeters) * 0.55, closeZoomT);
-        float treeAtten = 1.0 - isTreeSurface * mix(0.48, 0.88, closeZoomT);
+        // Pixel-exact albedo material cues (1:1 locked to the 4K facade/roof/meadow texture — zero offset outlines!)
+        float pixLuma = dot(albSrgb, vec3(0.299, 0.587, 0.114));
+        float maxC = max(albSrgb.r, max(albSrgb.g, albSrgb.b));
+        float minC = min(albSrgb.r, min(albSrgb.g, albSrgb.b));
+        float sat = maxC - minC;
+        float isGreenFieldOrTree = max(
+          isTreeSurface,
+          smoothstep(0.015, 0.085, albSrgb.g - max(albSrgb.r * 0.93, albSrgb.b))
+        );
+        float isTerracottaRoof = smoothstep(0.08, 0.22, albSrgb.r - albSrgb.b)
+                               * smoothstep(0.02, 0.11, albSrgb.r - albSrgb.g)
+                               * smoothstep(0.015, 0.075, hSoft);
 
-        // 1. Delicate, fine warm-amber public street lighting (soft pools along sidewalks/streets, zero thick yellow wash!)
+        // Smooth, natural height attenuation + strict protection of green meadows/fields & terracotta roofs
+        // (eliminates searchlight blobs over fields outside Bordeaux AND keeps roofs softly dark with ZERO hard lines!)
+        float smoothHeightAtten = mix(1.0, exp(-hSoft * 2.8), closeZoomT);
+        float fieldGuard = 1.0 - isGreenFieldOrTree * mix(0.62, 0.92, closeZoomT);
+        float roofGuard = 1.0 - isTerracottaRoof * mix(0.35, 0.78, closeZoomT);
+        float streetSurfaceMask = smoothHeightAtten * fieldGuard * roofGuard;
+
+        // 1. Delicate, fine warm-amber public street lighting (2850K — consistent fineness across ALL of Gironde & Bordeaux!)
         float streetDim = mix(0.76, 1.0, uLateNightDim);
-        float rSoft = pow(nl.r, mix(1.18, 1.45, closeZoomT)) * streetReliefAtten * treeAtten * streetDim;
-        vec3 streetHue = vec3(1.00, 0.52, 0.16);
-        vec3 streetBounce = albLin * streetHue * (rSoft * mix(1.15, 1.38, closeZoomT));
-        vec3 streetCore = vec3(1.00, 0.64, 0.26) * (pow(nl.r, 2.35) * streetReliefAtten * treeAtten * streetDim * mix(0.24, 0.14, closeZoomT));
+        float rSoft = pow(nl.r, mix(1.22, 1.48, closeZoomT)) * streetSurfaceMask * streetDim;
+        vec3 streetHue = vec3(1.00, 0.52, 0.17);
+        vec3 streetBounce = albLin * streetHue * (rSoft * mix(1.05, 1.28, closeZoomT));
+        vec3 streetCore = vec3(1.00, 0.64, 0.26) * (pow(nl.r, 2.35) * streetSurfaceMask * streetDim * mix(0.22, 0.12, closeZoomT));
 
-        // 2. Refined architectural highlights & monuments (Bordeaux ILL: Place de la Bourse, quays, bridges — soft warm white-gold)
-        float gSoft = pow(nl.g, 1.35) * (1.0 - isTreeSurface * 0.58) * mix(1.0, 1.0 - isRoof * 0.55, closeZoomT);
+        // 2. Refined architectural highlights & monuments (Bordeaux ILL: Place de la Bourse, Grand Théâtre, bridges)
+        float gMask = fieldGuard * (1.0 - isTerracottaRoof * 0.45);
+        float gSoft = pow(nl.g, 1.38) * gMask;
         vec3 monumentHue = vec3(1.00, 0.80, 0.48);
-        vec3 monumentGlow = albLin * monumentHue * (gSoft * 1.18) + vec3(1.00, 0.86, 0.58) * (pow(nl.g, 2.05) * (1.0 - isTreeSurface * 0.58) * mix(0.28, 0.16, closeZoomT));
+        vec3 monumentBase = mix(vec3(0.32), albLin, 0.50);
+        vec3 monumentGlow = monumentBase * monumentHue * (gSoft * 1.05) + vec3(1.00, 0.86, 0.58) * (pow(nl.g, 2.05) * gMask * mix(0.24, 0.14, closeZoomT));
 
-        // 3. Individual lit apartment & shopfront windows on 3D vertical building facades!
+        // 3. Soft warm street-level uplight on pale limestone building facades facing lit streets
+        float isPaleWall = smoothstep(0.26, 0.56, pixLuma) * (1.0 - isTerracottaRoof) * (1.0 - isGreenFieldOrTree) * smoothstep(0.015, 0.055, hSoft);
+        vec3 facadeUplight = albLin * vec3(1.00, 0.66, 0.30) * (isPaleWall * pow(nl.r + nl.g * 0.8, 1.15) * 0.48 * closeZoomT * streetDim);
+
+        // 4. REAL 4K PAINTED WINDOWS LIT FROM INSIDE ON BUILDING FACADES (zero wireframe outlines, 100% locked to real windows!)
         vec3 windowGlow = vec3(0.0);
-        float urbanMask = smoothstep(0.04, 0.24, nl.b + nl.r * 0.65 + nl.g * 0.55);
-        // Subtle distant city warmth at macro zoom-out (fades smoothly out when zoomed in so real facade windows take over)
-        float macroWarm = (1.0 - facadeZoomT) * nl.b * uLateNightDim * 0.24;
-        windowGlow += (albLin * 0.42 + vec3(0.08, 0.045, 0.015)) * vec3(1.00, 0.68, 0.28) * macroWarm;
+        float urbanMask = smoothstep(0.04, 0.22, nl.b + nl.r * 0.55 + nl.g * 0.55);
 
-        if (isFacade > 0.03 && urbanMask > 0.02) {
-          // Story & bay metric coordinates aligned strictly to the building wall (3.15 m floors, 2.35 m Bordeaux bays)
-          float floorF = hMeters / 3.15;
-          float floorIdx = floor(floorF);
-          float fy = fract(floorF);
-          float cAzW = cos(uOrientAz);
-          float sAzW = sin(uOrientAz);
-          float horizM = worldEN.x * cAzW + worldEN.y * sAzW;
-          float bayF = horizM / 2.35;
-          float bayIdx = floor(bayF);
-          float fx = fract(bayF);
+        // Subtle warm inhabited glow in towns at regional zoom-out (never on green fields or trees!)
+        float macroWarm = (1.0 - winZoomT) * nl.b * uLateNightDim * fieldGuard * 0.22;
+        windowGlow += (albLin * 0.40 + vec3(0.07, 0.04, 0.015)) * vec3(1.00, 0.68, 0.28) * macroWarm;
 
-          // Crisp miniature architectural window opening (slightly wider on ground-floor shopfronts)
-          float isGroundShop = 1.0 - smoothstep(0.6, 1.4, floorIdx);
-          float padX = mix(0.24, 0.15, isGroundShop);
-          float paneX = smoothstep(padX - 0.06, padX + 0.04, fx) * (1.0 - smoothstep(1.0 - padX - 0.04, 1.0 - padX + 0.06, fx));
-          float paneY = smoothstep(0.18, 0.28, fy) * (1.0 - smoothstep(0.72, 0.82, fy));
-          float archPane = paneX * paneY;
+        if (winZoomT > 0.02 && urbanMask > 0.02 && isGreenFieldOrTree < 0.35 && isTerracottaRoof < 0.40) {
+          float isBldgZone = uHasGbuffer > 0.5 ? smoothstep(0.012, 0.048, hSoft) : 1.0;
+          if (isBldgZone > 0.02) {
+            if (uIsMiniworld > 0.5) {
+              // Strict 2-ring uniform-stone window detector in 4K albedo:
+              // 1) Inner core (±1.4 texels) must be uniformly dark -> rejects 100% of 1px roof ridges, gutters & tree cracks!
+              // 2) Outer frame (±5.5 texels) must be brighter warm stone on ALL 4 sides AND all 4 sides must share
+              //    the SAME wall color (wallUniformity) -> rejects 100% of tree-to-pavement & roof-to-wall boundaries!
+              vec2 ci = uAlbedoTexelSize * 1.4;
+              float cL = dot(texture2D(uAlbedoMap, clamp(tileUv - vec2(ci.x, 0.0), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
+              float cR = dot(texture2D(uAlbedoMap, clamp(tileUv + vec2(ci.x, 0.0), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
+              float cU = dot(texture2D(uAlbedoMap, clamp(tileUv + vec2(0.0, ci.y), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
+              float cD = dot(texture2D(uAlbedoMap, clamp(tileUv - vec2(0.0, ci.y), vec2(0.001), vec2(0.999))).rgb, vec3(0.299, 0.587, 0.114));
+              float coreMaxLuma = max(pixLuma, max(max(cL, cR), max(cU, cD)));
 
-          // Detect real painted dark window openings in 4K Miniworld Bordeaux facades so glow emerges right out of real windows!
-          float realRecess = 0.0;
-          if (uIsMiniworld > 0.5 && uZoom > 0.35) {
-            vec2 aOff = uAlbedoTexelSize * 2.1;
-            vec3 aR = texture2D(uAlbedoMap, clamp(tileUv + vec2(aOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-            vec3 aL = texture2D(uAlbedoMap, clamp(tileUv - vec2(aOff.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-            vec3 aU = texture2D(uAlbedoMap, clamp(tileUv + vec2(0.0, aOff.y), vec2(0.001), vec2(0.999))).rgb;
-            vec3 aD = texture2D(uAlbedoMap, clamp(tileUv - vec2(0.0, aOff.y), vec2(0.001), vec2(0.999))).rgb;
-            float pixLuma = dot(albSrgb, vec3(0.299, 0.587, 0.114));
-            float surLuma = dot((aR + aL + aU + aD) * 0.25, vec3(0.299, 0.587, 0.114));
-            realRecess = smoothstep(0.012, 0.065, surLuma - pixLuma) * (1.0 - smoothstep(0.36, 0.54, pixLuma));
+              vec2 fo = uAlbedoTexelSize * 5.8;
+              vec3 wallR = texture2D(uAlbedoMap, clamp(tileUv + vec2(fo.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 wallL = texture2D(uAlbedoMap, clamp(tileUv - vec2(fo.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+              vec3 wallU = texture2D(uAlbedoMap, clamp(tileUv + vec2(0.0, fo.y), vec2(0.001), vec2(0.999))).rgb;
+              vec3 wallD = texture2D(uAlbedoMap, clamp(tileUv - vec2(0.0, fo.y), vec2(0.001), vec2(0.999))).rgb;
+              float lR = dot(wallR, vec3(0.299, 0.587, 0.114));
+              float lL = dot(wallL, vec3(0.299, 0.587, 0.114));
+              float lU = dot(wallU, vec3(0.299, 0.587, 0.114));
+              float lD = dot(wallD, vec3(0.299, 0.587, 0.114));
+
+              float minHorizWall = min(lL, lR);
+              float minVertWall = min(lU, lD);
+              float minAllSides = min(minHorizWall, minVertWall);
+              // All 4 surrounding masonry samples must belong to the SAME uniform stone facade (rejects edges!)
+              float colorDiff = max(length(wallL - wallR), length(wallU - wallD));
+              float wallUniform = 1.0 - smoothstep(0.09, 0.19, colorDiff);
+
+              vec3 wallAvg = (wallR + wallL + wallU + wallD) * 0.25;
+              float wallIsGreen = smoothstep(0.006, 0.045, wallAvg.g - max(wallAvg.r * 0.90, wallAvg.b));
+              float wallIsRedRoof = smoothstep(0.08, 0.20, wallAvg.r - wallAvg.b) * smoothstep(0.025, 0.10, wallAvg.r - wallAvg.g);
+              float wallIsWarmStone = smoothstep(0.005, 0.055, wallAvg.r - wallAvg.b);
+
+              float isSolidDarkPane = (1.0 - smoothstep(0.22, 0.36, coreMaxLuma)) * (1.0 - smoothstep(0.10, 0.20, sat));
+              float isEnclosedByStone = smoothstep(0.18, 0.34, minAllSides)
+                                      * smoothstep(0.045, 0.13, minHorizWall - pixLuma)
+                                      * smoothstep(0.035, 0.11, minVertWall - pixLuma)
+                                      * wallUniform
+                                      * wallIsWarmStone
+                                      * (1.0 - wallIsGreen)
+                                      * (1.0 - wallIsRedRoof);
+              float realWin = isSolidDarkPane * isEnclosedByStone;
+
+              if (realWin > 0.02) {
+                float cAzW = cos(uOrientAz);
+                float sAzW = sin(uOrientAz);
+                float horizM = worldEN.x * cAzW + worldEN.y * sAzW;
+                vec2 roomCell = floor(vec2(horizM / 3.0, (mUv.y * 512.0) / 2.8));
+                float roomRand = hash21(roomCell);
+                float occThresh = mix(0.80, 0.35, uLateNightDim);
+                float isRoomLit = smoothstep(occThresh, occThresh + 0.05, roomRand);
+                float bulbVar = hash21(roomCell + vec2(31.7, 13.4));
+                vec3 winHue = mix(vec3(1.00, 0.64, 0.18), vec3(1.00, 0.88, 0.56), bulbVar);
+                float bulbBright = 0.90 + 0.70 * hash21(roomCell + vec2(7.3, 41.9));
+                windowGlow += winHue * (realWin * isRoomLit * isBldgZone * urbanMask * winZoomT * 3.10 * bulbBright);
+              }
+            } else {
+              // Synth tiles outside Bordeaux: delicate crisp residential window dots strictly on non-roof raised buildings
+              float cAzW = cos(uOrientAz);
+              float sAzW = sin(uOrientAz);
+              float horizM = worldEN.x * cAzW + worldEN.y * sAzW;
+              vec2 winCell = vec2(horizM / 2.6, (mUv.y * 512.0) / 2.6);
+              vec2 wf = fract(winCell);
+              vec2 wi = floor(winCell);
+              float pane = smoothstep(0.24, 0.34, wf.x) * (1.0 - smoothstep(0.66, 0.76, wf.x))
+                         * smoothstep(0.22, 0.32, wf.y) * (1.0 - smoothstep(0.68, 0.78, wf.y));
+              float roomRand = hash21(wi);
+              float occThresh = mix(0.84, 0.54, uLateNightDim);
+              float isRoomLit = smoothstep(occThresh, occThresh + 0.05, roomRand);
+              float wallCue = smoothstep(0.32, 0.60, pixLuma) * (1.0 - isTerracottaRoof);
+              vec3 winHue = mix(vec3(1.00, 0.64, 0.20), vec3(1.00, 0.86, 0.54), hash21(wi + 17.3));
+              windowGlow += winHue * (pane * isRoomLit * wallCue * isBldgZone * urbanMask * winZoomT * 1.15);
+            }
           }
-
-          // Combine real 4K window openings with crisp architectural story/bay panes
-          float winShape = max(realRecess * 1.15, archPane * mix(0.85, 0.58, smoothstep(0.35, 0.90, uZoom)));
-
-          // Per-apartment occupancy & individual late-night switch-off (apartments turn off one-by-one after midnight!)
-          vec2 blockId = floor(worldEN * 0.055);
-          vec2 aptKey = vec2(bayIdx, floorIdx) + blockId * 23.0;
-          float aptRand = hash21(aptKey);
-          // At 22h30 (uLateNightDim=1.0): ~48% lit; at 02h00 (uLateNightDim=0.44): ~16% lit!
-          float occThresh = mix(0.84, 0.52, uLateNightDim) - isGroundShop * 0.08;
-          float isAptLit = smoothstep(occThresh, occThresh + 0.05, aptRand);
-
-          // Natural warm interior bulb variety (cozy 2400K tungsten gold <-> soft 3100K warm cream)
-          float bulbVar = hash21(aptKey + vec2(31.7, 13.4));
-          vec3 winHue = mix(vec3(1.00, 0.64, 0.20), vec3(1.00, 0.86, 0.54), bulbVar);
-          float bulbBright = 0.65 + 0.55 * hash21(aptKey + vec2(7.3, 41.9));
-
-          // Crisp glowing window pane + tiny warm light spill on surrounding stone sill
-          float litWindow = winShape * isAptLit * isFacade * urbanMask;
-          float sillSpill = (0.14 * isAptLit * isFacade * urbanMask) * (1.0 - winShape * 0.5);
-          windowGlow += winHue * (litWindow * 1.05 * bulbBright + sillSpill * 0.22 * bulbBright);
         }
 
-        return (streetBounce + streetCore + monumentGlow + windowGlow) * uNightFactor;
+        return (streetBounce + streetCore + monumentGlow + facadeUplight + windowGlow) * uNightFactor;
       }
 
       void main() {
@@ -858,6 +900,7 @@ export function createMultipassPainterlyMaterial(
           // World-continuous homogeneous Garonne/Estuaire water unification (0 extra taps on land/buildings!)
           // Eliminates 100% of tile squares, 1px diagonal hairlines, hallucinated AI piers in river, and cut AI water shadows
           // by using the exact IGN BD TOPO water mask (mwHao.b) + real 8-step LiDAR cast shadows (mwHao.r) from bridges & quays!
+          float mwTrulyWater = 0.0;
           if (uHasGbuffer > 0.5 && mwHeight <= 0.16) {
             // Un-blend bilinear diamond border fade (where g in [0.32..0.96] mixes water b=12 with outside b=0) -> 0 hairlines!
             float bUnblended = mwHao.g < 0.96 ? (mwHao.b / max(0.32, mwHao.g)) : mwHao.b;
@@ -915,6 +958,7 @@ export function createMultipassPainterlyMaterial(
                     step(6.5, bD * 255.0) * step(bD * 255.0, 15.8)
                   );
                 if (wHits >= 2.0) {
+                  mwTrulyWater = 1.0;
                   float riverFlow = noise2(mosaicUv * 18.0 + vec2(1.7, -2.3)) * 0.65 +
                                     noise2(mosaicUv * 42.0 + vec2(-3.1, 2.6)) * 0.35;
                   float siltFine = noise2(mosaicUv * 110.0) - 0.5;
@@ -985,6 +1029,7 @@ export function createMultipassPainterlyMaterial(
                     step(19.5, bD * 255.0) * step(bD * 255.0, 114.5)
                   );
                 if (tHits >= 2.0) {
+                  mwTrulyWater = 1.0;
                   float isOyster = step(81.5, bByte);
                   float zZh = isOyster > 0.5
                     ? (4.0 - clamp((bByte - 84.0) / 30.0, 0.0, 1.0) * 4.2)
@@ -1082,10 +1127,12 @@ export function createMultipassPainterlyMaterial(
             float mwBUnb = (uHasGbuffer > 0.5)
               ? (mwHao.g < 0.96 ? (mwHao.b / max(0.32, mwHao.g)) : mwHao.b) * 255.0
               : 0.0;
-            float mwIsWater = (uHasGbuffer > 0.5 && mwHeight <= 0.16 && ((mwBUnb >= 6.5 && mwBUnb <= 16.5) || (mwBUnb >= 19.5 && mwBUnb <= 114.5))) ? 1.0 : 0.0;
-            float mwIsTree = (uHasGbuffer > 0.5 && mwBUnb >= 180.0)
-              ? 1.0
-              : smoothstep(0.03, 0.12, mwAlb.g - max(mwAlb.r * 0.92, mwAlb.b));
+            // Strictly use the 4-neighbor-guarded mwTrulyWater flag so bilinear b=0..128/255 edges around roofs & trees NEVER fire as water!
+            float mwIsWater = mwTrulyWater;
+            float mwIsTree = max(
+              uHasGbuffer > 0.5 ? smoothstep(185.0, 240.0, mwBUnb) : 0.0,
+              smoothstep(0.03, 0.12, mwAlb.g - max(mwAlb.r * 0.92, mwAlb.b))
+            );
             mwLin += evalNightPublicLighting(mosaicUv, mapUv, mwAlb, mwAlbLin, mwHeight, mwIsWater, mwIsTree);
           }
           vec3 mwCol = linearToSrgb(toneMapEditorial(mwLin * 1.10));

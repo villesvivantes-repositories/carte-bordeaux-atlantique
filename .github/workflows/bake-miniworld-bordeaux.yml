@@ -463,14 +463,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm install --legacy-peer-deps
-      - name: Générer lot Nature Photo-LiDAR HD 15h30 (tranche ${{ matrix.shard }}/6 · 0,00 € IA -> Bunny Storage)
+      - name: Générer lot Nature Photo-LiDAR HD 15h30 (tranche ${{ matrix.shard }}/16 · 0,00 € IA -> Bunny Storage)
         env:
           BUNNY_STORAGE_ZONE: ${{ secrets.BUNNY_STORAGE_ZONE }}
           BUNNY_ACCESS_KEY: ${{ secrets.BUNNY_ACCESS_KEY }}
@@ -478,14 +478,14 @@ jobs:
           ZONE_FILE_INPUT: ${{ inputs.only_keys }}
           FORCE_FLAG: ${{ inputs.force == true && '--force' || '' }}
         run: |
-          ZONE_FILE="${ZONE_FILE_INPUT:-scripts/zones/lot1-photo-lidar-nature-600.txt}"
+          ZONE_FILE="${ZONE_FILE_INPUT:-scripts/zones/lot3-photo-lidar-nature-3200.txt}"
           npm run bake:miniworld:bordeaux -- \
             --lod=2 \
             --zone-file="$ZONE_FILE" \
             --orientation=${{ inputs.orientation }} \
             --photo-lidar-only \
-            --shard=${{ matrix.shard }}/6 \
-            --max-tiles=600 \
+            --shard=${{ matrix.shard }}/16 \
+            --max-tiles=400 \
             --concurrency=2 \
             --upload \
             --bunny-only \
