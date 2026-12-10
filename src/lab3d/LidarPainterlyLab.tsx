@@ -2057,12 +2057,20 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (cancelled) return;
       if (loaded.byOrient.size === 0) return;
       const hadKeys = miniworldManifestRef.current.size > 0;
+      const prevRev = miniworldRevisionRef.current;
+      const revChanged = loaded.revision !== prevRev;
       miniworldManifestRef.current = loaded.byOrient;
       miniworldSimplifiedManifestRef.current = loaded.simplifiedByOrient;
       miniworldMediumManifestRef.current = loaded.mediumByOrient;
       miniworldLargeManifestRef.current = loaded.largeByOrient;
       miniworldRevisionsRef.current = loaded.revisionsByOrient;
       miniworldRevisionRef.current = loaded.revision;
+      if (revChanged) {
+        // Clear in-memory tier caches so freshly rebuilt LOD 0/1/2 tiles immediately replace stale cached versions on reload!
+        for (const tier of ['sm', 'md', 'lg', 'hd'] as const) {
+          miniworldTierCachesRef.current[tier].clear();
+        }
+      }
       const curOrient = orientationRef.current;
       const sig = streamAbortRef.current?.signal;
       for (const entry of tileEntriesRef.current) {
@@ -2070,7 +2078,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           hydrateMiniworldAlbedoForEntry(entry, curOrient, undefined, sig);
         }
       }
-      if (!hadKeys) {
+      if (!hadKeys || revChanged) {
         scheduleStreamRef.current();
       }
     });
