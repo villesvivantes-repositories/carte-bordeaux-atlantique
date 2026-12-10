@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Route,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -53,6 +54,11 @@ import { closeMultipassBitmaps, TileSynthWorkerPool } from './tileSynthWorkerPoo
 import { idbGetSynthTile, idbGetTile, idbPutSynthTile, idbPutTile } from './tileIndexedDbCache';
 import { getEffis2026BurnMaskTexture, type Effis2026Dataset } from './effis2026BurnMask';
 import { createBlockDiagramController, type BlockDiagramController } from './blockDiagramSkirt';
+import {
+  drawRegionalTransportOverlay,
+  loadGirondeRoadsPack,
+  type GirondeRoadsPack,
+} from './regionalTransportOverlay';
 import {
   FreeOrbit3DScene,
   type CameraProjectionMode,
@@ -962,6 +968,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudSeed, setCloudSeed] = useState<number>(1.37);
   const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
   const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
+  const [showTransportOverlay, setShowTransportOverlay] = useState<boolean>(true);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
   const [isFree3D, setIsFree3D] = useState<boolean>(false);
   const [isGoogle3D, setIsGoogle3D] = useState<boolean>(false);
@@ -1130,6 +1137,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   cloudSpeedRef.current = cloudSpeed;
   const cloudWindDegRef = useRef<number>(cloudWindDeg);
   cloudWindDegRef.current = cloudWindDeg;
+  const showTransportOverlayRef = useRef<boolean>(showTransportOverlay);
+  showTransportOverlayRef.current = showTransportOverlay;
+  const roadsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const roadsPackRef = useRef<GirondeRoadsPack | null>(null);
 
   const advanceCloudDrift = useCallback((dtSec: number, playBoost = 1.0) => {
     const spd = cloudSpeedRef.current;
@@ -1346,6 +1357,24 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       ov.material.uniforms.uViewportAspect.value = aspect;
       ov.material.uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
       ov.material.uniforms.uZoom.value = zoomRef.current;
+    }
+
+    if (roadsCanvasRef.current && !isFree3DRef.current) {
+      const container = mountRef.current;
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+      drawRegionalTransportOverlay({
+        canvas: roadsCanvasRef.current,
+        pack: roadsPackRef.current,
+        enabled: showTransportOverlayRef.current,
+        orientation: orientationRef.current,
+        zoom: zoomRef.current,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+        viewportW: w,
+        viewportH: h,
+        nightFactor: nightFactorRef.current,
+      });
     }
 
     const cloudU = cloudUniformsRef.current;
@@ -2107,6 +2136,22 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       cancelled = true;
     };
   }, [hydrateMiniworldAlbedoForEntry]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadGirondeRoadsPack().then((pack) => {
+      if (cancelled || !pack) return;
+      roadsPackRef.current = pack;
+      renderFrame();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [renderFrame]);
+
+  useEffect(() => {
+    renderFrame();
+  }, [showTransportOverlay, renderFrame]);
 
   useEffect(() => {
     applyHourToGpu(playingSunRef.current ? hourRef.current : hour);
@@ -4540,8 +4585,21 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderFrame();
+    let dataUrl = renderer.domElement.toDataURL('image/png');
+    const roadsCanvas = roadsCanvasRef.current;
+    if (roadsCanvas && showTransportOverlayRef.current && roadsCanvas.width > 0 && roadsCanvas.height > 0) {
+      const merged = document.createElement('canvas');
+      merged.width = renderer.domElement.width;
+      merged.height = renderer.domElement.height;
+      const mCtx = merged.getContext('2d');
+      if (mCtx) {
+        mCtx.drawImage(renderer.domElement, 0, 0);
+        mCtx.drawImage(roadsCanvas, 0, 0, merged.width, merged.height);
+        dataUrl = merged.toDataURL('image/png');
+      }
+    }
     const a = document.createElement('a');
-    a.href = renderer.domElement.toDataURL('image/png');
+    a.href = dataUrl;
     a.download = `carte_${selectedPlaceId}_${orientation}_${daMode}.png`;
     document.body.appendChild(a);
     a.click();
@@ -4553,6 +4611,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       <div
         ref={mountRef}
         className={`w-full h-full cursor-grab active:cursor-grabbing ${isFree3D ? 'hidden' : 'block'}`}
+      />
+      <canvas
+        ref={roadsCanvasRef}
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 w-full h-full z-10 ${isFree3D || isGoogle3D ? 'hidden' : 'block'}`}
       />
       {isFree3D && !isGoogle3D && (
         <div
@@ -5217,6 +5280,20 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowTransportOverlay((v) => !v)}
+              title="Afficher / masquer le réseau discret des routes et voies ferrées au dézoom"
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg whitespace-nowrap transition-colors cursor-pointer ${
+                showTransportOverlay
+                  ? 'bg-[#1D5B79] text-white shadow-xs'
+                  : 'text-[#141C24] dark:text-[#ECF2F8] hover:bg-[#EDF2F7] dark:hover:bg-[#1E2A36]'
+              }`}
+            >
+              <Route className="w-3.5 h-3.5 shrink-0" />
+              <span>Voies</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setTiltShiftAmount((v) => (v > 0.02 ? 0 : 0.62))}
