@@ -891,6 +891,7 @@ function createEmptyManifestLoaded(): MiniworldManifestLoaded {
 function persistManifestToLocalStorage(loaded: MiniworldManifestLoaded): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   if (loaded.byOrient.size === 0) return;
+  const lsKey = getManifestLsKey();
   try {
     const toRec = (m: Map<string, Set<string>>): Record<string, string[]> => {
       const out: Record<string, string[]> = {};
@@ -910,9 +911,15 @@ function persistManifestToLocalStorage(loaded: MiniworldManifestLoaded): void {
       large: toRec(loaded.largeByOrient),
       revisions: revRec,
     };
-    window.localStorage.setItem(getManifestLsKey(), JSON.stringify(payload));
+    window.localStorage.setItem(lsKey, JSON.stringify(payload));
   } catch {
-    // Ignore storage quota errors
+    // If quota is exceeded (e.g. manifest grew past 1.5 MB on shared github.io origin),
+    // remove any stale cached manifest so returning users never boot with outdated LOD0/LOD1 revisions!
+    try {
+      window.localStorage.removeItem(lsKey);
+    } catch {
+      // Ignore storage errors
+    }
   }
 }
 
@@ -1122,24 +1129,31 @@ export async function loadMiniworldAlbedoBitmap(
     return null;
   };
 
-  // Fast-path 1: local SSD IndexedDB cache (0 network bytes, Stale-While-Revalidate!)
+  // Fast-path 1: local SSD IndexedDB cache (0 ms / 0 bytes when per-tile revision matches!)
+  let staleCached: CachedMiniworldBlobRecord | null = null;
   try {
     const cached = await idbGetTile<CachedMiniworldBlobRecord>(idbKey);
     if (cached && cached.blob instanceof Blob && cached.blob.size > 512) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      // If a newer per-tile revision exists in manifest, refresh silently in background without blocking display!
-      if (tileRevision && cached.rev !== rev) {
-        void fetchFromNetwork().catch(() => {});
+      if (!tileRevision || cached.rev === rev) {
+        return await decodeMiniworldBlob(cached.blob, cached.sourceTier ?? tier);
       }
-      return await decodeMiniworldBlob(cached.blob, cached.sourceTier ?? tier);
+      // Newer per-tile revision exists in manifest (e.g. rebuilt LOD0/LOD1/LOD2 forest tile):
+      // fetch the updated tile immediately instead of returning the stale blob!
+      staleCached = cached;
     }
   } catch (e) {
     if (signal?.aborted) throw e;
   }
 
   const fetched = await fetchFromNetwork(signal);
-  if (!fetched) return null;
-  return await decodeMiniworldBlob(fetched.blob, fetched.sourceTier);
+  if (fetched) {
+    return await decodeMiniworldBlob(fetched.blob, fetched.sourceTier);
+  }
+  if (staleCached) {
+    return await decodeMiniworldBlob(staleCached.blob, staleCached.sourceTier ?? tier);
+  }
+  return null;
 }
 
 /** Exact WGS84 -> EPSG:2154 Lambert-93 conversion for direct client-side address search on GitHub Pages! */

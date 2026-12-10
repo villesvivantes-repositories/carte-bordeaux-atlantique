@@ -310,6 +310,8 @@ interface WebGlTileEntry {
   isMiniworldOverlay?: boolean;
   hasGbuffer: boolean;
   miniworldTier: 'none' | MiniworldTextureTier;
+  /** Per-tile manifest revision currently uploaded on GPU (triggers instant texture swap when CDN tile updates) */
+  miniworldRev?: string;
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   uniforms: MultipassShaderUniforms;
@@ -327,6 +329,7 @@ interface TileUploadItem {
   depthFwd: number;
   miniworldBitmap?: ImageBitmap | HTMLImageElement | null;
   miniworldTier?: MiniworldTextureTier;
+  miniworldRev?: string;
   isMiniworldOverlay?: boolean;
 }
 
@@ -1108,7 +1111,13 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   });
   const pendingMountsRef = useRef<Map<string, TileUploadItem>>(new Map());
   const pendingSwapsRef = useRef<
-    Array<{ entry: WebGlTileEntry; bmp: ImageBitmap | HTMLImageElement; tier: MiniworldTextureTier; orient: MapOrientation }>
+    Array<{
+      entry: WebGlTileEntry;
+      bmp: ImageBitmap | HTMLImageElement;
+      tier: MiniworldTextureTier;
+      orient: MapOrientation;
+      rev?: string;
+    }>
   >([]);
   const gpuFlushRafRef = useRef<number | null>(null);
   const renderRafRef = useRef<number | null>(null);
@@ -1564,6 +1573,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         isMiniworldOverlay: Boolean(item.isMiniworldOverlay),
         hasGbuffer: hasHaoMask,
         miniworldTier: hasDirectMiniworld ? item.miniworldTier! : 'none',
+        miniworldRev: hasDirectMiniworld ? item.miniworldRev : undefined,
         mesh,
         material,
         uniforms,
@@ -1603,16 +1613,24 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
       const targetTier: MiniworldTextureTier =
         forcedTier ?? getOptimalTierForTile(entry.tileScale, orient, tileKey);
+      const tileRev = getMiniworldTileRevision(orient, tileKey);
+      const revTag = tileRev ?? 'v1';
+      const needsRevRefresh = Boolean(tileRev && entry.miniworldRev !== tileRev);
 
-      // Already at or above the needed physical pixel tier -> 0 bytes, 0 work!
-      if (MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[targetTier]) return;
+      // Already at or above the needed physical pixel tier AND matching current CDN revision -> 0 bytes, 0 work!
+      if (!needsRevRefresh && MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[targetTier]) return;
 
-      const enqueueSwap = (bmp: ImageBitmap | HTMLImageElement | null, appliedTier: MiniworldTextureTier) => {
+      const enqueueSwap = (
+        bmp: ImageBitmap | HTMLImageElement | null,
+        appliedTier: MiniworldTextureTier,
+        appliedRev?: string,
+      ) => {
         if (!bmp) return;
         if (orientationRef.current !== orient) return;
         if (!tileEntriesRef.current.includes(entry)) return;
-        if (MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[appliedTier]) return;
-        pendingSwapsRef.current.push({ entry, bmp, tier: appliedTier, orient });
+        const revUpgrade = Boolean(appliedRev && entry.miniworldRev !== appliedRev);
+        if (!revUpgrade && MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[appliedTier]) return;
+        pendingSwapsRef.current.push({ entry, bmp, tier: appliedTier, orient, rev: appliedRev });
         scheduleGpuFlush();
       };
 
@@ -1621,12 +1639,12 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       for (const t of tiersDesc) {
         if (MINIWORLD_TIER_RANK[t] < MINIWORLD_TIER_RANK[targetTier]) break;
         const cMap = miniworldTierCachesRef.current[t];
-        const cKey = `${orient}|${t}|${tileKey}`;
+        const cKey = `${orient}|${t}|${tileKey}|${revTag}`;
         const hit = cMap.get(cKey);
-        if (hit) {
+        if (hit && isUsableBitmap(hit)) {
           cMap.delete(cKey);
           cMap.set(cKey, hit);
-          enqueueSwap(hit, t);
+          enqueueSwap(hit, t, tileRev);
           return;
         }
       }
@@ -1635,9 +1653,9 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (entry.miniworldTier === 'none') {
         for (const t of ['lg', 'md', 'sm'] as const) {
           if (MINIWORLD_TIER_RANK[t] >= MINIWORLD_TIER_RANK[targetTier]) continue;
-          const hit = miniworldTierCachesRef.current[t].get(`${orient}|${t}|${tileKey}`);
-          if (hit) {
-            enqueueSwap(hit, t);
+          const hit = miniworldTierCachesRef.current[t].get(`${orient}|${t}|${tileKey}|${revTag}`);
+          if (hit && isUsableBitmap(hit)) {
+            enqueueSwap(hit, t, tileRev);
             break;
           }
         }
@@ -1668,7 +1686,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         tier: MiniworldTextureTier,
       ): Promise<ImageBitmap | HTMLImageElement | null> => {
         const cMap = miniworldTierCachesRef.current[tier];
-        const cKey = `${orient}|${tier}|${tileKey}`;
+        const cKey = `${orient}|${tier}|${tileKey}|${revTag}`;
         const maxEntries = tier === 'hd' ? 16 : tier === 'lg' ? 48 : tier === 'md' ? 72 : 180;
         const existing = cMap.get(cKey);
         if (existing) {
@@ -1678,7 +1696,6 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         let pending = miniworldInFlightRef.current.get(cKey);
         if (!pending) {
           const tierAvail = getMiniworldTierAvail(orient, tileKey);
-          const tileRev = getMiniworldTileRevision(orient, tileKey);
           const exec = () =>
             loadMiniworldAlbedoBitmap(tileKey, orient, tier, tierAvail, signal, tileRev);
           const needsThrottle = tier !== 'sm';
@@ -1730,10 +1747,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
 
       const tierAvail = getMiniworldTierAvail(orient, tileKey);
       if (targetTier !== 'sm' && entry.miniworldTier === 'none' && tierAvail.hasSm) {
-        void fetchAndCacheTier('sm').then((smBmp) => enqueueSwap(smBmp, 'sm'));
+        void fetchAndCacheTier('sm').then((smBmp) => enqueueSwap(smBmp, 'sm', tileRev));
       }
 
-      void fetchAndCacheTier(targetTier).then((bmp) => enqueueSwap(bmp, targetTier));
+      void fetchAndCacheTier(targetTier).then((bmp) => enqueueSwap(bmp, targetTier, tileRev));
     },
     [getMiniworldTierAvail, getMiniworldTileRevision, getOptimalTierForTile, scheduleGpuFlush],
   );
@@ -1789,14 +1806,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       if (performance.now() - tStart >= MAX_BUDGET_MS) break;
     }
 
-    // 2. Apply queued Miniworld albedo tier upgrades within remaining frame budget
+    // 2. Apply queued Miniworld albedo tier/revision upgrades within remaining frame budget
     while (pendingSwapsRef.current.length > 0 && ops < MAX_OPS_PER_FRAME) {
       const swap = pendingSwapsRef.current.shift()!;
-      const { entry, bmp, tier, orient } = swap;
+      const { entry, bmp, tier, orient, rev } = swap;
       if (orientationRef.current !== orient) continue;
       if (!tileEntriesRef.current.includes(entry)) continue;
       if (!isUsableBitmap(bmp)) continue;
-      if (MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[tier]) continue;
+      const revUpgrade = Boolean(rev && entry.miniworldRev !== rev);
+      if (!revUpgrade && MINIWORLD_TIER_RANK[entry.miniworldTier] >= MINIWORLD_TIER_RANK[tier]) continue;
 
       const needMips = tier === 'lg' || tier === 'hd';
       const tMini = makePassTexture(bmp, needMips, needMips ? maxAniso : 1, isWebGL2);
@@ -1809,6 +1827,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       entry.uniforms.uAlbedoTexelSize.value.set(1 / Math.max(1, w), 1 / Math.max(1, h));
       entry.isMiniworld = true;
       entry.miniworldTier = tier;
+      if (rev) entry.miniworldRev = rev;
       entry.px = Math.max(entry.px, w);
       if (prevAlb) prevAlb.dispose();
       mountedAny = true;
@@ -2076,6 +2095,8 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       for (const entry of tileEntriesRef.current) {
         if (entry.mesh.visible) {
           hydrateMiniworldAlbedoForEntry(entry, curOrient, undefined, sig);
+        } else if (entry.isMiniworldOverlay && entry.miniworldTier !== 'none') {
+          hydrateMiniworldAlbedoForEntry(entry, curOrient, entry.miniworldTier, sig);
         }
       }
       if (!hadKeys || revChanged) {
@@ -2676,6 +2697,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       id: `MW${t.lod}_${t.id}`,
     });
     const visMwLod0 = visLod0.filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 0)))).map(makeOverlaySpec);
+    const bgMwLod0 = bgLod0.filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 0)))).map(makeOverlaySpec);
     const visMwLod1 = visLod1.filter((t) => Boolean(availMiniworld?.has(makeMiniworldTileKey(t.ix, t.iy, 1)))).map(makeOverlaySpec);
     const enableLod3Overlay =
       typeof window === 'undefined' || new URLSearchParams(window.location.search).get('lod3') !== '0';
@@ -2735,7 +2757,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     // Abort stale in-flight HTTP downloads that have scrolled completely outside the current desired LOD sets!
     const allDesiredIds = new Set<string>([
       ...desiredLod0.map((t) => t.id),
+      ...visMwLod0.map((t) => t.id),
+      ...bgMwLod0.map((t) => t.id),
       ...desiredLod1.map((t) => t.id),
+      ...visMwLod1.map((t) => t.id),
       ...desiredLod2.map((t) => t.id),
       ...desiredLod3.map((t) => t.id),
     ]);
@@ -2746,9 +2771,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
     }
 
     // Helper: check if a child tile's footprint is already covered on GPU by a coarser parent LOD tile (zero-hole zoom transitions!)
-    const isCoveredByParentLod = (centerE: number, centerN: number, parentLods: readonly PyramidLodLevel[]) =>
+    const isCoveredByParentLod = (
+      centerE: number,
+      centerN: number,
+      parentLods: readonly PyramidLodLevel[],
+      requireMiniworldOverlay = false,
+    ) =>
       tileEntriesRef.current.some((p) => {
         if (!parentLods.includes(p.lod)) return false;
+        if (requireMiniworldOverlay && !p.isMiniworldOverlay) return false;
         const pSpan = p.lod === 0 ? OVERVIEW_SPAN_M : p.lod === 1 ? REGIONAL_SPAN_M : CANONICAL_HD_SPAN_M;
         const pHalf = pSpan * 0.52;
         return Math.abs(centerE - p.centerE) <= pHalf && Math.abs(centerN - p.centerN) <= pHalf;
@@ -2766,7 +2797,10 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         if (e.lod === 1) {
           const dist = Math.hypot(e.centerE - vis.focusE, e.centerN - vis.focusN);
           const farOffScreen = !keepLod1Ids.has(e.tileId) && dist > visHalfSpan * 1.9 + REGIONAL_SPAN_M;
-          const safeZoomOut = curZoom < LOD1_EXIT_ZOOM && isCoveredByParentLod(e.centerE, e.centerN, [0]);
+          const parentLod0NeedsMw = e.isMiniworldOverlay && Boolean(availMiniworld?.has(makeMiniworldTileKey(Math.floor(e.ix / 4), Math.floor(e.iy / 4), 0)));
+          const safeZoomOut =
+            curZoom < LOD1_EXIT_ZOOM &&
+            isCoveredByParentLod(e.centerE, e.centerN, [0], parentLod0NeedsMw);
           if (farOffScreen || safeZoomOut) {
             removeTileEntryById(e.tileId);
             evicted = true;
@@ -2831,6 +2865,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       pushTo(wave1Items, notLoaded(visLod0), 0, true);
       pushTo(wave1Items, notLoaded(visMwLod0), 12, true);
       pushTo(wave2Items, notLoaded(bgLod0), 160, false);
+      pushTo(wave2Items, notLoaded(bgMwLod0), 175, false);
     }
 
     // Immediately upgrade already-loaded VISIBLE Miniworld tiles & MW0/MW1 overlays strictly to their screen-pixel optimal tier!
@@ -2887,18 +2922,19 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
             const targetTier = getOptimalTierForTile(spec.tileScale, orient, tileKey);
             const tierAvail = getMiniworldTierAvail(orient, tileKey);
             const tileRev = getMiniworldTileRevision(orient, tileKey);
+            const revTag = tileRev ?? 'v1';
 
             // 1. Check RAM caches (highest available >= targetTier, or instant lower tier) + lightweight hao-only mask
             let directBmp: ImageBitmap | HTMLImageElement | null = null;
             let directTier: MiniworldTextureTier | undefined;
             for (const t of ['hd', 'lg', 'md', 'sm'] as const) {
-              const hit = miniworldTierCachesRef.current[t].get(`${orient}|${t}|${tileKey}`);
+              const hit = miniworldTierCachesRef.current[t].get(`${orient}|${t}|${tileKey}|${revTag}`);
               if (hit && isUsableBitmap(hit)) {
                 directBmp = hit;
                 directTier = t;
                 break;
               } else if (hit) {
-                miniworldTierCachesRef.current[t].delete(`${orient}|${t}|${tileKey}`);
+                miniworldTierCachesRef.current[t].delete(`${orient}|${t}|${tileKey}|${revTag}`);
               }
             }
 
@@ -2961,7 +2997,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                       : targetTier;
               directTier = quickTier;
               const cMap = miniworldTierCachesRef.current[quickTier];
-              const cKey = `${orient}|${quickTier}|${tileKey}`;
+              const cKey = `${orient}|${quickTier}|${tileKey}|${revTag}`;
               let pending = miniworldInFlightRef.current.get(cKey);
               if (!pending) {
                 pending = loadMiniworldAlbedoBitmap(
@@ -3004,6 +3040,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
                 depthFwd: off.depthFwd,
                 miniworldBitmap: directBmp,
                 miniworldTier: directTier,
+                miniworldRev: tileRev,
                 isMiniworldOverlay: isOverlaySpec,
               });
               setInitialLoading(false);
