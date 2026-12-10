@@ -440,13 +440,13 @@ async function applyIgnRoadsAndUrbanGlow(
     }
   }
 
-  // Add crisp road core + soft realistic street-lamp glow halo around every lit street!
+  // Add delicate crisp road core + tight soft street-lamp halo (never thick washed-out ribbons!)
   for (let i = 0; i < w * h; i++) {
-    canvas.r[i] += roadR[i] * (isHdMetropole ? 0.72 : 0.82);
-    canvas.g[i] += roadG[i] * (isHdMetropole ? 0.68 : 0.75);
+    canvas.r[i] += roadR[i] * (isHdMetropole ? 0.42 : 0.62);
+    canvas.g[i] += roadG[i] * (isHdMetropole ? 0.36 : 0.55);
   }
-  addSoftHalo(roadR, canvas.r, w, h, isHdMetropole ? 0.65 : 0.55, isHdMetropole ? 4 : 2);
-  addSoftHalo(roadG, canvas.g, w, h, isHdMetropole ? 0.55 : 0.45, isHdMetropole ? 4 : 2);
+  addSoftHalo(roadR, canvas.r, w, h, isHdMetropole ? 0.36 : 0.40, isHdMetropole ? 2 : 1);
+  addSoftHalo(roadG, canvas.g, w, h, isHdMetropole ? 0.30 : 0.34, isHdMetropole ? 2 : 1);
 }
 
 async function encodeLightCanvasToWebp(c: LightCanvas, outPath: string, quality: number): Promise<void> {
@@ -501,22 +501,22 @@ async function main() {
     METROPOLE_LIGHT_BOUNDS.nMax,
   );
 
-  // 1. Real Bordeaux Métropole Open Data (92 536 exact ±40 cm geolocated lamps!)
+  // 1. Real Bordeaux Métropole Open Data (92 536 exact ±40 cm geolocated lamps — fine pinpoint pools!)
   const { borLamps, metroNodes } = await fetchBordeauxMetropoleLamps(cacheDir);
   for (const [e, n] of metroNodes) {
-    splatWorldLight(gironde, e, n, 38, 0.22, 0.04, 0);
-    splatWorldLight(metro, e, n, 13.5, 0.72, 0.14, 0);
+    splatWorldLight(gironde, e, n, 30, 0.16, 0.03, 0);
+    splatWorldLight(metro, e, n, 7.2, 0.54, 0.09, 0);
   }
   for (const lamp of borLamps) {
     if (lamp.isIll) {
-      splatWorldLight(gironde, lamp.e, lamp.n, 48, 0.28, 0.58, 0);
-      splatWorldLight(metro, lamp.e, lamp.n, 16.5, 0.50, 1.20, 0);
+      splatWorldLight(gironde, lamp.e, lamp.n, 38, 0.22, 0.44, 0);
+      splatWorldLight(metro, lamp.e, lamp.n, 9.5, 0.36, 0.88, 0);
     } else if (lamp.isSport) {
-      splatWorldLight(gironde, lamp.e, lamp.n, 44, 0.16, 0.30, 0);
-      splatWorldLight(metro, lamp.e, lamp.n, 17.5, 0.30, 0.75, 0);
+      splatWorldLight(gironde, lamp.e, lamp.n, 36, 0.12, 0.22, 0);
+      splatWorldLight(metro, lamp.e, lamp.n, 11.0, 0.22, 0.55, 0);
     } else {
-      splatWorldLight(gironde, lamp.e, lamp.n, 36, 0.26, 0.05, 0);
-      splatWorldLight(metro, lamp.e, lamp.n, 13.0, 0.85, 0.18, 0);
+      splatWorldLight(gironde, lamp.e, lamp.n, 28, 0.19, 0.04, 0);
+      splatWorldLight(metro, lamp.e, lamp.n, 6.8, 0.64, 0.12, 0);
     }
   }
 
