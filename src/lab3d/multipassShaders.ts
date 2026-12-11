@@ -763,32 +763,33 @@ export function createMultipassPainterlyMaterial(
                   float riverFlow = noise2(mosaicUv * 18.0 + vec2(1.7, -2.3)) * 0.65 +
                                     noise2(mosaicUv * 42.0 + vec2(-3.1, 2.6)) * 0.35;
                   float siltFine = noise2(mosaicUv * 110.0) - 0.5;
+                  // Fast 8-step physical LiDAR cast shadow on river & pond water (bridges, quays, weeping willows & forest edges!)
+                  float wOcc = 0.0;
+                  if (uShadowStrength > 0.05) {
+                    float slopeW = max(0.35, uHeightRaySlope);
+                    float maxDistW = min(0.045, 0.55 / slopeW);
+                    float stepW = maxDistW / 8.0;
+                    for (int k = 1; k <= 8; k++) {
+                      float dUv = stepW * (float(k) + 0.25);
+                      vec2 sUv = mapUv + uSunDir2D * dUv;
+                      if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
+                      vec3 sH = texture2D(uHeightAoMap, sUv).rgb;
+                      if (sH.g <= 0.66) break;
+                      float rayH = mwHeight + dUv * slopeW;
+                      float diff = sH.r - rayH;
+                      if (diff > 0.012) {
+                        float edgeFade = smoothstep(maxDistW, maxDistW * 0.45, dUv);
+                        wOcc = max(wOcc, smoothstep(0.012, 0.045, diff) * edgeFade);
+                        if (wOcc > 0.95) break;
+                      }
+                    }
+                  }
+
                   if (bByte >= 11.2) {
                     // Unified golden-ochre Bordeaux Garonne sediment in world-continuous mosaicUv (ZERO tile seams!)
                     vec3 garonneCol = mix(vec3(0.58, 0.47, 0.33), vec3(0.65, 0.54, 0.38), riverFlow);
                     garonneCol += vec3(0.016, 0.013, 0.008) * siltFine;
 
-                    // Fast 8-step physical LiDAR cast shadow on water (real Pont de Pierre & riverbank trees/quays ONLY!)
-                    float wOcc = 0.0;
-                    if (uShadowStrength > 0.05) {
-                      float slopeW = max(0.35, uHeightRaySlope);
-                      float maxDistW = min(0.045, 0.55 / slopeW);
-                      float stepW = maxDistW / 8.0;
-                      for (int k = 1; k <= 8; k++) {
-                        float dUv = stepW * (float(k) + 0.25);
-                        vec2 sUv = mapUv + uSunDir2D * dUv;
-                        if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998) break;
-                        vec3 sH = texture2D(uHeightAoMap, sUv).rgb;
-                        if (sH.g <= 0.66) break;
-                        float rayH = mwHeight + dUv * slopeW;
-                        float diff = sH.r - rayH;
-                        if (diff > 0.012) {
-                          float edgeFade = smoothstep(maxDistW, maxDistW * 0.45, dUv);
-                          wOcc = max(wOcc, smoothstep(0.012, 0.045, diff) * edgeFade);
-                          if (wOcc > 0.95) break;
-                        }
-                      }
-                    }
                     vec3 shCol = garonneCol * vec3(0.46, 0.50, 0.58);
                     vec3 unifiedWater = mix(garonneCol, shCol, wOcc * clamp(uShadowStrength * 0.78, 0.0, 0.78));
 
@@ -800,13 +801,21 @@ export function createMultipassPainterlyMaterial(
                     float edgeSoft = smoothstep(1.5, 3.5, wHits);
                     mwAlb = mix(mwAlb, unifiedWater, edgeSoft * (1.0 - isPureWhiteBoat * 0.85));
                   } else {
-                    // Unified clear inland lake / pond / canal water (Étang de Cousseau, Médoc ponds, gravel pits)
-                    // Replaces crushed dark tannin ortho water with crisp natural lacustrine blue-teal matching Synth lakes!
-                    vec3 lakeCol = mix(vec3(0.17, 0.43, 0.51), vec3(0.23, 0.51, 0.58), riverFlow);
-                    lakeCol += vec3(0.010, 0.014, 0.012) * siltFine;
-                    float edgeSoft = smoothstep(1.5, 3.5, wHits);
-                    float isBrightReedOrBoat = smoothstep(0.32, 0.52, dot(mwAlb, vec3(0.299, 0.587, 0.114)));
-                    mwAlb = mix(mwAlb, lakeCol, edgeSoft * (1.0 - isBrightReedOrBoat * 0.75));
+                    // Natural shaded inland lake / pond / canal water:
+                    // - Lifts crushed pitch-black IGN ortho ponds (Étang de Cousseau, Médoc peat ponds, luma < 0.14)
+                    //   into natural deep lacustrine slate-teal with real 8-step LiDAR tree/bridge cast shadows
+                    // - Preserves 4K Miniworld urban park ponds (e.g. Jardin Public de Bordeaux, arched bridges & reflections)
+                    //   instead of pasting flat bright turquoise over sunlit park water!
+                    float lakeLuma = dot(mwAlb, vec3(0.299, 0.587, 0.114));
+                    float darkNeed = smoothstep(0.26, 0.09, lakeLuma);
+                    if (darkNeed > 0.01) {
+                      vec3 lakeCol = mix(vec3(0.14, 0.34, 0.40), vec3(0.19, 0.41, 0.47), riverFlow);
+                      lakeCol += vec3(0.009, 0.012, 0.011) * siltFine;
+                      vec3 lakeSh = lakeCol * vec3(0.42, 0.48, 0.56);
+                      vec3 shadedLake = mix(lakeCol, lakeSh, wOcc * clamp(uShadowStrength * 0.82, 0.0, 0.82));
+                      float edgeSoft = smoothstep(1.5, 3.5, wHits);
+                      mwAlb = mix(mwAlb, shadedLake, edgeSoft * darkNeed * 0.86);
+                    }
                   }
                 }
               }
