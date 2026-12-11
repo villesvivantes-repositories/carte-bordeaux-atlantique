@@ -63,6 +63,8 @@ export interface MultipassShaderUniforms {
   uIsMiniworld: { value: number };
   /** 1.0 when real uHeightAoMap/uNormalMap G-buffers are bound; 0.0 for zero-G-buffer fast Miniworld mode (analytical diamond clip) */
   uHasGbuffer: { value: number };
+  /** 1.0 for transparent RGBA MW0_/MW1_ pyramid overlays whose alpha channel already carries the exact 3D MNT-elevated diamond clip */
+  uIsOverlay: { value: number };
   /** 0.0 during full daylight -> smoothly ramps to 1.0 at dusk/night for natural moonlit grading */
   uNightFactor: { value: number };
 }
@@ -131,6 +133,7 @@ export function createMultipassPainterlyMaterial(
     uOrientAz: { value: (45 * Math.PI) / 180 },
     uIsMiniworld: { value: 0.0 },
     uHasGbuffer: { value: 1.0 },
+    uIsOverlay: { value: 0.0 },
     uNightFactor: { value: 0.0 },
   };
 
@@ -205,6 +208,7 @@ export function createMultipassPainterlyMaterial(
       uniform float uOrientAz;
       uniform float uIsMiniworld;
       uniform float uHasGbuffer;
+      uniform float uIsOverlay;
       uniform float uNightFactor;
 
       varying vec2 vScreenUv;
@@ -660,7 +664,11 @@ export function createMultipassPainterlyMaterial(
               return;
             }
             mwHeight = mwHao.r;
-          } else if (uTransparentBg > 0.5) {
+          } else if (uTransparentBg > 0.5 && uIsOverlay < 0.5) {
+            // Flat sea-level analytical diamond clip ONLY for opaque RGB fallback tiles missing hao.png.
+            // Transparent RGBA MW0_/MW1_ pyramid overlays (uIsOverlay > 0.5) already carry their exact
+            // 3D MNT-elevated diamond silhouette in uAlbedoMap.a — clipping them to sea-level slices off
+            // the top edges of elevated Landes/Entre-deux-Mers plateaus (+40..110 m) and creates diagonal gaps!
             vec2 d = abs(mapUv - 0.5);
             if (uIsPlan > 0.5) {
               if (d.x > 0.4718 || d.y > 0.4718) discard;
@@ -672,7 +680,8 @@ export function createMultipassPainterlyMaterial(
           }
 
           vec4 mwSample = texture2D(uAlbedoMap, mapUv);
-          if (mwSample.a < 0.42) {
+          float alphaThresh = uIsOverlay > 0.5 ? 0.12 : 0.42;
+          if (mwSample.a < alphaThresh) {
             if (uTransparentBg > 0.5) discard;
             gl_FragColor = vec4(paperBg, 1.0);
             return;

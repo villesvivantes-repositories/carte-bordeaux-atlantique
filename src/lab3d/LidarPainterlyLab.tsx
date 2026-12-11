@@ -1565,6 +1565,7 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         uniforms.uAlbedoTexelSize.value.set(1 / Math.max(1, sz), 1 / Math.max(1, h));
       }
       uniforms.uHasGbuffer.value = hasHaoMask ? 1.0 : 0.0;
+      uniforms.uIsOverlay.value = item.isMiniworldOverlay ? 1.0 : 0.0;
       uniforms.uViewportAspect.value = aspect;
       uniforms.uPan.value.set(panRef.current.x, panRef.current.y);
       uniforms.uZoom.value = zoomRef.current;
