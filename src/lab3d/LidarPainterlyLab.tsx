@@ -60,6 +60,22 @@ import {
   type GirondeRoadsPack,
 } from './regionalTransportOverlay';
 import {
+  CANONICAL_SCENARIOS,
+  computeScenarioHash,
+  loadCoastalPilotDataset,
+  runCoastalSimulation,
+  type CoastalHorizon,
+  type CoastalPilotDataset,
+  type CoastalScenarioParams,
+  type CoastalSimulationResult,
+} from './coastalFloodEngine';
+import {
+  buildCoastalAffineProjection,
+  drawCoastalOverlay,
+  type ReliabilityMapMode,
+} from './coastalOverlayRenderer';
+import { CoastalRiskPanel } from './CoastalRiskPanel';
+import {
   FreeOrbit3DScene,
   type CameraProjectionMode,
   type FreeOrbitTileInput,
@@ -969,6 +985,35 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   const [cloudSpeed, setCloudSpeed] = useState<number>(1.0);
   const [cloudWindDeg, setCloudWindDeg] = useState<number>(65);
   const [showTransportOverlay, setShowTransportOverlay] = useState<boolean>(true);
+  const [coastalOpen, setCoastalOpen] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('coastal') === '1';
+    }
+    return false;
+  });
+  const [coastalDataset, setCoastalDataset] = useState<CoastalPilotDataset | null>(null);
+  const [coastalParamsA, setCoastalParamsA] = useState<CoastalScenarioParams>(() => CANONICAL_SCENARIOS[1]);
+  const [coastalParamsB, setCoastalParamsB] = useState<CoastalScenarioParams>(() => CANONICAL_SCENARIOS[2]);
+  const [coastalSimA, setCoastalSimA] = useState<CoastalSimulationResult | null>(null);
+  const [coastalSimB, setCoastalSimB] = useState<CoastalSimulationResult | null>(null);
+  const [coastalComputing, setCoastalComputing] = useState<boolean>(false);
+  const [coastalCompareMode, setCoastalCompareMode] = useState<boolean>(true);
+  const [coastalSplitRatio, setCoastalSplitRatio] = useState<number>(0.64);
+  const [coastalFrameIdx, setCoastalFrameIdx] = useState<number>(22); // PM - 0h30 (peak breach difference!)
+  const [coastalPlayingStorm, setCoastalPlayingStorm] = useState<boolean>(false);
+  const [coastalShowFlood, setCoastalShowFlood] = useState<boolean>(true);
+  const [coastalShowFlowArrows, setCoastalShowFlowArrows] = useState<boolean>(true);
+  const [coastalShowShorelines, setCoastalShowShorelines] = useState<boolean>(true);
+  const [coastalShowUncertainty, setCoastalShowUncertainty] = useState<boolean>(true);
+  const [coastalShowAssets, setCoastalShowAssets] = useState<boolean>(true);
+  const [coastalReliabilityMode, setCoastalReliabilityMode] = useState<ReliabilityMapMode>('none');
+  const [coastalSelectedBldgId, setCoastalSelectedBldgId] = useState<string | null>(null);
+  const [coastalSelectedRoadId, setCoastalSelectedRoadId] = useState<string | null>(null);
+  const [coastalDrawingCross, setCoastalDrawingCross] = useState<boolean>(false);
+  const [coastalCrossPts, setCoastalCrossPts] = useState<Array<[number, number]>>([
+    [362300, 6403400],
+    [363850, 6403350],
+  ]);
   const [showAdjustments, setShowAdjustments] = useState<boolean>(false);
   const [isFree3D, setIsFree3D] = useState<boolean>(false);
   const [isGoogle3D, setIsGoogle3D] = useState<boolean>(false);
@@ -1141,6 +1186,50 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   showTransportOverlayRef.current = showTransportOverlay;
   const roadsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const roadsPackRef = useRef<GirondeRoadsPack | null>(null);
+  const coastalCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coastalWorkerRef = useRef<Worker | null>(null);
+  const coastalWorkerSeededRef = useRef<boolean>(false);
+  const coastalReqSeqRef = useRef<number>(0);
+  const coastalSimCacheRef = useRef<Map<string, CoastalSimulationResult>>(new Map());
+  const coastalStateRef = useRef({
+    open: coastalOpen,
+    dataset: coastalDataset,
+    simA: coastalSimA,
+    simB: coastalSimB,
+    compareMode: coastalCompareMode,
+    splitRatio: coastalSplitRatio,
+    frameIdx: coastalFrameIdx,
+    showFlood: coastalShowFlood,
+    showFlowArrows: coastalShowFlowArrows,
+    showShorelines: coastalShowShorelines,
+    showUncertainty: coastalShowUncertainty,
+    showAssets: coastalShowAssets,
+    reliabilityMode: coastalReliabilityMode,
+    selectedBldgId: coastalSelectedBldgId,
+    selectedRoadId: coastalSelectedRoadId,
+    drawingCross: coastalDrawingCross,
+    crossPts: coastalCrossPts,
+  });
+  coastalStateRef.current = {
+    open: coastalOpen,
+    dataset: coastalDataset,
+    simA: coastalSimA,
+    simB: coastalSimB,
+    compareMode: coastalCompareMode,
+    splitRatio: coastalSplitRatio,
+    frameIdx: coastalFrameIdx,
+    showFlood: coastalShowFlood,
+    showFlowArrows: coastalShowFlowArrows,
+    showShorelines: coastalShowShorelines,
+    showUncertainty: coastalShowUncertainty,
+    showAssets: coastalShowAssets,
+    reliabilityMode: coastalReliabilityMode,
+    selectedBldgId: coastalSelectedBldgId,
+    selectedRoadId: coastalSelectedRoadId,
+    drawingCross: coastalDrawingCross,
+    crossPts: coastalCrossPts,
+  };
+  const onCoastalCanvasClickRef = useRef<(sx: number, sy: number, vw: number, vh: number) => void>(() => {});
 
   const advanceCloudDrift = useCallback((dtSec: number, playBoost = 1.0) => {
     const spd = cloudSpeedRef.current;
@@ -1374,6 +1463,37 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         viewportW: w,
         viewportH: h,
         nightFactor: nightFactorRef.current,
+      });
+    }
+
+    if (coastalCanvasRef.current && !isFree3DRef.current) {
+      const cs = coastalStateRef.current;
+      const container = mountRef.current;
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+      drawCoastalOverlay({
+        canvas: coastalCanvasRef.current,
+        dataset: cs.open ? cs.dataset : null,
+        simA: cs.simA,
+        simB: cs.simB,
+        compareMode: cs.compareMode,
+        splitRatio: cs.splitRatio,
+        frameIdx: cs.frameIdx,
+        showFlood: cs.showFlood,
+        showFlowArrows: cs.showFlowArrows,
+        showShorelines: cs.showShorelines,
+        showShorelineUncertainty: cs.showUncertainty,
+        showExposedAssets: cs.showAssets,
+        reliabilityMode: cs.reliabilityMode,
+        selectedBuildingId: cs.selectedBldgId,
+        selectedRoadId: cs.selectedRoadId,
+        crossSectionPts: cs.crossPts,
+        orientation: orientationRef.current,
+        zoom: zoomRef.current,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+        viewportW: w,
+        viewportH: h,
       });
     }
 
@@ -2153,6 +2273,212 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
   useEffect(() => {
     renderFrame();
   }, [showTransportOverlay, renderFrame]);
+
+  // Run 2D shallow-water simulation asynchronously inside dedicated Web Worker (0 frame drops at 60 FPS!)
+  const executeCoastalSimAsync = useCallback(
+    (ds: CoastalPilotDataset, params: CoastalScenarioParams): Promise<CoastalSimulationResult> => {
+      const hash = computeScenarioHash(params);
+      const hit = coastalSimCacheRef.current.get(hash);
+      if (hit) return Promise.resolve(hit);
+
+      if (typeof Worker === 'undefined') {
+        const res = runCoastalSimulation(ds, params);
+        coastalSimCacheRef.current.set(hash, res);
+        return Promise.resolve(res);
+      }
+
+      if (!coastalWorkerRef.current) {
+        coastalWorkerRef.current = new Worker(new URL('./coastalFlood.worker.ts', import.meta.url), {
+          type: 'module',
+        });
+        coastalWorkerSeededRef.current = false;
+      }
+      const worker = coastalWorkerRef.current;
+      const reqId = ++coastalReqSeqRef.current;
+      const sendDataset = !coastalWorkerSeededRef.current;
+      coastalWorkerSeededRef.current = true;
+
+      return new Promise<CoastalSimulationResult>((resolve, reject) => {
+        const onMsg = (ev: MessageEvent) => {
+          if (ev.data?.reqId !== reqId) return;
+          worker.removeEventListener('message', onMsg);
+          if (ev.data.error) {
+            reject(new Error(ev.data.error));
+            return;
+          }
+          const { serialized, buildingsEntries, roadsEntries } = ev.data.result;
+          const res: CoastalSimulationResult = {
+            ...serialized,
+            buildings: new Map(buildingsEntries),
+            roads: new Map(roadsEntries),
+          };
+          coastalSimCacheRef.current.set(hash, res);
+          resolve(res);
+        };
+        worker.addEventListener('message', onMsg);
+        worker.postMessage({ reqId, dataset: sendDataset ? ds : undefined, params });
+      });
+    },
+    [],
+  );
+
+  // Lazy-load Cap Ferret coastal pilot dataset & launch default A/B delivery-test pair when module opens
+  useEffect(() => {
+    if (!coastalOpen) return;
+    let cancelled = false;
+    void (async () => {
+      let ds = coastalDataset;
+      if (!ds) {
+        setCoastalComputing(true);
+        ds = await loadCoastalPilotDataset();
+        if (cancelled || !ds) {
+          setCoastalComputing(false);
+          return;
+        }
+        setCoastalDataset(ds);
+        const delivRd = ds.roads.find((r) => /boulevard de la plage/i.test(r.name)) ?? ds.roads[0];
+        if (delivRd && !coastalSelectedRoadId) setCoastalSelectedRoadId(delivRd.id);
+        if (typeof window !== 'undefined') {
+          const qs = new URLSearchParams(window.location.search);
+          if (qs.get('coastal') === '1' && !qs.get('e') && !qs.get('n')) {
+            flyToCoordinates(363500, 6403800, 0.28);
+          }
+        }
+      }
+      if (!coastalSimA || computeScenarioHash(coastalSimA.params) !== computeScenarioHash(coastalParamsA)) {
+        setCoastalComputing(true);
+        try {
+          const rA = await executeCoastalSimAsync(ds, coastalParamsA);
+          if (!cancelled) setCoastalSimA(rA);
+        } finally {
+          if (!cancelled) setCoastalComputing(false);
+        }
+      }
+      if (
+        coastalCompareMode &&
+        (!coastalSimB || computeScenarioHash(coastalSimB.params) !== computeScenarioHash(coastalParamsB))
+      ) {
+        setCoastalComputing(true);
+        try {
+          const rB = await executeCoastalSimAsync(ds, coastalParamsB);
+          if (!cancelled) setCoastalSimB(rB);
+        } finally {
+          if (!cancelled) setCoastalComputing(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    coastalOpen,
+    coastalDataset,
+    coastalParamsA,
+    coastalParamsB,
+    coastalCompareMode,
+    coastalSimA,
+    coastalSimB,
+    coastalSelectedRoadId,
+    executeCoastalSimAsync,
+  ]);
+
+  // Animate storm timeline (PM-6h -> PM+6h) when Play is active
+  useEffect(() => {
+    if (!coastalOpen || !coastalPlayingStorm) return;
+    const id = window.setInterval(() => {
+      setCoastalFrameIdx((prev) => (prev >= 48 ? 0 : prev + 1));
+    }, 320);
+    return () => window.clearInterval(id);
+  }, [coastalOpen, coastalPlayingStorm]);
+
+  // Redraw synchronized coastal overlay whenever simulation state or frame changes
+  useEffect(() => {
+    renderFrame();
+  }, [
+    coastalOpen,
+    coastalDataset,
+    coastalSimA,
+    coastalSimB,
+    coastalCompareMode,
+    coastalSplitRatio,
+    coastalFrameIdx,
+    coastalShowFlood,
+    coastalShowFlowArrows,
+    coastalShowShorelines,
+    coastalShowUncertainty,
+    coastalShowAssets,
+    coastalReliabilityMode,
+    coastalSelectedBldgId,
+    coastalSelectedRoadId,
+    coastalCrossPts,
+    renderFrame,
+  ]);
+
+  // Terminate coastal worker on unmount
+  useEffect(() => {
+    return () => {
+      coastalWorkerRef.current?.terminate();
+      coastalWorkerRef.current = null;
+    };
+  }, []);
+
+  // Interactive click hit-test on BD TOPO buildings, named roads, or 2-click cross-section!
+  onCoastalCanvasClickRef.current = (sx: number, sy: number, vw: number, vh: number) => {
+    const cs = coastalStateRef.current;
+    if (!cs.open || !cs.dataset) return;
+    const proj = buildCoastalAffineProjection(
+      orientationRef.current,
+      zoomRef.current,
+      panRef.current.x,
+      panRef.current.y,
+      vw,
+      vh,
+    );
+    const [wE, wN] = proj.toWorld(sx, sy);
+
+    if (cs.drawingCross) {
+      if (cs.crossPts.length === 0 || cs.crossPts.length >= 2) {
+        setCoastalCrossPts([[Math.round(wE), Math.round(wN)]]);
+      } else {
+        setCoastalCrossPts([cs.crossPts[0], [Math.round(wE), Math.round(wN)]]);
+        setCoastalDrawingCross(false);
+      }
+      return;
+    }
+
+    // 1. Check closest BD TOPO building within 26 m
+    let bestBldgId: string | null = null;
+    let bestBldgDist = 26;
+    for (const b of cs.dataset.buildings) {
+      const d = Math.hypot(b.e - wE, b.n - wN);
+      if (d < bestBldgDist) {
+        bestBldgDist = d;
+        bestBldgId = b.id;
+      }
+    }
+    if (bestBldgId) {
+      setCoastalSelectedBldgId(bestBldgId);
+      return;
+    }
+
+    // 2. Otherwise check closest named road vertex within 38 m
+    let bestRoadId: string | null = null;
+    let bestRoadDist = 38;
+    for (const r of cs.dataset.roads) {
+      for (const seg of r.segments) {
+        for (let i = 0; i < seg.length; i += 3) {
+          const d = Math.hypot(seg[i] - wE, seg[i + 1] - wN);
+          if (d < bestRoadDist) {
+            bestRoadDist = d;
+            bestRoadId = r.id;
+          }
+        }
+      }
+    }
+    if (bestRoadId) {
+      setCoastalSelectedRoadId(bestRoadId);
+    }
+  };
 
   useEffect(() => {
     applyHourToGpu(playingSunRef.current ? hourRef.current : hour);
@@ -3458,7 +3784,11 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
       });
     };
 
+    let downClientX = 0;
+    let downClientY = 0;
     const onPointerDown = (e: PointerEvent) => {
+      downClientX = e.clientX;
+      downClientY = e.clientY;
       dragStateRef.current = { down: true, lastX: e.clientX, lastY: e.clientY };
       dom.setPointerCapture(e.pointerId);
     };
@@ -3488,6 +3818,15 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         dom.releasePointerCapture(e.pointerId);
       } catch {
         // ignore
+      }
+      if (Math.hypot(e.clientX - downClientX, e.clientY - downClientY) < 6) {
+        const rect = dom.getBoundingClientRect();
+        onCoastalCanvasClickRef.current(
+          e.clientX - rect.left,
+          e.clientY - rect.top,
+          rect.width,
+          rect.height,
+        );
       }
       scheduleStreamRef.current();
       scheduleHdPromotionRef.current();
@@ -4618,6 +4957,93 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 w-full h-full z-10 ${isFree3D || isGoogle3D ? 'hidden' : 'block'}`}
       />
+      <canvas
+        ref={coastalCanvasRef}
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 w-full h-full z-10 ${!coastalOpen || isFree3D || isGoogle3D ? 'hidden' : 'block'}`}
+      />
+      {coastalOpen && coastalCompareMode && !isFree3D && !isGoogle3D && (
+        <div className="pointer-events-none fixed top-16 left-3 md:left-[422px] right-4 z-20 flex justify-center">
+          <div className="flex items-center gap-2 max-w-full bg-[#0F172A]/88 backdrop-blur-sm text-white text-[11px] font-semibold px-3 py-1 rounded-full shadow-lg border border-white/20">
+            <span className="text-[#38BDF8] truncate max-w-[260px]">◀ A : {coastalParamsA.name}</span>
+            <span className="text-white/40 shrink-0">|</span>
+            <span className="text-[#FBBF24] truncate max-w-[260px]">B : {coastalParamsB.name} ▶</span>
+          </div>
+        </div>
+      )}
+      {coastalOpen && coastalDataset && !isFree3D && !isGoogle3D && (
+        <CoastalRiskPanel
+          dataset={coastalDataset}
+          simA={coastalSimA}
+          simB={coastalSimB}
+          paramsA={coastalParamsA}
+          paramsB={coastalParamsB}
+          computing={coastalComputing}
+          compareMode={coastalCompareMode}
+          setCompareMode={setCoastalCompareMode}
+          splitRatio={coastalSplitRatio}
+          setSplitRatio={setCoastalSplitRatio}
+          frameIdx={coastalFrameIdx}
+          setFrameIdx={setCoastalFrameIdx}
+          playingStorm={coastalPlayingStorm}
+          setPlayingStorm={setCoastalPlayingStorm}
+          showFlood={coastalShowFlood}
+          setShowFlood={setCoastalShowFlood}
+          showFlowArrows={coastalShowFlowArrows}
+          setShowFlowArrows={setCoastalShowFlowArrows}
+          showShorelines={coastalShowShorelines}
+          setShowShorelines={setCoastalShowShorelines}
+          showShorelineUncertainty={coastalShowUncertainty}
+          setShowShorelineUncertainty={setCoastalShowUncertainty}
+          showExposedAssets={coastalShowAssets}
+          setShowExposedAssets={setCoastalShowAssets}
+          reliabilityMode={coastalReliabilityMode}
+          setReliabilityMode={setCoastalReliabilityMode}
+          selectedBuildingId={coastalSelectedBldgId}
+          setSelectedBuildingId={setCoastalSelectedBldgId}
+          selectedRoadId={coastalSelectedRoadId}
+          setSelectedRoadId={setCoastalSelectedRoadId}
+          drawingCrossSection={coastalDrawingCross}
+          setDrawingCrossSection={setCoastalDrawingCross}
+          crossSectionPts={coastalCrossPts}
+          setCrossSectionPts={setCoastalCrossPts}
+          onApplyPresetPair={(a, b, cmp, focusRoadId) => {
+            setCoastalParamsA({ ...a });
+            setCoastalParamsB({ ...b });
+            setCoastalCompareMode(cmp);
+            if (focusRoadId) setCoastalSelectedRoadId(focusRoadId);
+          }}
+          onComputeScenario={(slot, nextParams) => {
+            if (slot === 'A') setCoastalParamsA({ ...nextParams });
+            else setCoastalParamsB({ ...nextParams });
+          }}
+          onChangeHorizon={(h: CoastalHorizon) => {
+            const slrMap: Record<CoastalHorizon, number> = { ref: 0, '2050': 25, '2100': 75 };
+            const duneMap: Record<CoastalHorizon, CoastalScenarioParams['duneProfile']> = {
+              ref: 'actuel',
+              '2050': 'recul_2050',
+              '2100': 'recul_2100',
+            };
+            setCoastalParamsA((prev) => ({
+              ...prev,
+              horizon: h,
+              slrCm: slrMap[h],
+              duneProfile: duneMap[h],
+              name: `Horizon ${h === 'ref' ? 'Référence' : h} (+${slrMap[h]} cm)`,
+            }));
+          }}
+          onFocusPilot={() => {
+            flyToCoordinates(coastalDataset.calcDomain.centerE, coastalDataset.calcDomain.centerN, 0.28);
+          }}
+          onFlyToPoint={(e, n, z = 0.55) => {
+            flyToCoordinates(e, n, z);
+          }}
+          onClose={() => {
+            setCoastalPlayingStorm(false);
+            setCoastalOpen(false);
+          }}
+        />
+      )}
       {isFree3D && !isGoogle3D && (
         <div
           ref={mount3dRef}
@@ -5281,6 +5707,30 @@ export function LidarPainterlyLab({ initialCenterE, initialCenterN }: LidarPaint
           <div className="h-4 w-px bg-[#D8E0E8] dark:bg-[#283544] shrink-0" />
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !coastalOpen;
+                setCoastalOpen(next);
+                if (next) {
+                  setIsFree3D(false);
+                  setIsGoogle3D(false);
+                  flyToCoordinates(363500, 6403800, 0.28);
+                } else {
+                  setCoastalPlayingStorm(false);
+                }
+              }}
+              title="Simulation recul du trait de côte (2050/2100) et submersion marine 2D (Cap Ferret)"
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-lg whitespace-nowrap transition-colors cursor-pointer ${
+                coastalOpen
+                  ? 'bg-[#0284C7] text-white shadow-xs'
+                  : 'bg-[#EEF6FB] dark:bg-[#162736] text-[#0369A1] dark:text-[#7DD3FC] border border-[#BAE6FD] dark:border-[#24455E] hover:bg-[#E0F2FE]'
+              }`}
+            >
+              <Waves className="w-3.5 h-3.5 shrink-0" />
+              <span>Littoral</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowTransportOverlay((v) => !v)}
